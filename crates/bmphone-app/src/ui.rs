@@ -19,7 +19,7 @@ use egui::{
 };
 
 use crate::theme::{apply_gnome_yaru_theme, GnomeYaruPalette};
-use crate::visualizer::draw_voice_visualizer;
+use crate::visualizer::{draw_voice_visualizer, VisualizerMotionState};
 use crate::widgets::{
     bottom_nav_bar, card_frame, circle_icon_button, inline_pill_selector, outline_pill_button,
     outline_pill_sized, paint_backspace_icon, paint_call_arrow, paint_chevron_down, paint_close_x,
@@ -120,6 +120,8 @@ pub struct BmphoneApp {
     account_form_open: bool,
     account_draft: AccountDraft,
     log_level_filter: LogLevel,
+    call_vis_motion: VisualizerMotionState,
+    preview_vis_motion: VisualizerMotionState,
     status_banner: Option<(String, bool)>,
     allow_close_now: bool,
 }
@@ -155,6 +157,8 @@ impl BmphoneApp {
             account_form_open: false,
             account_draft: AccountDraft::default(),
             log_level_filter: LogLevel::Info,
+            call_vis_motion: VisualizerMotionState::default(),
+            preview_vis_motion: VisualizerMotionState::default(),
             status_banner: None,
             allow_close_now: false,
         }
@@ -558,6 +562,7 @@ impl BmphoneApp {
             time_secs,
             &snap.voice_vis,
             &snap.preferences.audio.visualizer,
+            &mut self.call_vis_motion,
             &pal,
         ) {
             let next_style = snap.preferences.audio.visualizer.style.next();
@@ -2038,18 +2043,33 @@ impl BmphoneApp {
                             .changed();
                     });
 
-                    // Live animated preview of the selected visualizer style
+                    // Live animated preview of the selected visualizer style (responds to live mic speech when active).
                     let t = ctx.input(|i| i.time);
-                    let wave = (t as f32 * 0.85).sin();
                     let preview_vis = if snap.active_calls.is_empty() {
-                        VoiceVisSnapshot {
-                            tx_rms: if wave > 0.0 { 0.22 + wave * 0.55 } else { 0.08 },
-                            rx_rms: if wave <= 0.0 {
-                                0.22 + (-wave) * 0.55
-                            } else {
-                                0.08
-                            },
-                            ..Default::default()
+                        if snap.voice_vis.tx_rms > 0.03 {
+                            snap.voice_vis
+                        } else {
+                            let wave = (t as f32 * 0.90).sin();
+                            let synth_seq = ((t / 0.14).floor().max(0.0)) as u64;
+                            let tx_on = wave > 0.0;
+                            let tx_lvl = if tx_on { 0.18 + wave * 0.60 } else { 0.04 };
+                            let rx_lvl = if !tx_on { 0.18 + (-wave) * 0.60 } else { 0.04 };
+                            VoiceVisSnapshot {
+                                tx_rms: tx_lvl,
+                                tx_bands: [
+                                    tx_lvl * (0.65 + 0.35 * (t as f32 * 1.9).sin().abs()),
+                                    tx_lvl * (0.55 + 0.40 * (t as f32 * 2.7 + 0.6).cos().abs()),
+                                    tx_lvl * (0.25 + 0.50 * (t as f32 * 3.8 + 1.1).sin().abs()),
+                                ],
+                                tx_frame_seq: if tx_on { synth_seq } else { synth_seq.saturating_sub(1) },
+                                rx_rms: rx_lvl,
+                                rx_bands: [
+                                    rx_lvl * (0.60 + 0.35 * (t as f32 * 1.7 + 0.4).cos().abs()),
+                                    rx_lvl * (0.60 + 0.35 * (t as f32 * 2.5).sin().abs()),
+                                    rx_lvl * (0.25 + 0.45 * (t as f32 * 3.4 + 0.8).cos().abs()),
+                                ],
+                                rx_frame_seq: if !tx_on { synth_seq } else { synth_seq.saturating_sub(1) },
+                            }
                         }
                     } else {
                         snap.voice_vis
@@ -2059,6 +2079,7 @@ impl BmphoneApp {
                         t,
                         &preview_vis,
                         &prefs.audio.visualizer,
+                        &mut self.preview_vis_motion,
                         &pal,
                     ) {
                         prefs.audio.visualizer.style = prefs.audio.visualizer.style.next();

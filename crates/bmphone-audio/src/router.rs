@@ -199,6 +199,20 @@ impl SingleFocusAudioHub {
         self.telemetry.snapshot()
     }
 
+    /// Publishes live `Settings -> Audio` microphone telemetry only when no active call holds focus.
+    pub fn update_monitor_tx(&self, rms: f32, bands: [f32; 3]) {
+        if self.focused_slot_id.load(Ordering::Acquire) == 0 {
+            self.telemetry.update_tx(rms, bands);
+        }
+    }
+
+    /// Clears idle preview telemetry when leaving `Settings -> Audio` monitoring.
+    pub fn clear_monitor_telemetry(&self) {
+        if self.focused_slot_id.load(Ordering::Acquire) == 0 {
+            self.telemetry.reset();
+        }
+    }
+
     fn is_slot_focused(&self, slot_id: u64) -> bool {
         slot_id != 0 && self.focused_slot_id.load(Ordering::Acquire) == slot_id
     }

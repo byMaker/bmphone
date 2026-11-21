@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-app"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bmphone-core",
  "eframe",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-audio"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bmsip-engine",
  "bmsip-media",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bmphone-audio",
  "bmphone-platform",
@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-platform"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ab_glyph",
  "dbus",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-storage"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",

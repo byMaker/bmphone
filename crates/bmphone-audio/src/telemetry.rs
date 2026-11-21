@@ -9,11 +9,13 @@ use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 pub struct VoiceVisSnapshot {
     /// Outbound microphone RMS energy (`0.0..=1.0`).
     pub tx_rms: f32,
-    /// Outbound 3-band energy proxy (`[low, mid, high]`, `0.0..=1.0`).
+    /// Outbound 3-band energy (`[low, mid, high]`, `0.0..=1.0`).
     pub tx_bands: [f32; 3],
+    /// Monotonic counter incremented on active TX voice frames (`rms > 0.0`) for outbound pulse visuals.
+    pub tx_frame_seq: u64,
     /// Inbound far-end RTP playout RMS energy (`0.0..=1.0`).
     pub rx_rms: f32,
-    /// Inbound 3-band energy proxy (`[low, mid, high]`, `0.0..=1.0`).
+    /// Inbound 3-band energy (`[low, mid, high]`, `0.0..=1.0`).
     pub rx_bands: [f32; 3],
     /// Monotonic counter incremented on every active RX frame for packet-pulse visuals.
     pub rx_frame_seq: u64,
@@ -26,6 +28,7 @@ pub struct SharedVoiceTelemetry {
     tx_b0: AtomicU16,
     tx_b1: AtomicU16,
     tx_b2: AtomicU16,
+    tx_seq: AtomicU64,
     rx_rms: AtomicU16,
     rx_b0: AtomicU16,
     rx_b1: AtomicU16,
@@ -43,6 +46,9 @@ impl SharedVoiceTelemetry {
         self.tx_b0.store(to_q10000(bands[0]), Ordering::Relaxed);
         self.tx_b1.store(to_q10000(bands[1]), Ordering::Relaxed);
         self.tx_b2.store(to_q10000(bands[2]), Ordering::Relaxed);
+        if rms > 0.0 {
+            self.tx_seq.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn update_rx(&self, rms: f32, bands: [f32; 3]) {
@@ -69,6 +75,7 @@ impl SharedVoiceTelemetry {
                 from_q10000(self.tx_b1.load(Ordering::Relaxed)),
                 from_q10000(self.tx_b2.load(Ordering::Relaxed)),
             ],
+            tx_frame_seq: self.tx_seq.load(Ordering::Relaxed),
             rx_rms: from_q10000(self.rx_rms.load(Ordering::Relaxed)),
             rx_bands: [
                 from_q10000(self.rx_b0.load(Ordering::Relaxed)),
@@ -91,38 +98,51 @@ fn from_q10000(raw: u16) -> f32 {
     (raw.min(10_000) as f32) / 10_000.0
 }
 
-/// Allocation-free time-domain RMS and 3-band energy estimator over a 16-bit PCM frame.
+/// Allocation-free 48 kHz 2-pole cascade speech filterbank computing RMS and `[low < 450 Hz, mid 450..2800 Hz, high > 2800 Hz]` bands.
 pub fn compute_frame_vis_metrics(samples: &[i16]) -> (f32, [f32; 3]) {
     if samples.is_empty() {
         return (0.0, [0.0; 3]);
     }
+    const A_LOW: f64 = 0.057;
+    const A_MID: f64 = 0.310;
+
     let mut sum_sq = 0.0_f64;
-    let mut low_acc = 0.0_f64;
-    let mut diff1_acc = 0.0_f64;
-    let mut diff2_acc = 0.0_f64;
-    let mut lp_state = 0.0_f64;
-    let mut prev = 0.0_f64;
-    let mut prev_diff = 0.0_f64;
+    let mut low_sq = 0.0_f64;
+    let mut mid_sq = 0.0_f64;
+    let mut high_sq = 0.0_f64;
+
+    let mut lp_low1 = 0.0_f64;
+    let mut lp_low2 = 0.0_f64;
+    let mut lp_mid1 = 0.0_f64;
+    let mut lp_mid2 = 0.0_f64;
 
     for &s in samples {
         let x = (s as f64) / 32768.0;
+        lp_low1 += A_LOW * (x - lp_low1);
+        lp_low2 += A_LOW * (lp_low1 - lp_low2);
+        lp_mid1 += A_MID * (x - lp_mid1);
+        lp_mid2 += A_MID * (lp_mid1 - lp_mid2);
+
+        let low = lp_low2;
+        let mid = lp_mid2 - lp_low2;
+        let high = x - lp_mid2;
+
         sum_sq += x * x;
-        lp_state = 0.88 * lp_state + 0.12 * x;
-        let d1 = x - prev;
-        let d2 = d1 - prev_diff;
-        low_acc += lp_state.abs();
-        diff1_acc += d1.abs();
-        diff2_acc += d2.abs();
-        prev = x;
-        prev_diff = d1;
+        low_sq += low * low;
+        mid_sq += mid * mid;
+        high_sq += high * high;
     }
 
     let inv_n = 1.0 / (samples.len() as f64);
     let rms = (sum_sq * inv_n).sqrt() as f32;
+    let rms_low = (low_sq * inv_n).sqrt() as f32;
+    let rms_mid = (mid_sq * inv_n).sqrt() as f32;
+    let rms_high = (high_sq * inv_n).sqrt() as f32;
+
     let norm_rms = (rms * 3.2).clamp(0.0, 1.0);
-    let b0 = ((low_acc * inv_n) as f32 * 4.0).clamp(0.0, 1.0);
-    let b1 = ((diff1_acc * inv_n) as f32 * 3.0).clamp(0.0, 1.0);
-    let b2 = ((diff2_acc * inv_n) as f32 * 2.2).clamp(0.0, 1.0);
+    let b0 = (rms_low * 3.6).clamp(0.0, 1.0);
+    let b1 = (rms_mid * 3.8).clamp(0.0, 1.0);
+    let b2 = (rms_high * 4.4).clamp(0.0, 1.0);
     (norm_rms, [b0, b1, b2])
 }
 
@@ -142,8 +162,42 @@ mod tests {
         assert!(bands[0] > 0.05);
 
         let shared = SharedVoiceTelemetry::new();
+        shared.update_tx(0.0, [0.0; 3]);
+        assert_eq!(shared.snapshot().tx_frame_seq, 0);
+
         shared.update_tx(rms, bands);
         let snap = shared.snapshot();
         assert!((snap.tx_rms - rms).abs() < 0.001);
+        assert_eq!(snap.tx_frame_seq, 1);
+    }
+
+    #[test]
+    fn three_band_filterbank_separates_low_mid_and_high_voice_frequencies() {
+        let synth = |freq_hz: f32| -> (f32, [f32; 3]) {
+            let mut frame = [0i16; 960];
+            for (i, sample) in frame.iter_mut().enumerate() {
+                let phase = (i as f32) * 2.0 * std::f32::consts::PI * freq_hz / 48_000.0;
+                *sample = (phase.sin() * 8_000.0) as i16;
+            }
+            compute_frame_vis_metrics(&frame)
+        };
+
+        let (_, low_bands) = synth(220.0);
+        assert!(
+            low_bands[0] > low_bands[1] && low_bands[0] > low_bands[2],
+            "expected 220 Hz to dominate low band: {low_bands:?}"
+        );
+
+        let (_, mid_bands) = synth(1_200.0);
+        assert!(
+            mid_bands[1] > mid_bands[0] && mid_bands[1] > mid_bands[2],
+            "expected 1200 Hz to dominate mid band: {mid_bands:?}"
+        );
+
+        let (_, high_bands) = synth(6_000.0);
+        assert!(
+            high_bands[2] > high_bands[0] && high_bands[2] > high_bands[1],
+            "expected 6000 Hz to dominate high band: {high_bands:?}"
+        );
     }
 }

@@ -199,11 +199,18 @@ impl AudioRuntime {
         let shared = Arc::new(SharedAudioState::default());
         let shared_worker = Arc::clone(&shared);
         let endpoints = hub.take_realtime_endpoints();
+        let hub_worker = Arc::clone(&hub);
 
         let handle = thread::Builder::new()
             .name("bmphone-audio-dsp".to_string())
             .spawn(move || {
-                run_dsp_worker(endpoints, initial_settings, cmd_rx, shared_worker);
+                run_dsp_worker(
+                    hub_worker,
+                    endpoints,
+                    initial_settings,
+                    cmd_rx,
+                    shared_worker,
+                );
             })
             .ok();
 
@@ -376,6 +383,7 @@ enum MicTestWorkerState {
 }
 
 fn run_dsp_worker(
+    hub: Arc<SingleFocusAudioHub>,
     mut endpoints: Option<RealtimeAudioEndpoints>,
     mut settings: AudioEngineSettings,
     cmd_rx: Receiver<RuntimeCommand>,
@@ -459,6 +467,9 @@ fn run_dsp_worker(
                 }
                 RuntimeCommand::SetMonitorActive(active) => {
                     monitor_active = active;
+                    if !active && !call_state.voice_active {
+                        hub.clear_monitor_telemetry();
+                    }
                 }
                 RuntimeCommand::RefreshDevices => {
                     let list = enumerate_devices(&host);
@@ -692,6 +703,11 @@ fn run_dsp_worker(
                 let block_vu = compute_vu_rms(&block);
                 let prev_vu = shared.mic_vu();
                 shared.set_mic_vu(prev_vu * 0.65 + block_vu * 0.35);
+
+                if monitor_active && !call_state.voice_active {
+                    let (rms, bands) = crate::telemetry::compute_frame_vis_metrics(&block);
+                    hub.update_monitor_tx(rms, bands);
+                }
 
                 if let MicTestWorkerState::Recording { ref mut cursor } = mic_test_state {
                     let rem = mic_test_buf.len().saturating_sub(*cursor);

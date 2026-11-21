@@ -34,11 +34,9 @@ When hardware `cpal` streams are active (`AudioRuntime`, introduced in `v0.3.0`)
 
 ---
 
-## 4. Lock-Free Bidirectional Visualizer Telemetry
+## 4. 3-Band Spectral Telemetry & 60-FPS Pure-Dot Visualizers
 
-`SharedVoiceTelemetry` publishes normalized fixed-point (`Q10000`) atomics every `20 ms`:
+`SharedVoiceTelemetry` publishes normalized fixed-point (`Q10000`) atomics every `20 ms` (or `10 ms` while monitoring the live headset microphone in `Settings -> Audio`):
 
-- `tx_rms` & `tx_bands[3]` (`low`, `mid`, `high` energy proxies for outbound speech).
-- `rx_rms`, `rx_bands[3]`, and `rx_frame_seq` (for inbound speech and packet-arrival rhythm).
-
-These metrics drive all 4 user-selectable dot-array visualizers (`Dot Matrix Wave`, `Silk Particle Flow`, `Cloud Transfer`, `Mirror Horizon`) at `60 FPS` with zero lock contention.
+- **3-Band `48 000 Hz` Filterbank (`compute_frame_vis_metrics`):** Two-pole cascaded split filters separate energy across `low < 450 Hz` (vocal fundamental), `mid 450..2 800 Hz` (formant core), and `high > 2 800 Hz` (air/sibilants) for both `tx_bands[3]` and `rx_bands[3]`.
+- **Bidirectional Packet Pulses:** `tx_frame_seq` and `rx_frame_seq` advance on active voice frames (`rms > 0.0` for TX), allowing `VisualizerMotionState` in `bmphone-app` to emit Left `->` Right and Right `<-` Left wavefronts with asymmetric `28 ms` attack / `145 ms` release smoothing, peak-hold caps, and double-talk overlap blending across all 4 user-selectable dot-array visualizers (`Dot Matrix Wave`, `Silk Particle Flow`, `Cloud Transfer`, `Mirror Horizon`) at `60 FPS`.

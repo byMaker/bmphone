@@ -5,6 +5,13 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-11-21
+
+### Added
+- `bmphone-audio::telemetry`: added `tx_frame_seq` counter on active TX voice frames and replaced placeholder difference accumulators with a `48 kHz` 2-pole cascade 3-band speech filterbank (`low < 450 Hz`, `mid 450..2800 Hz`, `high > 2800 Hz`) with spectral separation tests.
+- `bmphone-audio::router` & `bmphone-audio::engine`: exposed idle-safe monitor telemetry updates (`SingleFocusAudioHub::update_monitor_tx` / `clear_monitor_telemetry`) so `Settings -> Audio` feeds real live headset speech metrics into the preview.
+- `bmphone-app::visualizer`: added persistent 60-FPS `VisualizerMotionState` with asymmetric attack/release envelope smoothing, decaying peak-hold dots (`MirrorHorizon`), double-talk violet overlap tinting, and bidirectional TX/RX wavefront pulse emitters across all 4 pure-dot modes.
+
 ## [0.4.0] - 2026-11-21
 
 ### Added
