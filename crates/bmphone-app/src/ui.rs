@@ -244,7 +244,9 @@ impl BmphoneApp {
             let drag_w = (ui.available_width() - right_reserve).max(8.0);
             let (_, drag_resp) =
                 ui.allocate_exact_size(Vec2::new(drag_w, 34.0), Sense::click_and_drag());
-            if drag_resp.drag_started() {
+            if (drag_resp.hovered() && ctx.input(|i| i.pointer.primary_pressed()))
+                || drag_resp.drag_started()
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
 
@@ -495,12 +497,13 @@ impl BmphoneApp {
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if outline_pill_sized(
                     ui,
                     &pal,
                     snap.preferences.audio.visualizer.style.label(),
                     false,
-                    Vec2::new(128.0, 30.0),
+                    Vec2::new(114.0, 30.0),
                     12.5,
                 )
                 .on_hover_text("Click to cycle visualizer style")
@@ -508,6 +511,17 @@ impl BmphoneApp {
                 {
                     let next_style = snap.preferences.audio.visualizer.style.next();
                     self.dispatch(UiCommand::SetVisualizerStyle { style: next_style });
+                }
+
+                let aec_on = snap.preferences.audio.aec3_enabled;
+                let aec_label = if aec_on { "AEC: ON" } else { "AEC: OFF" };
+                if outline_pill_sized(ui, &pal, aec_label, aec_on, Vec2::new(86.0, 30.0), 12.5)
+                    .on_hover_text(
+                        "Toggle internal AEC3 echo cancellation live (OFF = clean direct audio)",
+                    )
+                    .clicked()
+                {
+                    self.dispatch(UiCommand::SetAecEnabled { enabled: !aec_on });
                 }
             });
         });
@@ -1562,7 +1576,7 @@ impl BmphoneApp {
                         ui.label(RichText::new("Mic Gain").size(12.5).color(pal.fg_muted));
                         changed |= ui
                             .add(
-                                egui::Slider::new(&mut prefs.audio.mic_gain_db, -12.0..=18.0)
+                                egui::Slider::new(&mut prefs.audio.mic_gain_db, -12.0..=24.0)
                                     .suffix(" dB")
                                     .fixed_decimals(0),
                             )
@@ -1607,6 +1621,17 @@ impl BmphoneApp {
                                 }
                             }
                         });
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Speaker Gain").size(12.5).color(pal.fg_muted));
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut prefs.audio.speaker_gain_db, -12.0..=18.0)
+                                    .suffix(" dB")
+                                    .fixed_decimals(0),
+                            )
+                            .changed();
+                    });
 
                     ui.add_space(6.0);
                     ui.columns(2, |cols| {
@@ -1683,12 +1708,17 @@ impl BmphoneApp {
                             });
                         }
                     });
-                    changed |= ui
-                        .checkbox(
-                            &mut prefs.audio.aec3_enabled,
-                            "Internal Pure-Rust AEC3 (48 kHz)",
-                        )
-                        .changed();
+                    let aec_btn_label = if prefs.audio.aec3_enabled {
+                        "Echo Cancellation (AEC3): ON"
+                    } else {
+                        "Echo Cancellation (AEC3): OFF — Clean Audio"
+                    };
+                    if outline_pill_button(ui, &pal, aec_btn_label, prefs.audio.aec3_enabled, 34.0)
+                        .clicked()
+                    {
+                        prefs.audio.aec3_enabled = !prefs.audio.aec3_enabled;
+                        changed = true;
+                    }
                     let telemetry_text = if !snap.active_calls.is_empty()
                         && prefs.audio.aec3_enabled
                     {

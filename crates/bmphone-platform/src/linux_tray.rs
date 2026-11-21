@@ -3,8 +3,10 @@
 //! SAFETY_AND_RT: Non-blocking `update_state` (change-deduplicated) and `poll_action` queue; zero blocking D-Bus calls on UI render threads.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
 use ksni::{Category, Handle, Icon, Status, ToolTip, Tray, TrayService};
@@ -147,6 +149,8 @@ pub struct LinuxTrayBackend {
     handle: Handle<SniTrayModel>,
     last_state: Mutex<TrayState>,
     actions: Arc<Mutex<VecDeque<TrayAction>>>,
+    watcher_available: Arc<AtomicBool>,
+    stop_watcher: Arc<AtomicBool>,
 }
 
 impl Default for LinuxTrayBackend {
@@ -171,17 +175,37 @@ impl LinuxTrayBackend {
                 let _ = service.run();
             });
 
+        let watcher_available = Arc::new(AtomicBool::new(has_status_notifier_watcher()));
+        let stop_watcher = Arc::new(AtomicBool::new(false));
+        let watcher_flag = Arc::clone(&watcher_available);
+        let watcher_stop = Arc::clone(&stop_watcher);
+        let _ = thread::Builder::new()
+            .name("bmphone-sni-watcher".to_string())
+            .spawn(move || {
+                while !watcher_stop.load(Ordering::Acquire) {
+                    for _ in 0..12 {
+                        if watcher_stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                    watcher_flag.store(has_status_notifier_watcher(), Ordering::Release);
+                }
+            });
+
         Self {
             handle,
             last_state: Mutex::new(TrayState::default()),
             actions,
+            watcher_available,
+            stop_watcher,
         }
     }
 }
 
 impl TrayBackend for LinuxTrayBackend {
     fn is_available(&self) -> bool {
-        has_status_notifier_watcher()
+        self.watcher_available.load(Ordering::Acquire)
     }
 
     fn update_state(&self, state: &TrayState) {
@@ -208,6 +232,7 @@ impl TrayBackend for LinuxTrayBackend {
 
 impl Drop for LinuxTrayBackend {
     fn drop(&mut self) {
+        self.stop_watcher.store(true, Ordering::Release);
         self.handle.shutdown();
     }
 }

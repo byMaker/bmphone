@@ -194,6 +194,9 @@ pub enum UiCommand {
     SetVisualizerStyle {
         style: VisualizerStyle,
     },
+    SetAecEnabled {
+        enabled: bool,
+    },
     SetDoNotDisturb {
         enabled: bool,
     },

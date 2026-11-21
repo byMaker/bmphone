@@ -136,6 +136,8 @@ impl SingleFocusAudioHub {
         Box::new(EngineAudioBridge {
             slot_id,
             hub: Arc::clone(self),
+            tx_primed: false,
+            last_tx_sample: 0,
         })
     }
 
@@ -206,6 +208,8 @@ impl SingleFocusAudioHub {
 pub struct EngineAudioBridge {
     slot_id: u64,
     hub: Arc<SingleFocusAudioHub>,
+    tx_primed: bool,
+    last_tx_sample: i16,
 }
 
 impl AudioPort for EngineAudioBridge {
@@ -218,26 +222,50 @@ impl AudioPort for EngineAudioBridge {
     }
 
     fn capture_frame_20ms(&mut self) -> Vec<i16> {
+        const TX_PREROLL_SAMPLES: usize = PCM_FRAME_SAMPLES_48KHZ_20MS + 480; // 30 ms
+        const UNDERRUN_RAMP_SAMPLES: usize = 64;
+
         let mut frame = vec![0i16; PCM_FRAME_SAMPLES_48KHZ_20MS];
         if !self.hub.is_slot_focused(self.slot_id) {
+            self.tx_primed = false;
+            self.last_tx_sample = 0;
             return frame;
         }
+
+        let mut got_full_frame = false;
         {
             let mut queues = self
                 .hub
                 .engine_queues
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let avail = queues.mic_rx.slots().min(PCM_FRAME_SAMPLES_48KHZ_20MS);
-            if avail > 0 {
-                if let Ok(chunk) = queues.mic_rx.read_chunk(avail) {
+            let avail = queues.mic_rx.slots();
+            if !self.tx_primed && avail >= TX_PREROLL_SAMPLES {
+                self.tx_primed = true;
+            }
+            if self.tx_primed && avail >= PCM_FRAME_SAMPLES_48KHZ_20MS {
+                if let Ok(chunk) = queues.mic_rx.read_chunk(PCM_FRAME_SAMPLES_48KHZ_20MS) {
                     let (first, second) = chunk.as_slices();
                     frame[..first.len()].copy_from_slice(first);
-                    frame[first.len()..avail].copy_from_slice(second);
+                    frame[first.len()..PCM_FRAME_SAMPLES_48KHZ_20MS].copy_from_slice(second);
                     chunk.commit_all();
+                    self.last_tx_sample = frame[PCM_FRAME_SAMPLES_48KHZ_20MS - 1];
+                    got_full_frame = true;
                 }
+            } else {
+                self.tx_primed = false;
             }
         }
+
+        if !got_full_frame && self.last_tx_sample != 0 {
+            let start = i32::from(self.last_tx_sample);
+            for (i, sample) in frame.iter_mut().take(UNDERRUN_RAMP_SAMPLES).enumerate() {
+                let remain = (UNDERRUN_RAMP_SAMPLES - i) as i32;
+                *sample = ((start * remain) / (UNDERRUN_RAMP_SAMPLES as i32)) as i16;
+            }
+            self.last_tx_sample = 0;
+        }
+
         if self.hub.is_muted() {
             frame.fill(0);
             self.hub.telemetry.update_tx(0.0, [0.0; 3]);
@@ -282,9 +310,9 @@ mod tests {
 
         hub.acquire_focus("acc-a", "call-1");
 
-        // Push 960 mic samples from RT side -> only focused bridge_a reads them.
-        let mic_in = vec![9_000i16; 960];
-        assert_eq!(rt.push_captured_samples_rt(&mic_in), 960);
+        // Push 1440 mic samples (30 ms pre-roll) from RT side -> only focused bridge_a reads them.
+        let mic_in = vec![9_000i16; 1_440];
+        assert_eq!(rt.push_captured_samples_rt(&mic_in), 1_440);
         let unfocused_tx = bridge_b.capture_frame_20ms();
         assert!(unfocused_tx.iter().all(|&s| s == 0));
         let focused_tx = bridge_a.capture_frame_20ms();

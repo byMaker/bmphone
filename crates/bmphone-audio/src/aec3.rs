@@ -30,6 +30,8 @@ pub struct Aec3Pipeline {
     erle_db_smoothed: f32,
     last_delay_ms: u16,
     stream_delay_ms: u16,
+    dt_hangover_blocks: u8,
+    nlp_gain_smoothed: f32,
 }
 
 impl Default for Aec3Pipeline {
@@ -50,6 +52,8 @@ impl Aec3Pipeline {
             erle_db_smoothed: 0.0,
             last_delay_ms: 40,
             stream_delay_ms: 40,
+            dt_hangover_blocks: 0,
+            nlp_gain_smoothed: 1.0,
         }
     }
 
@@ -61,6 +65,8 @@ impl Aec3Pipeline {
         self.near_energy_env = 0.0;
         self.err_energy_env = 0.0;
         self.erle_db_smoothed = 0.0;
+        self.dt_hangover_blocks = 0;
+        self.nlp_gain_smoothed = 1.0;
     }
 
     pub fn metrics(&self, drift_adjustments: u32) -> Aec3Metrics {
@@ -124,9 +130,15 @@ impl Aec3Pipeline {
         far_window_pow /= SUBBLOCK_16K as f32;
         self.near_energy_env = 0.70 * self.near_energy_env + 0.30 * mic_pow;
 
-        // Geigel + near/far energy ratio double-talk guard.
+        // Geigel + near/far energy ratio double-talk guard with 150 ms speech hangover.
         let far_ref_pow = self.far_energy_env.max(far_window_pow);
-        let double_talk = mic_pow > far_ref_pow * 1.45 + 1.5e-5;
+        let raw_dt = mic_pow > far_ref_pow * 0.50 + 8e-6;
+        if raw_dt {
+            self.dt_hangover_blocks = 15;
+        } else {
+            self.dt_hangover_blocks = self.dt_hangover_blocks.saturating_sub(1);
+        }
+        let double_talk = raw_dt || self.dt_hangover_blocks > 0;
         let far_active = far_ref_pow > 1.5e-6;
         let mu = if double_talk {
             0.0
@@ -177,21 +189,26 @@ impl Aec3Pipeline {
             self.erle_db_smoothed = 0.80 * self.erle_db_smoothed + 0.20 * erle;
         }
 
-        // Nonlinear residual echo suppressor + high-band coherence gate.
-        let echo_dominated = far_active
-            && !double_talk
-            && (echo_est_pow > 0.15 * mic_pow || err_pow < 0.35 * far_ref_pow);
-        let nlp_gain = if echo_dominated {
+        // Smooth nonlinear residual echo suppressor + high-band coherence gate.
+        let echo_dominated =
+            far_active && !double_talk && echo_est_pow > 0.30 * mic_pow && err_pow < 0.60 * mic_pow;
+        let target_nlp = if echo_dominated {
             let clean_ratio = (err_pow / (far_ref_pow + err_pow + 1e-9)).clamp(0.0, 1.0);
-            (clean_ratio * 0.45).clamp(NLP_MIN_GAIN, 0.35)
+            (clean_ratio * 0.45).clamp(NLP_MIN_GAIN, 0.40)
         } else {
             1.0
         };
+        if target_nlp < self.nlp_gain_smoothed {
+            self.nlp_gain_smoothed = 0.75 * self.nlp_gain_smoothed + 0.25 * target_nlp;
+        } else {
+            self.nlp_gain_smoothed = 0.50 * self.nlp_gain_smoothed + 0.50 * 1.0;
+        }
+        let nlp_gain = self.nlp_gain_smoothed;
 
         for s in &mut err_16k {
             *s *= nlp_gain;
         }
-        let high_gain = if echo_dominated { nlp_gain } else { 1.0 };
+        let high_gain = nlp_gain;
 
         let mut out_low_48k = [0.0_f32; AEC3_SUBBLOCK_SAMPLES_10MS];
         upsample_1to3(&err_16k, &mut out_low_48k);

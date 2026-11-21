@@ -651,6 +651,21 @@ impl PhoneController {
                 self.storage.save_preferences(&self.preferences)?;
                 Ok(None)
             }
+            UiCommand::SetAecEnabled { enabled } => {
+                self.preferences.audio.aec3_enabled = enabled;
+                self.storage.save_preferences(&self.preferences)?;
+                self.sync_audio_preferences();
+                self.logs.push(
+                    LogLevel::Info,
+                    "AUDIO",
+                    if enabled {
+                        "AEC3 echo cancellation enabled".to_string()
+                    } else {
+                        "AEC3 echo cancellation disabled (clean direct audio)".to_string()
+                    },
+                );
+                Ok(None)
+            }
             UiCommand::SetDoNotDisturb { enabled } => {
                 self.preferences.do_not_disturb = enabled;
                 self.storage.save_preferences(&self.preferences)?;
@@ -1424,6 +1439,7 @@ impl PhoneController {
                 ringtone_id: a.ringtone_id.clone(),
                 aec3_enabled: a.aec3_enabled,
                 mic_gain_db: a.mic_gain_db,
+                speaker_gain_db: a.speaker_gain_db,
             });
         }
     }

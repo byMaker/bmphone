@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use bmsip_media::condition_mic_frame;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     Device, Host, SampleFormat, Stream, StreamConfig, SupportedStreamConfig,
@@ -66,6 +67,7 @@ pub struct AudioEngineSettings {
     pub ringtone_id: String,
     pub aec3_enabled: bool,
     pub mic_gain_db: f32,
+    pub speaker_gain_db: f32,
 }
 
 impl Default for AudioEngineSettings {
@@ -75,7 +77,8 @@ impl Default for AudioEngineSettings {
             output_device: None,
             ringtone_id: RINGTONE_PRESETS[0].id.to_string(),
             aec3_enabled: true,
-            mic_gain_db: 0.0,
+            mic_gain_db: 6.0,
+            speaker_gain_db: 0.0,
         }
     }
 }
@@ -390,8 +393,8 @@ fn run_dsp_worker(
     let mut aec3 = Aec3Pipeline::new();
     let mut tone_player = TonePlayer::new();
     let mut in_resampler = LinearResampler::new(CANONICAL_SAMPLE_RATE_HZ, CANONICAL_SAMPLE_RATE_HZ);
-    let mut in_drift = DriftCompensator::with_bounds(480, 4_800);
-    let mut out_drift = DriftCompensator::with_bounds(480, 4_800);
+    let mut in_drift = DriftCompensator::with_bounds(480, 5_760);
+    let mut out_drift = DriftCompensator::with_bounds(480, 5_760);
 
     // Pre-allocated worker buffers (zero allocation inside steady-state 10 ms ticks).
     let mut capture_stage = vec![0i16; CAPTURE_STAGE_MAX_SAMPLES + 2_048];
@@ -556,8 +559,8 @@ fn run_dsp_worker(
                 } else if let Some(mut stream) =
                     open_output_stream(&host, settings.output_device.as_deref())
                 {
-                    // Pre-seed 20 ms of silence into voice ring to cushion first callback wakeup.
-                    let silence = [0i16; 960];
+                    // Pre-seed 30 ms of silence into voice ring to cushion first callback wakeup.
+                    let silence = [0i16; 1_440];
                     push_producer(&mut stream.voice_tx, &silence);
                     active_output = Some(stream);
                 } else {
@@ -571,11 +574,12 @@ fn run_dsp_worker(
             }
         }
 
-        // 1. Pull far-end voice playback (`speaker_rx` -> `AEC3 render ref` -> `cpal voice_tx`).
+        // 1. Pull far-end voice playback (`speaker_rx` -> `Speaker Gain` -> `AEC3 render ref` -> `cpal voice_tx`).
         if let Some(ep) = endpoints.as_mut() {
             if call_state.voice_active {
-                let mut popped_any = false;
-                for _ in 0..2 {
+                let spk_gain_q8 = db_to_gain_q8(settings.speaker_gain_db, 18.0);
+                let max_blocks = if ep.speaker_rx.slots() >= 2_400 { 2 } else { 1 };
+                for _ in 0..max_blocks {
                     if ep.speaker_rx.slots() < AEC3_SUBBLOCK_SAMPLES_10MS {
                         break;
                     }
@@ -584,11 +588,13 @@ fn run_dsp_worker(
                     if got == 0 {
                         break;
                     }
-                    popped_any = true;
+                    if (spk_gain_q8 as i32 - 256).abs() > 2 {
+                        condition_mic_frame(&mut far_block, 0, spk_gain_q8);
+                    }
                     let out_fill_samples = active_output
                         .as_ref()
                         .map(|o| SPSC_RING_CAPACITY_SAMPLES.saturating_sub(o.voice_tx.slots()))
-                        .unwrap_or(960);
+                        .unwrap_or(1_440);
                     let delay_ms = (((out_fill_samples as u32) * 1_000) / CANONICAL_SAMPLE_RATE_HZ)
                         .saturating_add(20)
                         .clamp(10, 280) as u16;
@@ -602,7 +608,6 @@ fn run_dsp_worker(
                         push_producer(&mut out.voice_tx, &adapted[..n]);
                     }
                 }
-                let _ = popped_any;
             } else if ep.speaker_rx.slots() > 0 {
                 drain_consumer(&mut ep.speaker_rx);
             }
@@ -667,7 +672,7 @@ fn run_dsp_worker(
                 capture_stage_len = CAPTURE_STAGE_TRIM_TO;
             }
 
-            let gain_linear = db_to_linear_gain(settings.mic_gain_db);
+            let mic_gain_q8 = db_to_gain_q8(settings.mic_gain_db, 24.0);
             let mut processed_blocks = 0u8;
             while capture_stage_len >= AEC3_SUBBLOCK_SAMPLES_10MS && processed_blocks < 4 {
                 let mut block = [0i16; AEC3_SUBBLOCK_SAMPLES_10MS];
@@ -680,8 +685,8 @@ fn run_dsp_worker(
                     aec3.process_capture_10ms(&mut block);
                 }
 
-                if (gain_linear - 1.0).abs() > 0.01 {
-                    apply_soft_gain(&mut block, gain_linear);
+                if (mic_gain_q8 as i32 - 256).abs() > 2 {
+                    condition_mic_frame(&mut block, 0, mic_gain_q8);
                 }
 
                 let block_vu = compute_vu_rms(&block);
@@ -755,7 +760,46 @@ fn find_output_device(host: &Host, preferred: Option<&str>) -> Option<Device> {
     host.default_output_device()
 }
 
-fn select_preferred_config(
+fn select_preferred_input_config(
+    default_cfg: Option<SupportedStreamConfig>,
+    supported: Vec<SupportedStreamConfigRange>,
+) -> Option<(StreamConfig, SampleFormat)> {
+    if let Some(def) = &default_cfg {
+        let fmt = def.sample_format();
+        if def.channels() == 1
+            && def.sample_rate().0 == CANONICAL_SAMPLE_RATE_HZ
+            && matches!(
+                fmt,
+                SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+            )
+        {
+            return Some((def.clone().into(), fmt));
+        }
+    }
+
+    for target_ch in [1u16, 2u16] {
+        for range in &supported {
+            let fmt = range.sample_format();
+            if !matches!(
+                fmt,
+                SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+            ) {
+                continue;
+            }
+            if range.channels() == target_ch
+                && range.min_sample_rate().0 <= CANONICAL_SAMPLE_RATE_HZ
+                && range.max_sample_rate().0 >= CANONICAL_SAMPLE_RATE_HZ
+            {
+                let chosen = range.with_sample_rate(cpal::SampleRate(CANONICAL_SAMPLE_RATE_HZ));
+                return Some((chosen.into(), fmt));
+            }
+        }
+    }
+
+    select_preferred_output_config(default_cfg, supported)
+}
+
+fn select_preferred_output_config(
     default_cfg: Option<SupportedStreamConfig>,
     supported: Vec<SupportedStreamConfigRange>,
 ) -> Option<(StreamConfig, SampleFormat)> {
@@ -802,7 +846,7 @@ fn open_input_stream(host: &Host, preferred: Option<&str>) -> Option<ActiveInput
         .ok()
         .map(|ranges| ranges.collect())
         .unwrap_or_default();
-    let (stream_cfg, sample_format) = select_preferred_config(default_cfg, supported)?;
+    let (stream_cfg, sample_format) = select_preferred_input_config(default_cfg, supported)?;
     let channels = (stream_cfg.channels as usize).max(1);
     let sample_rate_hz = stream_cfg.sample_rate.0;
 
@@ -862,7 +906,7 @@ fn open_output_stream(host: &Host, preferred: Option<&str>) -> Option<ActiveOutp
         .ok()
         .map(|ranges| ranges.collect())
         .unwrap_or_default();
-    let (stream_cfg, sample_format) = select_preferred_config(default_cfg, supported)?;
+    let (stream_cfg, sample_format) = select_preferred_output_config(default_cfg, supported)?;
     let channels = (stream_cfg.channels as usize).max(1);
     let out_rate_hz = stream_cfg.sample_rate.0;
 
@@ -951,11 +995,30 @@ fn push_mono_f32(tx: &mut Producer<i16>, data: &[f32], channels: usize) {
     let mut count = 0usize;
     let ch_f = channels as f32;
     for frame in data.chunks_exact(channels) {
-        let mut sum = 0.0_f32;
-        for &s in frame {
-            sum += s;
-        }
-        let mono = ((sum / ch_f).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        let mono_f = if channels == 1 {
+            frame[0]
+        } else if channels == 2 {
+            let a = frame[0];
+            let b = frame[1];
+            let aa = a.abs();
+            let bb = b.abs();
+            if aa.min(bb) < aa.max(bb) * 0.15 {
+                if aa >= bb {
+                    a
+                } else {
+                    b
+                }
+            } else {
+                0.5 * (a + b)
+            }
+        } else {
+            let mut sum = 0.0_f32;
+            for &s in frame {
+                sum += s;
+            }
+            sum / ch_f
+        };
+        let mono = (mono_f.clamp(-1.0, 1.0) * 32767.0).round() as i16;
         buf[count] = mono;
         count += 1;
         if count == buf.len() {
@@ -973,11 +1036,30 @@ fn push_mono_i16(tx: &mut Producer<i16>, data: &[i16], channels: usize) {
     let mut count = 0usize;
     let ch_i = channels as i32;
     for frame in data.chunks_exact(channels) {
-        let mut sum = 0i32;
-        for &s in frame {
-            sum += s as i32;
-        }
-        buf[count] = (sum / ch_i) as i16;
+        let mono_i = if channels == 1 {
+            frame[0] as i32
+        } else if channels == 2 {
+            let a = frame[0] as i32;
+            let b = frame[1] as i32;
+            let aa = a.abs();
+            let bb = b.abs();
+            if (aa.min(bb) as f32) < (aa.max(bb) as f32) * 0.15 {
+                if aa >= bb {
+                    a
+                } else {
+                    b
+                }
+            } else {
+                (a + b) / 2
+            }
+        } else {
+            let mut sum = 0i32;
+            for &s in frame {
+                sum += s as i32;
+            }
+            sum / ch_i
+        };
+        buf[count] = mono_i.clamp(-32768, 32767) as i16;
         count += 1;
         if count == buf.len() {
             push_producer(tx, &buf[..count]);
@@ -994,11 +1076,30 @@ fn push_mono_u16(tx: &mut Producer<i16>, data: &[u16], channels: usize) {
     let mut count = 0usize;
     let ch_i = channels as i32;
     for frame in data.chunks_exact(channels) {
-        let mut sum = 0i32;
-        for &s in frame {
-            sum += (s as i32) - 32_768;
-        }
-        buf[count] = (sum / ch_i).clamp(-32768, 32767) as i16;
+        let mono_i = if channels == 1 {
+            (frame[0] as i32) - 32_768
+        } else if channels == 2 {
+            let a = (frame[0] as i32) - 32_768;
+            let b = (frame[1] as i32) - 32_768;
+            let aa = a.abs();
+            let bb = b.abs();
+            if (aa.min(bb) as f32) < (aa.max(bb) as f32) * 0.15 {
+                if aa >= bb {
+                    a
+                } else {
+                    b
+                }
+            } else {
+                (a + b) / 2
+            }
+        } else {
+            let mut sum = 0i32;
+            for &s in frame {
+                sum += (s as i32) - 32_768;
+            }
+            sum / ch_i
+        };
+        buf[count] = mono_i.clamp(-32768, 32767) as i16;
         count += 1;
         if count == buf.len() {
             push_producer(tx, &buf[..count]);
@@ -1221,27 +1322,14 @@ fn drain_consumer(rx: &mut Consumer<i16>) {
     }
 }
 
-fn db_to_linear_gain(db: f32) -> f32 {
+fn db_to_gain_q8(db: f32, max_db: f32) -> u16 {
     let clamped = if db.is_finite() {
-        db.clamp(-12.0, 24.0)
+        db.clamp(-12.0, max_db)
     } else {
         0.0
     };
-    10.0_f32.powf(clamped / 20.0)
-}
-
-fn apply_soft_gain(samples: &mut [i16], gain: f32) {
-    for s in samples.iter_mut() {
-        let scaled = (*s as f32) * gain;
-        let normalized = scaled / 32768.0;
-        let soft = if normalized.abs() <= 0.85 {
-            normalized
-        } else {
-            let excess = normalized.abs() - 0.85;
-            normalized.signum() * (0.85 + 0.15 * (1.0 - (-excess * 6.0).exp()))
-        };
-        *s = (soft.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-    }
+    let linear = 10.0_f32.powf(clamped / 20.0);
+    (linear * 256.0).round().clamp(1.0, 4096.0) as u16
 }
 
 fn compute_vu_rms(samples: &[i16]) -> f32 {

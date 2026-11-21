@@ -370,6 +370,8 @@ pub struct AudioPreferences {
     pub ringtone_id: String,
     pub aec3_enabled: bool,
     pub mic_gain_db: f32,
+    #[serde(default)]
+    pub speaker_gain_db: f32,
     pub visualizer: VisualizerConfig,
 }
 
@@ -380,7 +382,8 @@ impl Default for AudioPreferences {
             output_device: None,
             ringtone_id: "yaru_soft_pulse".to_string(),
             aec3_enabled: true,
-            mic_gain_db: 0.0,
+            mic_gain_db: 6.0,
+            speaker_gain_db: 0.0,
             visualizer: VisualizerConfig::default(),
         }
     }

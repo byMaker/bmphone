@@ -5,6 +5,16 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-11-21
+
+### Fixed
+- `bmphone-platform::linux_tray` & `bmphone-app`: cached `StatusNotifierWatcher` D-Bus availability on a background worker (`3 s` interval) instead of executing synchronous `NameHasOwner` IPC on every UI frame, and initiated `ViewportCommand::StartDrag` directly on pointer press in the HeaderBar for smooth Wayland/X11 window movement.
+- `bmphone-audio::router` & `bmphone-audio::engine`: added `30 ms` TX SPSC pre-roll with zero-ramp underrun concealment (`EngineAudioBridge::capture_frame_20ms`), preferred mono `48 kHz` input stream selection, lossless dominant-channel extraction for dual-channel mono headsets, `1`-block/`10 ms` speaker playout pacing with `30 ms` output pre-seed, and `speaker_gain_db` / boosted default `+6 dB` mic gain via soft-knee limiting.
+- `bmphone-audio::aec3`: added a `150 ms` double-talk speech hangover and smoothed NLP release curves so loopback/echo-test speech does not progressively fade out.
+
+### Added
+- `bmphone-storage`, `bmphone-core`, & `bmphone-app`: added live in-call `AEC: ON / OFF` toggle pill (`UiCommand::SetAecEnabled`), prominent `Settings -> Audio` echo cancellation toggle button, expanded `-12..+24 dB` Mic Gain slider, and `-12..+18 dB` Speaker Gain control.
+
 ## [0.3.0] - 2026-11-21
 
 ### Added

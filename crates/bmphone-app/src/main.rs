@@ -114,7 +114,7 @@ fn main() -> ExitCode {
                 .name("bmphone-ui-heartbeat".to_string())
                 .spawn(move || {
                     while !stop_hb_worker.load(Ordering::Acquire) {
-                        thread::sleep(Duration::from_millis(120));
+                        thread::sleep(Duration::from_millis(250));
                         egui_ctx.request_repaint();
                     }
                 });
