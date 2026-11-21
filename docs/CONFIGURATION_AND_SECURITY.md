@@ -5,8 +5,8 @@
 `bmphone-platform::AppPaths` resolves standard Linux XDG user directories (`com.bymaker.bmphone`):
 
 - **Configuration (`~/.config/bmphone/`):**
-  - `accounts.json` — Secret-free multi-account SIP profiles (`AccountProfile`).
-  - `preferences.json` — Default outbound line, close-to-tray policy, DND flag, audio/ringtone devices, `AEC3` toggle, and selected `VisualizerStyle`.
+  - `accounts.json` — Secret-free multi-account SIP profiles (`AccountProfile`) including per-account `preferred_codecs` order (`Opus`, `G.722`, `PCMU`, `PCMA`), `dtmf_mode` (`rfc4733`, `sip_info`, `dual`), TLS options (`tls_server_name`, `tls_accept_invalid_certs`), and SRTP policy.
+  - `preferences.json` — Default outbound line, close-to-tray policy, DND flag, audio/ringtone devices, `mic_gain_db` / `speaker_gain_db`, `AEC3` toggle, and selected `VisualizerStyle`.
 - **Application Data (`~/.local/share/bmphone/`):**
   - `contacts.json` — Directory entries (`ContactEntry`) with optional per-contact preferred outbound account.
   - `recents.json` — Bounded call history (`MAX_RECENTS_ENTRIES = 500`).
@@ -31,11 +31,18 @@ SIP passwords and private keys are **never** written to `accounts.json`, CLI arg
 `AccountProfile::validate` enforces RFC 4568 §8 security invariants before persisting or starting an engine:
 
 - `SrtpPolicy::SdesRequired` **requires** `SipTransportKind::Tls` (`sips:` / port `5061` by default) so SDES `a=crypto:` master keys are never transmitted in cleartext over untrusted networks.
-- `allow_lab_cleartext_sdes` defaults to `false` and exists strictly for isolated container interoperability tests.
+- `allow_lab_cleartext_sdes` defaults to `false` and exists strictly for isolated container/lab interoperability tests.
+- When `Transport == TLS`, `Settings -> Accounts` allows configuring an optional TLS SNI hostname (`tls_server_name`) and self-signed lab certificate acceptance (`tls_accept_invalid_certs`).
 
 ---
 
-## 4. Redacted Application Logs & Black-Box Call Traces
+## 4. Network Recovery (`NetworkChanged`)
+
+`PhoneController` probes the active outbound UDP route address every `5 s` (`tick`) for non-loopback bindings. When a VPN tunnel connects/disconnects or the workstation switches between Wi-Fi and Ethernet, `PhoneController` automatically logs `[NET]` and triggers `EngineCommand::NetworkChanged` + re-`REGISTER` across all enabled engines. Users can also invoke manual recovery anytime from the HeaderBar dropdown via **`Reconnect`**.
+
+---
+
+## 5. Redacted Application Logs & Black-Box Call Traces
 
 - **`AppLogBuffer` (`Settings -> Logs`):** Bounded in-memory ring buffer (`1000` entries) that automatically scrubs registered account passwords, SIP `Authorization:` / `Proxy-Authorization:` headers, and `inline:` SDES key material prior to storage and clipboard export.
-- **Black-Box JSON Traces:** When a call terminates (or on explicit `ExportCallBlackBox`), `bmphone-core` captures the structured `bmsip` Flight Recorder JSON containing SIP state transitions, timer firings, and RTP/RTCP counters without exposing credential material.
+- **Black-Box JSON Traces:** When a call terminates (or on explicit `ExportCallBlackBox` / **`Export Call Black-Box JSON`** button in `Settings -> Logs`), `bmphone-core` captures the structured `bmsip` Flight Recorder JSON containing SIP state transitions, timer firings, and RTP/RTCP counters without exposing credential material.

@@ -10,13 +10,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bmphone_core::{
     AccountId, AccountProfile, AccountRegistrationStatus, AppLogBuffer, CallLinePhase,
-    CallOutcomeRecord, ControllerDeps, InMemoryCredentialStore, NoopNotificationBackend,
-    NoopTrayBackend, PhoneController, RedactedSecret, SingleFocusAudioHub, SipTransportKind,
-    SrtpPolicy, StorageManager, UiCommand,
+    CallOutcomeRecord, CodecChoice, ControllerDeps, DtmfMode, InMemoryCredentialStore, LogLevel,
+    NoopNotificationBackend, NoopTrayBackend, PhoneController, RedactedSecret, SingleFocusAudioHub,
+    SipTransportKind, SrtpPolicy, StorageManager, UiCommand,
 };
 use bmsip_core::dialog::UaConfig;
+use bmsip_core::sdp::RtpCodec;
 use bmsip_core::sip::SipUri;
 use bmsip_engine::{EngineCommand, EngineConfig, EngineEvent, NullAudioPort, SipEngine};
+use bmsip_media::DtmfDigit;
 
 fn temp_test_root(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -37,6 +39,15 @@ fn spawn_p2p_peer(username: &str, outbound_target_addr: SocketAddr) -> (SipEngin
         0,
     );
     ua.expires_secs = 0;
+    ua.supported_codecs = vec![
+        RtpCodec::opus(),
+        RtpCodec::g722(),
+        RtpCodec::pcmu(),
+        RtpCodec::pcma(),
+        RtpCodec::telephone_event_48k(102),
+        RtpCodec::cn(),
+        RtpCodec::telephone_event(101),
+    ];
     let cfg = EngineConfig::new(ua, outbound_target_addr, bind_ip, 0);
     let engine = SipEngine::spawn(cfg, Box::new(NullAudioPort::default())).unwrap();
     let addr = engine.local_sip_addr();
@@ -400,6 +411,187 @@ fn asterisk_multi_account_registration_and_tls_srtp_call_if_lab_available() {
     assert!(!exported_logs.contains("secret1001"));
     assert!(!exported_logs.contains("secret1004"));
 
+    controller.handle_command(UiCommand::Shutdown).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stage4_codec_priority_dtmf_attended_transfer_and_network_recovery() {
+    let root = temp_test_root("stage4-telephony");
+    let deps = ControllerDeps {
+        storage: StorageManager::single_root(&root),
+        credentials: Arc::new(InMemoryCredentialStore::new()),
+        logs: Arc::new(AppLogBuffer::new(512)),
+        audio_hub: Arc::new(SingleFocusAudioHub::new()),
+        audio_runtime: None,
+        tray: Arc::new(NoopTrayBackend),
+        notifications: Arc::new(NoopNotificationBackend),
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+    let mut controller = PhoneController::boot(deps).unwrap();
+
+    let placeholder_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5060);
+    let (peer1, peer1_addr) = spawn_p2p_peer("peer1", placeholder_addr);
+
+    let acc_id = AccountId::new("pro-line").unwrap();
+    let mut acc = AccountProfile::new(
+        acc_id.clone(),
+        "Pro Line",
+        "alice",
+        "127.0.0.1",
+        "127.0.0.1",
+    );
+    acc.registrar_port = peer1_addr.port();
+    acc.expires_secs = 0;
+    acc.preferred_codecs = vec![CodecChoice::G722, CodecChoice::Pcmu];
+    acc.dtmf_mode = DtmfMode::Dual;
+
+    controller
+        .handle_command(UiCommand::UpsertAccount {
+            profile: acc,
+            password: None,
+        })
+        .unwrap();
+
+    let acc_local_addr = controller.account_local_sip_addr(&acc_id).unwrap();
+    let (peer2, _peer2_addr) = spawn_p2p_peer("peer2", acc_local_addr);
+
+    // 1. Dial Peer 1 and confirm G.722 priority wins negotiation.
+    controller
+        .handle_command(UiCommand::Dial {
+            account_id: Some(acc_id.clone()),
+            target: format!("sip:peer1@{peer1_addr}"),
+        })
+        .unwrap();
+
+    assert!(wait_until(&mut controller, Duration::from_secs(4), |c| {
+        while let Some(ev) = peer1.try_recv_event() {
+            if let EngineEvent::IncomingCall { call_id, .. } = ev {
+                peer1
+                    .send_command(EngineCommand::Answer { call_id })
+                    .unwrap();
+            }
+        }
+        c.snapshot()
+            .active_calls
+            .iter()
+            .any(|l| l.phase == CallLinePhase::Active)
+    }));
+
+    let call1 = controller.snapshot().active_calls[0].clone();
+    assert_eq!(call1.negotiated_codec.as_deref(), Some("G722"));
+    let call1_id = call1.call_id;
+
+    // 2. Send DTMF '5' (Dual mode) and verify peer1 receives DtmfDigit::D5 + history recorded.
+    controller
+        .handle_command(UiCommand::SendDtmf {
+            account_id: acc_id.clone(),
+            call_id: call1_id.clone(),
+            digit: '5',
+        })
+        .unwrap();
+
+    let mut peer1_got_dtmf = false;
+    assert!(wait_until(&mut controller, Duration::from_secs(4), |c| {
+        while let Some(ev) = peer1.try_recv_event() {
+            if let EngineEvent::DtmfReceived { digit, .. } = ev {
+                if digit == DtmfDigit::D5 {
+                    peer1_got_dtmf = true;
+                }
+            }
+        }
+        peer1_got_dtmf
+            && c.snapshot()
+                .active_calls
+                .iter()
+                .any(|l| l.call_id == call1_id && l.dtmf_history == "5")
+    }));
+
+    // 3. Peer 2 places an inbound consultation call to Pro Line; Answer -> auto-holds Peer 1!
+    peer2
+        .send_command(EngineCommand::Dial {
+            target_uri: SipUri::parse(&format!("sip:alice@{acc_local_addr}")).unwrap(),
+        })
+        .unwrap();
+
+    assert!(wait_until(&mut controller, Duration::from_secs(4), |c| {
+        let _ = peer1.try_recv_event();
+        let _ = peer2.try_recv_event();
+        c.snapshot()
+            .active_calls
+            .iter()
+            .any(|l| l.call_id != call1_id && l.phase == CallLinePhase::Incoming)
+    }));
+
+    let call2_id = controller
+        .snapshot()
+        .active_calls
+        .iter()
+        .find(|l| l.call_id != call1_id)
+        .unwrap()
+        .call_id
+        .clone();
+
+    controller
+        .handle_command(UiCommand::Answer {
+            account_id: acc_id.clone(),
+            call_id: call2_id.clone(),
+        })
+        .unwrap();
+
+    assert!(wait_until(&mut controller, Duration::from_secs(4), |c| {
+        let _ = peer1.try_recv_event();
+        let _ = peer2.try_recv_event();
+        let s = c.snapshot();
+        let call2_active = s
+            .active_calls
+            .iter()
+            .any(|l| l.call_id == call2_id && l.phase == CallLinePhase::Active);
+        let call1_held = s
+            .active_calls
+            .iter()
+            .any(|l| l.call_id == call1_id && l.phase.is_locally_held());
+        call2_active && call1_held
+    }));
+
+    // 4. Execute Attended Transfer (call2 -> call1) and confirm Peer 2 receives REFER w/ Replaces.
+    controller
+        .handle_command(UiCommand::AttendedTransfer {
+            account_id: acc_id,
+            call_id: call2_id,
+            target_call_id: call1_id,
+        })
+        .unwrap();
+
+    let mut peer2_saw_replaces_refer = false;
+    assert!(wait_until(&mut controller, Duration::from_secs(4), |_c| {
+        let _ = peer1.try_recv_event();
+        while let Some(ev) = peer2.try_recv_event() {
+            if let EngineEvent::CallTransferRequested { refer_to, .. } = ev {
+                if refer_to.to_ascii_lowercase().contains("replaces") {
+                    peer2_saw_replaces_refer = true;
+                }
+            }
+        }
+        peer2_saw_replaces_refer
+    }));
+
+    // 5. Trigger NetworkChanged recovery cleanly with zero ERROR logs.
+    controller
+        .handle_command(UiCommand::ReconnectNetwork)
+        .unwrap();
+    controller.tick();
+    assert!(
+        controller
+            .log_buffer()
+            .export_text(LogLevel::Error)
+            .is_empty(),
+        "unexpected ERROR logs during Stage 4 test:\n{}",
+        controller.log_buffer().export_text(LogLevel::Error)
+    );
+
+    let _ = peer1.shutdown();
+    let _ = peer2.shutdown();
     controller.handle_command(UiCommand::Shutdown).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -7,10 +7,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bmphone_core::{
     find_ringtone_preset, AccountId, AccountProfile, AccountRegistrationStatus, ActiveCallLine,
-    AppStateSnapshot, CallDirectionRecord, CallLinePhase, CallOutcomeRecord, ContactEntry,
-    ContactId, InstanceWakeEvent, LogLevel, MicTestPhase, PhoneController, RecentsFilter,
-    RedactedSecret, SingleInstanceHandle, SipTransportKind, SrtpPolicy, StorageManager,
-    ThemeDetector, ThemeMode, UiCommand, VisualizerStyle, VoiceVisSnapshot, RINGTONE_PRESETS,
+    AppStateSnapshot, CallDirectionRecord, CallLinePhase, CallOutcomeRecord, CodecChoice,
+    ContactEntry, ContactId, DtmfMode, InstanceWakeEvent, LogLevel, MicTestPhase, PhoneController,
+    RecentsFilter, RedactedSecret, SingleInstanceHandle, SipTransportKind, SrtpPolicy,
+    StorageManager, ThemeDetector, ThemeMode, UiCommand, VisualizerStyle, VoiceVisSnapshot,
+    RINGTONE_PRESETS,
 };
 use egui::{
     Align, Color32, CornerRadius, Frame, Id, LayerId, Layout, Margin, Order, RichText, ScrollArea,
@@ -53,6 +54,7 @@ struct ContactDraft {
 struct AccountDraft {
     editing_id: Option<AccountId>,
     label: String,
+    display_name: String,
     username: String,
     password: String,
     domain: String,
@@ -60,7 +62,13 @@ struct AccountDraft {
     registrar_port: String,
     transport: SipTransportKind,
     srtp_policy: SrtpPolicy,
+    allow_lab_cleartext_sdes: bool,
     tls_accept_invalid_certs: bool,
+    tls_server_name: String,
+    tls_ca_cert_pem: Option<String>,
+    expires_secs: u32,
+    dtmf_mode: DtmfMode,
+    preferred_codecs: Vec<CodecChoice>,
     enabled: bool,
 }
 
@@ -69,6 +77,7 @@ impl Default for AccountDraft {
         Self {
             editing_id: None,
             label: String::new(),
+            display_name: String::new(),
             username: String::new(),
             password: String::new(),
             domain: String::new(),
@@ -76,7 +85,13 @@ impl Default for AccountDraft {
             registrar_port: "5060".to_string(),
             transport: SipTransportKind::Udp,
             srtp_policy: SrtpPolicy::Disabled,
+            allow_lab_cleartext_sdes: false,
             tls_accept_invalid_certs: false,
+            tls_server_name: String::new(),
+            tls_ca_cert_pem: None,
+            expires_secs: 300,
+            dtmf_mode: DtmfMode::Rfc4733,
+            preferred_codecs: CodecChoice::default_priority(),
             enabled: true,
         }
     }
@@ -358,6 +373,7 @@ impl BmphoneApp {
                     self.dispatch(UiCommand::SetDoNotDisturb { enabled: dnd });
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     if outline_pill_sized(ui, &pal, "Manage…", false, Vec2::new(72.0, 26.0), 12.0)
                         .clicked()
                     {
@@ -365,6 +381,15 @@ impl BmphoneApp {
                         self.dismiss_call_overlay = true;
                         self.tab = PrimaryTab::Settings;
                         self.settings_section = SettingsSection::Accounts;
+                    }
+                    if outline_pill_sized(ui, &pal, "Reconnect", false, Vec2::new(82.0, 26.0), 12.0)
+                        .on_hover_text(
+                            "Rebind SIP transport sockets and re-REGISTER enabled accounts",
+                        )
+                        .clicked()
+                    {
+                        self.header_menu_open = false;
+                        self.dispatch(UiCommand::ReconnectNetwork);
                     }
                 });
             });
@@ -539,7 +564,40 @@ impl BmphoneApp {
             self.dispatch(UiCommand::SetVisualizerStyle { style: next_style });
         }
 
+        if !selected.dtmf_history.is_empty() || selected.last_transfer_status.is_some() {
+            let mut parts: Vec<String> = Vec::new();
+            if !selected.dtmf_history.is_empty() {
+                parts.push(format!("DTMF: {}", selected.dtmf_history));
+            }
+            if let Some(ref xfer) = selected.last_transfer_status {
+                parts.push(format!("Xfer: {xfer}"));
+            }
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(parts.join(" · "))
+                    .monospace()
+                    .size(12.0)
+                    .color(pal.fg_muted),
+            );
+        }
+
         if self.show_incall_dtmf {
+            if !ctx.wants_keyboard_input() {
+                let events = ctx.input(|i| i.events.clone());
+                for ev in events {
+                    if let egui::Event::Text(text) = ev {
+                        for ch in text.chars() {
+                            if matches!(ch, '0'..='9' | '*' | '#') {
+                                self.dispatch(UiCommand::SendDtmf {
+                                    account_id: selected.account_id.clone(),
+                                    call_id: selected.call_id.clone(),
+                                    digit: ch,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             ui.add_space(4.0);
             ui.columns(6, |cols| {
                 for (i, ch) in ['1', '2', '3', '4', '5', '6'].into_iter().enumerate() {
@@ -571,6 +629,39 @@ impl BmphoneApp {
 
         if self.show_incall_transfer {
             ui.add_space(4.0);
+            if let Some(consult) = snap
+                .active_calls
+                .iter()
+                .find(|c| c.account_id == selected.account_id && c.call_id != selected.call_id)
+            {
+                let consult_name = consult
+                    .peer_display
+                    .as_deref()
+                    .unwrap_or(&consult.peer_target);
+                if solid_button(
+                    ui,
+                    &format!("Complete Attended Xfer -> {consult_name}"),
+                    pal.green_online,
+                    34.0,
+                )
+                .clicked()
+                {
+                    self.show_incall_transfer = false;
+                    self.dispatch(UiCommand::AttendedTransfer {
+                        account_id: selected.account_id.clone(),
+                        call_id: selected.call_id.clone(),
+                        target_call_id: consult.call_id.clone(),
+                    });
+                }
+                ui.add_space(4.0);
+            }
+
+            if outline_pill_button(ui, &pal, "+ Consult Call (2nd Line)", false, 30.0).clicked() {
+                self.dismiss_call_overlay = true;
+                self.tab = PrimaryTab::Dialpad;
+            }
+            ui.add_space(4.0);
+
             ui.horizontal(|ui| {
                 let input_w = (ui.available_width() - 74.0).max(120.0);
                 styled_input_with(
@@ -1237,15 +1328,28 @@ impl BmphoneApp {
                                             .color(pal.fg_primary)
                                             .strong(),
                                     );
+                                    let codecs_str: String = acc
+                                        .profile
+                                        .preferred_codecs
+                                        .iter()
+                                        .map(|c| c.short_badge())
+                                        .collect::<Vec<_>>()
+                                        .join(",");
+                                    let srtp_tag =
+                                        if acc.profile.srtp_policy == SrtpPolicy::Disabled {
+                                            ""
+                                        } else {
+                                            " · SRTP"
+                                        };
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} · {} · {}",
+                                            "{} · {} · {codecs_str}{srtp_tag} · {}",
                                             acc.profile.aor_display(),
                                             acc.profile.transport.label(),
                                             acc.status.short_label()
                                         ))
                                         .monospace()
-                                        .size(12.5)
+                                        .size(12.0)
                                         .color(pal.fg_muted),
                                     );
                                 });
@@ -1295,6 +1399,11 @@ impl BmphoneApp {
                                         self.account_draft = AccountDraft {
                                             editing_id: Some(acc.profile.id.clone()),
                                             label: acc.profile.label.clone(),
+                                            display_name: acc
+                                                .profile
+                                                .display_name
+                                                .clone()
+                                                .unwrap_or_default(),
                                             username: acc.profile.username.clone(),
                                             password: String::new(),
                                             domain: acc.profile.domain.clone(),
@@ -1302,9 +1411,29 @@ impl BmphoneApp {
                                             registrar_port: acc.profile.registrar_port.to_string(),
                                             transport: acc.profile.transport,
                                             srtp_policy: acc.profile.srtp_policy,
+                                            allow_lab_cleartext_sdes: acc
+                                                .profile
+                                                .allow_lab_cleartext_sdes,
                                             tls_accept_invalid_certs: acc
                                                 .profile
                                                 .tls_accept_invalid_certs,
+                                            tls_server_name: acc
+                                                .profile
+                                                .tls_server_name
+                                                .clone()
+                                                .unwrap_or_default(),
+                                            tls_ca_cert_pem: acc.profile.tls_ca_cert_pem.clone(),
+                                            expires_secs: acc.profile.expires_secs,
+                                            dtmf_mode: acc.profile.dtmf_mode,
+                                            preferred_codecs: if acc
+                                                .profile
+                                                .preferred_codecs
+                                                .is_empty()
+                                            {
+                                                CodecChoice::default_priority()
+                                            } else {
+                                                acc.profile.preferred_codecs.clone()
+                                            },
                                             enabled: acc.profile.enabled,
                                         };
                                         self.account_form_open = true;
@@ -1331,6 +1460,14 @@ impl BmphoneApp {
                 &pal,
                 &mut self.account_draft.label,
                 "Profile Name (e.g. Work PBX)",
+                false,
+                false,
+            );
+            styled_input(
+                ui,
+                &pal,
+                &mut self.account_draft.display_name,
+                "Display Name (optional)",
                 false,
                 false,
             );
@@ -1414,20 +1551,117 @@ impl BmphoneApp {
                 &mut self.account_draft.srtp_policy,
             );
 
+            inline_pill_selector(
+                ui,
+                &pal,
+                "acc_dtmf",
+                "DTMF",
+                &[
+                    (DtmfMode::Rfc4733, "RFC 4733"),
+                    (DtmfMode::SipInfo, "INFO"),
+                    (DtmfMode::Dual, "Both"),
+                ],
+                &mut self.account_draft.dtmf_mode,
+            );
+
             if self.account_draft.transport == SipTransportKind::Tls {
+                styled_input(
+                    ui,
+                    &pal,
+                    &mut self.account_draft.tls_server_name,
+                    "TLS SNI Hostname (optional)",
+                    false,
+                    false,
+                );
                 ui.checkbox(
                     &mut self.account_draft.tls_accept_invalid_certs,
                     "Accept self-signed TLS certs (Lab)",
                 );
             } else if self.account_draft.srtp_policy == SrtpPolicy::SdesRequired {
                 ui.label(
-                    RichText::new("SDES Required mandates TLS transport")
+                    RichText::new("RFC 4568: SDES Required mandates TLS transport")
                         .size(11.5)
                         .color(pal.red_danger),
                 );
+                ui.checkbox(
+                    &mut self.account_draft.allow_lab_cleartext_sdes,
+                    "Allow Lab Cleartext SDES",
+                );
             }
 
-            ui.add_space(2.0);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Audio Codecs (Priority Order)")
+                    .size(12.5)
+                    .color(pal.fg_muted),
+            );
+            let mut ordered_codecs: Vec<(Option<usize>, CodecChoice)> = self
+                .account_draft
+                .preferred_codecs
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (Some(i), c))
+                .collect();
+            for &codec in &CodecChoice::ALL {
+                if !self.account_draft.preferred_codecs.contains(&codec) {
+                    ordered_codecs.push((None, codec));
+                }
+            }
+            for (rank_opt, codec) in ordered_codecs {
+                ui.horizontal(|ui| {
+                    let enabled = rank_opt.is_some();
+                    let label = match rank_opt {
+                        Some(idx) => format!("#{} {}", idx + 1, codec.label()),
+                        None => format!("Off: {}", codec.label()),
+                    };
+                    if outline_pill_sized(ui, &pal, &label, enabled, Vec2::new(150.0, 26.0), 12.0)
+                        .clicked()
+                    {
+                        if let Some(pos) = rank_opt {
+                            if self.account_draft.preferred_codecs.len() > 1 {
+                                self.account_draft.preferred_codecs.remove(pos);
+                            }
+                        } else {
+                            self.account_draft.preferred_codecs.push(codec);
+                        }
+                    }
+
+                    if let Some(idx) = rank_opt {
+                        let len = self.account_draft.preferred_codecs.len();
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if idx + 1 < len
+                                && outline_pill_sized(
+                                    ui,
+                                    &pal,
+                                    "Dn",
+                                    false,
+                                    Vec2::new(38.0, 26.0),
+                                    11.5,
+                                )
+                                .clicked()
+                            {
+                                self.account_draft.preferred_codecs.swap(idx, idx + 1);
+                            }
+                            if idx > 0
+                                && outline_pill_sized(
+                                    ui,
+                                    &pal,
+                                    "Up",
+                                    false,
+                                    Vec2::new(38.0, 26.0),
+                                    11.5,
+                                )
+                                .clicked()
+                            {
+                                self.account_draft.preferred_codecs.swap(idx, idx - 1);
+                            }
+                        });
+                    }
+                });
+            }
+
+            ui.add_space(4.0);
             ui.columns(2, |cols| {
                 if solid_button(&mut cols[0], "Save Line", pal.accent_yaru, 42.0).clicked() {
                     let id = self
@@ -1454,10 +1688,22 @@ impl BmphoneApp {
                         self.account_draft.domain.trim(),
                         reg_host,
                     );
+                    profile.display_name = (!self.account_draft.display_name.trim().is_empty())
+                        .then(|| self.account_draft.display_name.trim().to_string());
                     profile.registrar_port = port;
                     profile.transport = self.account_draft.transport;
                     profile.srtp_policy = self.account_draft.srtp_policy;
+                    profile.allow_lab_cleartext_sdes = self.account_draft.allow_lab_cleartext_sdes;
                     profile.tls_accept_invalid_certs = self.account_draft.tls_accept_invalid_certs;
+                    profile.tls_server_name =
+                        (!self.account_draft.tls_server_name.trim().is_empty())
+                            .then(|| self.account_draft.tls_server_name.trim().to_string());
+                    profile.tls_ca_cert_pem = self.account_draft.tls_ca_cert_pem.clone();
+                    profile.expires_secs = self.account_draft.expires_secs;
+                    profile.dtmf_mode = self.account_draft.dtmf_mode;
+                    if !self.account_draft.preferred_codecs.is_empty() {
+                        profile.preferred_codecs = self.account_draft.preferred_codecs.clone();
+                    }
                     profile.enabled = self.account_draft.enabled;
 
                     let pw = if self.account_draft.password.is_empty() {
@@ -1465,14 +1711,19 @@ impl BmphoneApp {
                     } else {
                         Some(RedactedSecret::new(self.account_draft.password.clone()))
                     };
-                    if profile.validate().is_ok() {
-                        self.account_draft.password.clear();
-                        self.account_form_open = false;
+                    match profile.validate() {
+                        Ok(()) => {
+                            self.account_draft.password.clear();
+                            self.account_form_open = false;
+                            self.dispatch(UiCommand::UpsertAccount {
+                                profile,
+                                password: pw,
+                            });
+                        }
+                        Err(err) => {
+                            self.status_banner = Some((err.to_string(), true));
+                        }
                     }
-                    self.dispatch(UiCommand::UpsertAccount {
-                        profile,
-                        password: pw,
-                    });
                 }
                 if outline_pill_button(&mut cols[1], &pal, "Cancel", false, 42.0).clicked() {
                     self.account_draft.password.clear();
@@ -1921,6 +2172,16 @@ impl BmphoneApp {
                 });
         });
 
+        if let Some((acc_id, call_id)) = snap.last_black_box_call.clone() {
+            ui.add_space(6.0);
+            if outline_pill_button(ui, &pal, "Export Call Black-Box JSON", false, 34.0).clicked() {
+                self.dispatch(UiCommand::ExportCallBlackBox {
+                    account_id: acc_id,
+                    call_id,
+                });
+            }
+        }
+
         ui.add_space(6.0);
         if solid_button(ui, "Quit bmphone", pal.red_danger, 42.0).clicked() {
             self.allow_close_now = true;
@@ -2137,7 +2398,28 @@ fn format_call_timer(call: &ActiveCallLine) -> String {
         CallLinePhase::Dialing => "Dialing…".to_string(),
         CallLinePhase::Ringing => "Ringing…".to_string(),
         CallLinePhase::Incoming => "Incoming…".to_string(),
-        _ => {
+        CallLinePhase::EarlyMedia => "Early Media…".to_string(),
+        CallLinePhase::OnHold {
+            local_hold,
+            remote_hold,
+        } => {
+            let elapsed = call
+                .connected_at_epoch_ms
+                .map(|conn| {
+                    let secs = now_ms().saturating_sub(conn) / 1_000;
+                    format!("{:02}:{:02}", secs / 60, secs % 60)
+                })
+                .unwrap_or_else(|| "00:00".to_string());
+            let prefix = if local_hold {
+                "Hold"
+            } else if remote_hold {
+                "Peer Hold"
+            } else {
+                "Hold"
+            };
+            format!("{prefix} · {elapsed}")
+        }
+        CallLinePhase::Active => {
             let Some(conn_ms) = call.connected_at_epoch_ms else {
                 return "00:00".to_string();
             };

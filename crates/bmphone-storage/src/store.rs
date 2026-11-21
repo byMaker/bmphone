@@ -323,4 +323,32 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn account_profile_persists_codec_order_and_dtmf_mode() {
+        use crate::models::{CodecChoice, DtmfMode};
+
+        let root = unique_temp_dir("codec-dtmf");
+        let store = StorageManager::single_root(&root);
+        let mut acc = AccountProfile::new(
+            AccountId::new("g722-line").unwrap(),
+            "Studio G.722",
+            "1002",
+            "pbx.local",
+            "127.0.0.1",
+        );
+        acc.preferred_codecs = vec![CodecChoice::G722, CodecChoice::Pcmu];
+        acc.dtmf_mode = DtmfMode::Dual;
+        store.upsert_account(acc).unwrap();
+
+        let loaded = store.load_accounts().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].preferred_codecs,
+            vec![CodecChoice::G722, CodecChoice::Pcmu]
+        );
+        assert_eq!(loaded[0].dtmf_mode, DtmfMode::Dual);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

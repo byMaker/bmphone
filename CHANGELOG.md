@@ -5,6 +5,16 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-11-21
+
+### Added
+- `bmphone-storage`: added `DtmfMode` (`Rfc4733`, `SipInfo`, `Dual`) to `AccountProfile` and `CodecChoice` metadata helpers (`ALL`, `label`, `short_badge`).
+- `bmphone-core`: implemented `DtmfMode`-aware `SendDtmf`, `DtmfReceived` / `dtmf_history` tracking, `TransferStatus` tracking & clean auto-hangup on `2xx` completion, remote `CallTransferRequested` (`REFER`) following, `CallMediaUpdated` logging, automatic outbound route IP change detection + `UiCommand::ReconnectNetwork` recovery (`EngineCommand::NetworkChanged`), `last_black_box_call` exposure, and `stage4_codec_priority_dtmf_attended_transfer_and_network_recovery` integration tests.
+- `bmphone-app`: upgraded in-call `DTMF` (live physical keyboard typing + history readout), `Xfer` panel (`+ Consult Call (2nd Line)` + 1-click `Complete Attended Xfer -> <Peer>` + Blind `REFER`), `183` Early Media / Hold timer indicators, HeaderBar `Reconnect` button, full account editor controls (`Display Name`, `DTMF Mode`, TLS SNI hostname, Lab Cleartext SDES validation/override, and per-account `CodecChoice` priority reordering), and `Export Call Black-Box JSON` in `Settings -> Logs`.
+
+### Changed
+- `bmphone-storage` & `bmphone-audio`: set `aec3_enabled: false` by default for fresh profiles so headset calls start on clean direct audio while `AEC: ON / OFF` remains 1-click toggleable.
+
 ## [0.3.1] - 2026-11-21
 
 ### Fixed

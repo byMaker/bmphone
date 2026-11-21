@@ -12,7 +12,7 @@ pub mod store;
 pub use error::StorageError;
 pub use models::{
     AccountId, AccountProfile, AppPreferences, AudioPreferences, CallDirectionRecord,
-    CallHistoryEntry, CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, RecentsFilter,
-    SipTransportKind, SrtpPolicy, VisualizerConfig, VisualizerStyle,
+    CallHistoryEntry, CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, DtmfMode,
+    RecentsFilter, SipTransportKind, SrtpPolicy, VisualizerConfig, VisualizerStyle,
 };
 pub use store::StorageManager;

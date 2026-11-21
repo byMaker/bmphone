@@ -24,8 +24,9 @@ pub use bmphone_platform::{
 };
 pub use bmphone_storage::{
     AccountId, AccountProfile, AppPreferences, AudioPreferences, CallDirectionRecord,
-    CallHistoryEntry, CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, RecentsFilter,
-    SipTransportKind, SrtpPolicy, StorageError, StorageManager, VisualizerConfig, VisualizerStyle,
+    CallHistoryEntry, CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, DtmfMode,
+    RecentsFilter, SipTransportKind, SrtpPolicy, StorageError, StorageManager, VisualizerConfig,
+    VisualizerStyle,
 };
 pub use controller::{ControllerDeps, PhoneController};
 pub use error::CoreError;

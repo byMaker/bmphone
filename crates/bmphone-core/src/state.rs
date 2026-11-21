@@ -93,6 +93,8 @@ pub struct ActiveCallLine {
     pub negotiated_codec: Option<String>,
     pub srtp_active: bool,
     pub has_audio_focus: bool,
+    pub dtmf_history: String,
+    pub last_transfer_status: Option<String>,
 }
 
 /// Complete immutable snapshot rendered by `bmphone-app`.
@@ -105,6 +107,7 @@ pub struct AppStateSnapshot {
     pub recents: Vec<CallHistoryEntry>,
     pub active_calls: Vec<ActiveCallLine>,
     pub focused_call: Option<(AccountId, String)>,
+    pub last_black_box_call: Option<(AccountId, String)>,
     pub muted: bool,
     pub preferences: AppPreferences,
     pub voice_vis: VoiceVisSnapshot,
@@ -213,5 +216,6 @@ pub enum UiCommand {
     SetAudioMonitorActive {
         active: bool,
     },
+    ReconnectNetwork,
     Shutdown,
 }

@@ -3,10 +3,10 @@
 //! SAFETY_AND_RT: Drains `EngineEvent` queues via non-blocking `try_recv_event`; cleans up all worker threads deterministically on `Shutdown` or `Drop`.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bmphone_audio::{
     AlertToneMode, AudioCallState, AudioDeviceList, AudioEngineSettings, AudioRuntime,
@@ -18,8 +18,8 @@ use bmphone_platform::{
 };
 use bmphone_storage::{
     AccountId, AccountProfile, AppPreferences, CallDirectionRecord, CallHistoryEntry,
-    CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, SipTransportKind, SrtpPolicy,
-    StorageManager,
+    CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, DtmfMode, SipTransportKind,
+    SrtpPolicy, StorageManager,
 };
 use bmsip_core::dialog::{RegistrationState, UaConfig};
 use bmsip_core::sdp::{RtpCodec, SrtpMode};
@@ -52,6 +52,7 @@ struct RunningAccount {
     engine: SipEngine,
     status: AccountRegistrationStatus,
     local_sip_addr: SocketAddr,
+    registrar_addr: SocketAddr,
     pending_outbound: VecDeque<(Option<String>, String)>,
 }
 
@@ -70,6 +71,8 @@ struct TrackedCall {
     negotiated_codec: Option<String>,
     srtp_active: bool,
     locally_declined: bool,
+    dtmf_history: String,
+    last_transfer_status: Option<String>,
 }
 
 /// Headless multi-account SIP softphone controller.
@@ -95,6 +98,8 @@ pub struct PhoneController {
     black_boxes: HashMap<(AccountId, String), String>,
     next_id_seq: u64,
     last_audio_call_state: AudioCallState,
+    last_route_probe_at: Instant,
+    last_route_ip: Option<IpAddr>,
     window_raise_requested: bool,
     should_quit: bool,
 }
@@ -137,6 +142,8 @@ impl PhoneController {
             black_boxes: HashMap::new(),
             next_id_seq: 1,
             last_audio_call_state: AudioCallState::default(),
+            last_route_probe_at: Instant::now(),
+            last_route_ip: None,
             window_raise_requested: false,
             should_quit: false,
         };
@@ -252,6 +259,7 @@ impl PhoneController {
         if had_events {
             self.sync_tray_state();
         }
+        self.probe_outbound_route_change();
         self.sync_audio_call_state();
     }
 
@@ -563,14 +571,55 @@ impl PhoneController {
             } => {
                 let parsed = DtmfDigit::from_char(digit)
                     .map_err(|e| CoreError::Validation(e.to_string()))?;
+                let dtmf_mode = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == account_id)
+                    .map(|a| a.dtmf_mode)
+                    .unwrap_or(DtmfMode::Rfc4733);
                 let running = self
                     .engines
                     .get(&account_id)
                     .ok_or_else(|| CoreError::AccountNotFound(account_id.0.clone()))?;
-                running.engine.send_command(EngineCommand::SendDtmf {
-                    call_id,
-                    digit: parsed,
-                })?;
+                match dtmf_mode {
+                    DtmfMode::Rfc4733 => {
+                        running.engine.send_command(EngineCommand::SendDtmf {
+                            call_id: call_id.clone(),
+                            digit: parsed,
+                        })?;
+                    }
+                    DtmfMode::SipInfo => {
+                        running.engine.send_command(EngineCommand::SendInfoDtmf {
+                            call_id: call_id.clone(),
+                            digit: parsed,
+                            duration_ms: 160,
+                        })?;
+                    }
+                    DtmfMode::Dual => {
+                        running.engine.send_command(EngineCommand::SendDtmf {
+                            call_id: call_id.clone(),
+                            digit: parsed,
+                        })?;
+                        running.engine.send_command(EngineCommand::SendInfoDtmf {
+                            call_id: call_id.clone(),
+                            digit: parsed,
+                            duration_ms: 160,
+                        })?;
+                    }
+                }
+                let ch = parsed.to_char();
+                if let Some(call) = self
+                    .calls
+                    .iter_mut()
+                    .find(|c| c.account_id == account_id && c.call_id == call_id)
+                {
+                    append_dtmf_char(&mut call.dtmf_history, ch);
+                }
+                self.logs.push(
+                    LogLevel::Info,
+                    "DTMF",
+                    format!("Sent '{ch}' ({})", dtmf_mode.label()),
+                );
                 Ok(None)
             }
             UiCommand::BlindTransfer {
@@ -583,15 +632,20 @@ impl PhoneController {
                     .iter()
                     .find(|a| a.id == account_id)
                     .ok_or_else(|| CoreError::AccountNotFound(account_id.0.clone()))?;
-                let (target_uri, _) = resolve_dial_target_uri(&target, profile)?;
+                let (target_uri, canonical) = resolve_dial_target_uri(&target, profile)?;
                 let running = self
                     .engines
                     .get(&account_id)
                     .ok_or_else(|| CoreError::AccountNotFound(account_id.0.clone()))?;
                 running.engine.send_command(EngineCommand::Transfer {
-                    call_id,
+                    call_id: call_id.clone(),
                     target_uri,
                 })?;
+                self.logs.push(
+                    LogLevel::Info,
+                    "XFER",
+                    format!("Blind transfer requested on {call_id} -> {canonical}"),
+                );
                 Ok(None)
             }
             UiCommand::AttendedTransfer {
@@ -606,9 +660,14 @@ impl PhoneController {
                 running
                     .engine
                     .send_command(EngineCommand::AttendedTransfer {
-                        call_id,
-                        target_call_id,
+                        call_id: call_id.clone(),
+                        target_call_id: target_call_id.clone(),
                     })?;
+                self.logs.push(
+                    LogLevel::Info,
+                    "XFER",
+                    format!("Attended transfer initiated: {call_id} -> {target_call_id}"),
+                );
                 Ok(None)
             }
             UiCommand::ExportCallBlackBox {
@@ -718,6 +777,11 @@ impl PhoneController {
                 }
                 Ok(None)
             }
+            UiCommand::ReconnectNetwork => {
+                self.reconnect_all_networks();
+                self.sync_tray_state();
+                Ok(None)
+            }
             UiCommand::Shutdown => {
                 self.shutdown_all_engines();
                 self.should_quit = true;
@@ -776,6 +840,8 @@ impl PhoneController {
                     negotiated_codec: c.negotiated_codec.clone(),
                     srtp_active: c.srtp_active,
                     has_audio_focus,
+                    dtmf_history: c.dtmf_history.clone(),
+                    last_transfer_status: c.last_transfer_status.clone(),
                 }
             })
             .collect();
@@ -794,6 +860,16 @@ impl PhoneController {
                 (AudioDeviceList::default(), 0.0, MicTestPhase::Idle, 0, 0.0)
             };
 
+        let last_black_box_call = self
+            .focused_call
+            .clone()
+            .or_else(|| {
+                self.calls
+                    .first()
+                    .map(|c| (c.account_id.clone(), c.call_id.clone()))
+            })
+            .or_else(|| self.black_box_order.back().cloned());
+
         AppStateSnapshot {
             accounts: account_summaries,
             default_outbound_account: self.preferences.default_outbound_account.clone(),
@@ -802,6 +878,7 @@ impl PhoneController {
             recents: self.recents.clone(),
             active_calls,
             focused_call: self.focused_call.clone(),
+            last_black_box_call,
             muted: self.audio_hub.is_muted(),
             preferences: self.preferences.clone(),
             voice_vis: self.audio_hub.voice_telemetry(),
@@ -934,6 +1011,7 @@ impl PhoneController {
                         engine,
                         status: initial_status,
                         local_sip_addr: local_addr,
+                        registrar_addr,
                         pending_outbound: VecDeque::new(),
                     },
                 );
@@ -1111,6 +1189,8 @@ impl PhoneController {
                     negotiated_codec: None,
                     srtp_active: srtp_configured,
                     locally_declined: false,
+                    dtmf_history: String::new(),
+                    last_transfer_status: None,
                 });
                 self.grant_audio_focus(account_id, &call_id);
             }
@@ -1189,6 +1269,8 @@ impl PhoneController {
                     negotiated_codec: None,
                     srtp_active: srtp_configured,
                     locally_declined: false,
+                    dtmf_history: String::new(),
+                    last_transfer_status: None,
                 });
             }
             EngineEvent::CallRinging {
@@ -1361,9 +1443,16 @@ impl PhoneController {
             EngineEvent::TelemetryExported { call_id, json } => {
                 let cid = call_id.unwrap_or_else(|| "snapshot".to_string());
                 self.cache_black_box(account_id.clone(), cid.clone(), json.clone());
-                let _ = self
+                if let Ok(saved) = self
                     .storage
-                    .save_black_box_trace(&cid, now_epoch_ms(), &json);
+                    .save_black_box_trace(&cid, now_epoch_ms(), &json)
+                {
+                    self.logs.push(
+                        LogLevel::Info,
+                        "DIAG",
+                        format!("Saved Black-Box JSON to {}", saved.display()),
+                    );
+                }
             }
             EngineEvent::NetworkUpdated { local_sip_addr }
             | EngineEvent::Resumed { local_sip_addr } => {
@@ -1371,16 +1460,84 @@ impl PhoneController {
                     running.local_sip_addr = local_sip_addr;
                 }
             }
+            EngineEvent::CallMediaUpdated {
+                call_id,
+                remote_rtp,
+            } => {
+                self.logs.push(
+                    LogLevel::Info,
+                    "RTP",
+                    format!("Call {call_id} media updated (peer={remote_rtp})"),
+                );
+            }
+            EngineEvent::CallTransferRequested { call_id, refer_to } => {
+                self.logs.push(
+                    LogLevel::Info,
+                    "XFER",
+                    format!("Following remote REFER for {call_id} -> {refer_to}"),
+                );
+                if let Some(profile) = self.accounts.iter().find(|a| &a.id == account_id).cloned() {
+                    if let Ok((target_uri, canonical)) =
+                        resolve_dial_target_uri(&refer_to, &profile)
+                    {
+                        if let Some(running) = self.engines.get_mut(account_id) {
+                            let _ = running
+                                .engine
+                                .send_command(EngineCommand::Hangup { call_id });
+                            let _ = running
+                                .engine
+                                .send_command(EngineCommand::Dial { target_uri });
+                            running.pending_outbound.push_back((None, canonical));
+                        }
+                    }
+                }
+            }
+            EngineEvent::TransferStatus {
+                call_id,
+                status_code,
+                reason,
+                terminated,
+            } => {
+                if let Some(call) = self
+                    .calls
+                    .iter_mut()
+                    .find(|c| &c.account_id == account_id && c.call_id == call_id)
+                {
+                    call.last_transfer_status = Some(format!("{status_code} {reason}"));
+                }
+                self.logs.push(
+                    LogLevel::Info,
+                    "XFER",
+                    format!("Transfer status for {call_id}: {status_code} {reason}"),
+                );
+                if terminated && (200..300).contains(&status_code) {
+                    if let Some(running) = self.engines.get(account_id) {
+                        let _ = running
+                            .engine
+                            .send_command(EngineCommand::Hangup { call_id });
+                    }
+                }
+            }
+            EngineEvent::DtmfReceived { call_id, digit } => {
+                let ch = digit.to_char();
+                if let Some(call) = self
+                    .calls
+                    .iter_mut()
+                    .find(|c| &c.account_id == account_id && c.call_id == call_id)
+                {
+                    append_dtmf_char(&mut call.dtmf_history, ch);
+                }
+                self.logs.push(
+                    LogLevel::Info,
+                    "DTMF",
+                    format!("Received '{ch}' on call {call_id}"),
+                );
+            }
             EngineEvent::Warning(msg) => {
                 self.logs
                     .push(LogLevel::Warn, "ENGINE", format!("[{account_label}] {msg}"));
             }
-            EngineEvent::CallMediaUpdated { .. }
-            | EngineEvent::CallTransferRequested { .. }
-            | EngineEvent::TransferStatus { .. }
-            | EngineEvent::DtmfReceived { .. }
-            | EngineEvent::Suspended
-            | EngineEvent::Stopped => {}
+            EngineEvent::Suspended | EngineEvent::Stopped => {}
         }
     }
 
@@ -1485,6 +1642,67 @@ impl PhoneController {
         }
     }
 
+    fn probe_outbound_route_change(&mut self) {
+        if self.bind_ip.is_loopback() {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.last_route_probe_at) < Duration::from_secs(5) {
+            return;
+        }
+        self.last_route_probe_at = now;
+        let Some(reg_addr) = self.engines.values().next().map(|r| r.registrar_addr) else {
+            return;
+        };
+        let detected_ip = UdpSocket::bind((self.bind_ip, 0))
+            .and_then(|sock| {
+                sock.connect(reg_addr)?;
+                sock.local_addr().map(|a| a.ip())
+            })
+            .ok();
+        if let Some(new_ip) = detected_ip {
+            if let Some(old_ip) = self.last_route_ip {
+                if old_ip != new_ip {
+                    self.logs.push(
+                        LogLevel::Info,
+                        "NET",
+                        format!("Local route IP changed ({old_ip} -> {new_ip})"),
+                    );
+                    self.last_route_ip = Some(new_ip);
+                    self.reconnect_all_networks();
+                    self.sync_tray_state();
+                    return;
+                }
+            }
+            self.last_route_ip = Some(new_ip);
+        }
+    }
+
+    fn reconnect_all_networks(&mut self) {
+        let profiles = self.accounts.clone();
+        for profile in &profiles {
+            if !profile.enabled {
+                continue;
+            }
+            if let Some(running) = self.engines.get(&profile.id) {
+                let _ = running.engine.send_command(EngineCommand::NetworkChanged {
+                    new_bind_ip: self.bind_ip,
+                    new_sip_port: 0,
+                });
+                if profile.expires_secs > 0 {
+                    let _ = running.engine.send_command(EngineCommand::Register);
+                }
+            } else {
+                self.start_account_engine(profile);
+            }
+        }
+        self.logs.push(
+            LogLevel::Info,
+            "NET",
+            "Triggered SIP network transport recovery",
+        );
+    }
+
     fn shutdown_all_engines(&mut self) {
         let ids: Vec<AccountId> = self.engines.keys().cloned().collect();
         for id in ids {
@@ -1501,6 +1719,15 @@ impl PhoneController {
 impl Drop for PhoneController {
     fn drop(&mut self) {
         self.shutdown_all_engines();
+    }
+}
+
+fn append_dtmf_char(history: &mut String, ch: char) {
+    history.push(ch);
+    while history.chars().count() > 24 {
+        let mut chars = history.chars();
+        chars.next();
+        *history = chars.as_str().to_string();
     }
 }
 

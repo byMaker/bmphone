@@ -84,6 +84,26 @@ pub enum SrtpPolicy {
     SdesRequired,
 }
 
+/// Outbound DTMF signaling mechanism configured per SIP account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DtmfMode {
+    #[default]
+    Rfc4733,
+    SipInfo,
+    Dual,
+}
+
+impl DtmfMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rfc4733 => "RFC 4733",
+            Self::SipInfo => "SIP INFO",
+            Self::Dual => "Both",
+        }
+    }
+}
+
 /// Built-in audio codec selection order for an [`AccountProfile`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -95,8 +115,28 @@ pub enum CodecChoice {
 }
 
 impl CodecChoice {
+    pub const ALL: [Self; 4] = [Self::Opus, Self::G722, Self::Pcmu, Self::Pcma];
+
     pub fn default_priority() -> Vec<Self> {
         vec![Self::Opus, Self::G722, Self::Pcmu, Self::Pcma]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Opus => "Opus 48k",
+            Self::G722 => "G.722 16k",
+            Self::Pcmu => "PCMU 8k",
+            Self::Pcma => "PCMA 8k",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Opus => "OPUS",
+            Self::G722 => "G722",
+            Self::Pcmu => "PCMU",
+            Self::Pcma => "PCMA",
+        }
     }
 }
 
@@ -121,6 +161,8 @@ pub struct AccountProfile {
     pub tls_ca_cert_pem: Option<String>,
     pub expires_secs: u32,
     pub preferred_codecs: Vec<CodecChoice>,
+    #[serde(default)]
+    pub dtmf_mode: DtmfMode,
 }
 
 impl AccountProfile {
@@ -149,6 +191,7 @@ impl AccountProfile {
             tls_ca_cert_pem: None,
             expires_secs: 300,
             preferred_codecs: CodecChoice::default_priority(),
+            dtmf_mode: DtmfMode::Rfc4733,
         }
     }
 
@@ -381,7 +424,7 @@ impl Default for AudioPreferences {
             input_device: None,
             output_device: None,
             ringtone_id: "yaru_soft_pulse".to_string(),
-            aec3_enabled: true,
+            aec3_enabled: false,
             mic_gain_db: 6.0,
             speaker_gain_db: 0.0,
             visualizer: VisualizerConfig::default(),

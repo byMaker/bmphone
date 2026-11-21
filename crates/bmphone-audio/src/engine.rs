@@ -76,7 +76,7 @@ impl Default for AudioEngineSettings {
             input_device: None,
             output_device: None,
             ringtone_id: RINGTONE_PRESETS[0].id.to_string(),
-            aec3_enabled: true,
+            aec3_enabled: false,
             mic_gain_db: 6.0,
             speaker_gain_db: 0.0,
         }

@@ -40,8 +40,8 @@ Every crate in the `bmphone` workspace enforces `#![forbid(unsafe_code)]` and co
 ## 2. Concurrency & Wayland/X11 Background Model
 
 1. **No Global Singletons:** Multiple `PhoneController` instances run concurrently in integration tests within one process.
-2. **Non-Blocking Poll Loop & Wayland Heartbeat:** `bmphone-app` runs a `120 ms` background repaint heartbeat (`egui::Context::request_repaint`) so `PhoneController::tick` continues draining SIP registrations, incoming calls, tray clicks, and D-Bus wakeups even when the window is hidden to the tray under Wayland compositors.
-3. **Graceful Vanilla GNOME Fallback:** `LinuxTrayBackend::is_available` queries `org.freedesktop.DBus.NameHasOwner("org.kde.StatusNotifierWatcher")`; if absent, `[×]` closes cleanly instead of hiding an unreachable window, while single-instance D-Bus activation always raises an existing background window.
+2. **Non-Blocking Poll Loop & Wayland Heartbeat:** `bmphone-app` runs a `250 ms` background repaint heartbeat (`egui::Context::request_repaint`) so `PhoneController::tick` continues draining SIP registrations, incoming calls, tray clicks, and D-Bus wakeups even when the window is hidden to the tray under Wayland compositors.
+3. **Graceful Vanilla GNOME Fallback:** `LinuxTrayBackend::is_available` caches `org.freedesktop.DBus.NameHasOwner("org.kde.StatusNotifierWatcher")` on a `3 s` background worker thread; if absent, `[×]` closes cleanly instead of hiding an unreachable window, while single-instance D-Bus activation always raises an existing background window.
 
 ---
 
@@ -49,7 +49,7 @@ Every crate in the `bmphone` workspace enforces `#![forbid(unsafe_code)]` and co
 
 - **`v0.1.0` (Stage 1 — Completed):** Workspace scaffold, Docker multi-PBX lab, atomic `bmphone-storage`, OS Keyring & redacted `AppLogBuffer`, `SingleFocusAudioHub`, headless multi-account `PhoneController`, and PBX integration tests.
 - **`v0.2.0`–`v0.2.2` (Stage 2 — Completed):** Ubuntu GNOME (Libadwaita + Yaru) frameless `eframe`/`egui` desktop UI (`420x640 px`), XDG Portal Dark/Light sync, Contacts-first workflow, `StatusNotifierItem` tray, D-Bus single-instance wakeup, actionable Freedesktop notifications, system fonts & vector icons, and selectable dot-array voice visualizers.
-- **`v0.3.0` (Current — Stage 3):** On-demand `48 kHz` `cpal` headset capture/playback over `rtrb` SPSC ring buffers, pure-Rust `AEC3` (`2 x 10 ms` sub-blocks), device hot-plug recovery & drift compensation, `Settings -> Audio` device pickers, live mic VU bar, 3-second Mic Record/Playback test, Speaker test, and isolated procedural ringtones.
-- **`v0.4.0` (Stage 4):** Complete multi-line call controls (`183` Early Media, Attended Transfer UI, `NetworkChanged`, codec ordering UI).
+- **`v0.3.0`–`v0.3.1` (Stage 3 — Completed):** On-demand `48 kHz` `cpal` headset capture/playback over `rtrb` SPSC ring buffers, pure-Rust `AEC3` with live bypass toggle, device hot-plug recovery & drift compensation, `Settings -> Audio` device pickers, Mic/Speaker Gain, 3-second Mic Record/Playback test, Speaker test, and isolated procedural ringtones.
+- **`v0.4.0` (Current — Stage 4):** Complete multi-line call controls (`183` Early Media, keyboard & dual `DTMF`, Blind/Attended `REFER`/`Replaces` Transfer, `NetworkChanged` route recovery, per-account codec priority & TLS/SDES UI controls, and in-app Black-Box JSON export).
 - **`v0.5.0` (Stage 5):** Full 3-band spectral & RTP packet-pulse tuning for the 4 60-FPS dot-array voice visualizers.
 - **`v0.6.0` (Stage 6):** Native `.deb` packaging (`cargo-deb`), `.desktop` & scalable SVG icon installation, `sip:` URI handler forwarding, and portable `.tar.gz` bundle.
