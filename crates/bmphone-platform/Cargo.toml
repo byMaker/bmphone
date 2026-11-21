@@ -9,3 +9,4 @@ directories.workspace = true
 keyring.workspace = true
 dbus.workspace = true
 ksni.workspace = true
+ab_glyph.workspace = true

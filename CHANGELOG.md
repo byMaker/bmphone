@@ -5,6 +5,13 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-11-21
+
+### Fixed
+- `bmphone-app`: replaced OS Wayland CSD titlebar chrome with a frameless `16px`-rounded draggable Libadwaita HeaderBar shell (`with_decorations(false)` + `with_transparent(true)`), fixing high-contrast typography in Light mode (`Visuals::strong_text_color` via `widgets.active.fg_stroke`).
+- `bmphone-platform` & `bmphone-app`: added `ab_glyph`-validated Linux system font loading (`Ubuntu Sans` / `Ubuntu Sans Mono` / `DejaVu`) and custom vector `egui::Painter` icons (chevron, `#`, `×`, backspace, Keyring lock badge, call direction arrows) to eliminate missing Unicode glyph boxes.
+- `bmphone-app::widgets`: introduced custom Libadwaita segmented tab tracks, `36px` focus-highlighted inputs, rounded `16px`-radius outline pills (`Mute` / `Hold` / `DTMF` / `Xfer`), crisp solid CTA buttons, divided bottom nav bar, and a live animated visualizer preview inside `Settings -> Audio`.
+
 ## [0.2.0] - 2026-11-21
 
 ### Added

@@ -1,5 +1,5 @@
-//! MODULE_CONTRACT: Compact single-window Ubuntu GNOME (`eframe`/`egui`) desktop interface (`BmphoneApp`) implementing Contacts-first navigation, HeaderBar multi-account switching, on-demand `#` dialpad, Recents with `+ Save` to Contacts, multi-line active call screen with dot-array visualizers, and `Settings` (`Accounts`, `Audio`, `Logs`).
-//! INVARIANTS: `#![forbid(unsafe_code)]`; `eframe::App::update` never performs blocking network, disk, or keyring I/O directly—all mutations dispatch typed `UiCommand` intents to `PhoneController`; zero secondary OS popup windows.
+//! MODULE_CONTRACT: Frameless rounded Ubuntu GNOME (`Libadwaita + Yaru`) single-window interface (`BmphoneApp`) with draggable HeaderBar, vector icons, tactile segmented tabs/pills, Contacts-first workflow, multi-line active call screen with 4 dot-array visualizers, and live visualizer preview in `Settings -> Audio`.
+//! INVARIANTS: `#![forbid(unsafe_code)]`; `eframe::App::update` never performs blocking network, disk, or keyring I/O directly—all mutations dispatch typed `UiCommand` intents to `PhoneController`; zero broken Unicode control/icon glyphs (`▾`, `🔒`, `↙`, `↗`, `⌫`, `×`); zero secondary popup OS windows.
 //! SAFETY_AND_RT: Immediate-mode rendering over immutable `AppStateSnapshot`; background D-Bus/SIP wakeups unhide and focus the window cleanly across Wayland and X11.
 
 use std::sync::Arc;
@@ -10,14 +10,21 @@ use bmphone_core::{
     CallDirectionRecord, CallLinePhase, CallOutcomeRecord, ContactEntry, ContactId,
     InstanceWakeEvent, LogLevel, PhoneController, RecentsFilter, RedactedSecret,
     SingleInstanceHandle, SipTransportKind, SrtpPolicy, StorageManager, ThemeDetector, ThemeMode,
-    UiCommand, VisualizerStyle,
+    UiCommand, VisualizerStyle, VoiceVisSnapshot,
 };
 use egui::{
-    Align, Button, Color32, Frame, Layout, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui,
+    Align, Color32, CornerRadius, Frame, Id, LayerId, Layout, Margin, Order, RichText, ScrollArea,
+    Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::theme::{apply_gnome_yaru_theme, GnomeYaruPalette};
 use crate::visualizer::draw_voice_visualizer;
+use crate::widgets::{
+    bottom_nav_bar, card_frame, circle_icon_button, inline_pill_selector, outline_pill_button,
+    outline_pill_sized, paint_backspace_icon, paint_call_arrow, paint_chevron_down, paint_close_x,
+    paint_hash_icon, segmented_tabs, solid_button, solid_button_sized, styled_input,
+    styled_input_with,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrimaryTab {
@@ -75,7 +82,7 @@ impl Default for AccountDraft {
     }
 }
 
-/// Top-level `eframe::App` state for the compact `bmphone` desktop window.
+/// Top-level `eframe::App` state for the compact frameless `bmphone` desktop window.
 pub struct BmphoneApp {
     controller: PhoneController,
     theme_detector: Arc<dyn ThemeDetector>,
@@ -157,13 +164,24 @@ impl BmphoneApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
-    fn render_header_bar(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
+    fn handle_close_action(&mut self, ctx: &egui::Context, snap: &AppStateSnapshot) {
+        if snap.preferences.close_to_tray && snap.tray_available {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
+            self.allow_close_now = true;
+            let _ = self.controller.handle_command(UiCommand::Shutdown);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn render_header_bar(&mut self, ui: &mut Ui, ctx: &egui::Context, snap: &AppStateSnapshot) {
         let pal = self.palette;
         ui.horizontal(|ui| {
             let (dot_color, pill_text) = if snap.preferences.do_not_disturb {
-                (pal.red_danger, "Do Not Disturb ▾".to_string())
+                (pal.red_danger, "Do Not Disturb".to_string())
             } else if snap.accounts.is_empty() {
-                (pal.fg_muted, "Add SIP Account ▾".to_string())
+                (pal.fg_muted, "Add SIP Account".to_string())
             } else {
                 let default_acc = snap
                     .default_outbound_account
@@ -180,46 +198,77 @@ impl BmphoneApp {
                         AccountRegistrationStatus::Disabled => pal.fg_muted,
                     };
                     let txt = format!(
-                        "{} · {} online ▾",
+                        "{} · {} online",
                         acc.profile.label, snap.online_account_count
                     );
                     (c, txt)
                 } else {
-                    (pal.fg_muted, "No Active Line ▾".to_string())
+                    (pal.fg_muted, "No Active Line".to_string())
                 }
             };
 
             let pill_resp = Frame::new()
-                .fill(pal.bg_elevated)
+                .fill(pal.bg_subtle)
                 .stroke(Stroke::new(1.0_f32, pal.border))
-                .corner_radius(14.0)
+                .corner_radius(CornerRadius::same(14))
                 .inner_margin(Margin::symmetric(10, 5))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         let (dot_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover());
                         ui.painter()
                             .circle_filled(dot_rect.center(), 4.0, dot_color);
-                        ui.label(RichText::new(pill_text).size(12.5).strong());
+                        ui.label(
+                            RichText::new(pill_text)
+                                .size(12.5)
+                                .color(pal.fg_primary)
+                                .strong(),
+                        );
+                        let (chev_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+                        paint_chevron_down(ui.painter(), chev_rect.center(), 10.0, pal.fg_muted);
                     });
                 })
                 .response
-                .interact(egui::Sense::click());
+                .interact(Sense::click());
 
             if pill_resp.clicked() {
                 self.header_menu_open = !self.header_menu_open;
             }
 
+            let show_return_call = !snap.active_calls.is_empty() && self.dismiss_call_overlay;
+            let right_reserve = if show_return_call { 126.0 } else { 66.0 };
+            let drag_w = (ui.available_width() - right_reserve).max(8.0);
+            let (_, drag_resp) =
+                ui.allocate_exact_size(Vec2::new(drag_w, 28.0), Sense::click_and_drag());
+            if drag_resp.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let pad_active = self.tab == PrimaryTab::Dialpad && snap.active_calls.is_empty();
-                let pad_btn = Button::new(RichText::new("#").monospace().strong())
-                    .fill(if pad_active {
-                        pal.accent_yaru
-                    } else {
-                        pal.bg_elevated
-                    })
-                    .corner_radius(8.0);
-                if ui.add(pad_btn).on_hover_text("Toggle Keypad").clicked() {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if circle_icon_button(ui, &pal, 28.0, false, |p, c, col| {
+                    paint_close_x(p, c, 12.0, col);
+                })
+                .on_hover_text(if snap.preferences.close_to_tray && snap.tray_available {
+                    "Hide to tray"
+                } else {
+                    "Close"
+                })
+                .clicked()
+                {
+                    self.handle_close_action(ctx, snap);
+                }
+
+                let pad_active = self.tab == PrimaryTab::Dialpad
+                    && (snap.active_calls.is_empty() || self.dismiss_call_overlay);
+                if circle_icon_button(ui, &pal, 28.0, pad_active, |p, c, col| {
+                    paint_hash_icon(p, c, 12.5, col);
+                })
+                .on_hover_text("Dialpad")
+                .clicked()
+                {
                     self.dismiss_call_overlay = true;
                     self.tab = if self.tab == PrimaryTab::Dialpad {
                         PrimaryTab::Contacts
@@ -228,119 +277,160 @@ impl BmphoneApp {
                     };
                 }
 
-                if !snap.active_calls.is_empty() && self.dismiss_call_overlay {
-                    let back_btn = Button::new(
-                        RichText::new(format!("Call ({})", snap.active_calls.len()))
-                            .color(Color32::WHITE)
-                            .size(12.0),
+                if show_return_call
+                    && solid_button_sized(
+                        ui,
+                        &format!("Call ({})", snap.active_calls.len()),
+                        pal.green_online,
+                        Vec2::new(56.0, 28.0),
                     )
-                    .fill(pal.green_online)
-                    .corner_radius(12.0);
-                    if ui.add(back_btn).clicked() {
-                        self.dismiss_call_overlay = false;
-                    }
+                    .clicked()
+                {
+                    self.dismiss_call_overlay = false;
                 }
             });
         });
 
         if self.header_menu_open {
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             self.render_account_popover(ui, snap);
         }
     }
 
     fn render_account_popover(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
         let pal = self.palette;
-        Frame::new()
-            .fill(pal.bg_card)
-            .stroke(Stroke::new(1.0_f32, pal.accent_yaru))
-            .corner_radius(10.0)
-            .inner_margin(8.0)
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new("Outbound Line (all ON accounts receive calls):")
-                        .size(11.5)
-                        .color(pal.fg_muted),
-                );
-                for acc in &snap.accounts {
-                    let status_color = match acc.status {
-                        AccountRegistrationStatus::Registered { .. } => pal.green_online,
-                        AccountRegistrationStatus::Registering
-                        | AccountRegistrationStatus::Unregistering => pal.amber_warn,
-                        AccountRegistrationStatus::Failed { .. } => pal.red_danger,
-                        AccountRegistrationStatus::Disabled => pal.fg_muted,
-                    };
-                    ui.horizontal(|ui| {
-                        let (r, _) =
-                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                        ui.painter().circle_filled(r.center(), 3.8, status_color);
-                        let label = format!(
-                            "{} ({}) · {}",
-                            acc.profile.label,
-                            acc.profile.username,
-                            acc.status.short_label()
-                        );
-                        if ui
-                            .selectable_label(acc.is_default_outbound, label)
-                            .clicked()
-                        {
-                            self.dispatch(UiCommand::SetDefaultOutboundAccount {
-                                account_id: Some(acc.profile.id.clone()),
-                            });
-                            self.header_menu_open = false;
-                        }
-                    });
-                }
-
-                ui.separator();
+        card_frame(&pal).show(ui, |ui| {
+            ui.label(
+                RichText::new("Outbound Line (all ON accounts receive calls):")
+                    .size(11.5)
+                    .color(pal.fg_muted),
+            );
+            ui.add_space(2.0);
+            for acc in &snap.accounts {
+                let status_color = match acc.status {
+                    AccountRegistrationStatus::Registered { .. } => pal.green_online,
+                    AccountRegistrationStatus::Registering
+                    | AccountRegistrationStatus::Unregistering => pal.amber_warn,
+                    AccountRegistrationStatus::Failed { .. } => pal.red_danger,
+                    AccountRegistrationStatus::Disabled => pal.fg_muted,
+                };
                 ui.horizontal(|ui| {
-                    let mut dnd = snap.preferences.do_not_disturb;
-                    if ui.checkbox(&mut dnd, "Do Not Disturb").changed() {
-                        self.dispatch(UiCommand::SetDoNotDisturb { enabled: dnd });
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.8, status_color);
+                    let label = format!(
+                        "{} ({}) · {}",
+                        acc.profile.label,
+                        acc.profile.username,
+                        acc.status.short_label()
+                    );
+                    let resp = ui.add(
+                        egui::Label::new(RichText::new(label).size(12.5).color(
+                            if acc.is_default_outbound {
+                                pal.accent_yaru
+                            } else {
+                                pal.fg_primary
+                            },
+                        ))
+                        .sense(Sense::click()),
+                    );
+                    if resp.clicked() {
+                        self.dispatch(UiCommand::SetDefaultOutboundAccount {
+                            account_id: Some(acc.profile.id.clone()),
+                        });
+                        self.header_menu_open = false;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .link(RichText::new("Manage Accounts…").color(pal.accent_yaru))
-                            .clicked()
-                        {
-                            self.header_menu_open = false;
-                            self.dismiss_call_overlay = true;
-                            self.tab = PrimaryTab::Settings;
-                            self.settings_section = SettingsSection::Accounts;
-                        }
-                    });
+                    if acc.is_default_outbound {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new("Active").size(11.0).color(pal.accent_yaru));
+                        });
+                    }
+                });
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                let mut dnd = snap.preferences.do_not_disturb;
+                if ui.checkbox(&mut dnd, "Do Not Disturb").changed() {
+                    self.dispatch(UiCommand::SetDoNotDisturb { enabled: dnd });
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if outline_pill_sized(ui, &pal, "Manage…", false, Vec2::new(72.0, 26.0), 12.0)
+                        .clicked()
+                    {
+                        self.header_menu_open = false;
+                        self.dismiss_call_overlay = true;
+                        self.tab = PrimaryTab::Settings;
+                        self.settings_section = SettingsSection::Accounts;
+                    }
                 });
             });
+        });
     }
 
     fn render_call_view(&mut self, ui: &mut Ui, ctx: &egui::Context, snap: &AppStateSnapshot) {
         let pal = self.palette;
 
+        // Multi-line switcher strip matching the segmented Libadwaita call card
         if snap.active_calls.len() > 1 {
             Frame::new()
-                .fill(pal.bg_elevated)
+                .fill(pal.bg_subtle)
                 .stroke(Stroke::new(1.0_f32, pal.border))
-                .corner_radius(10.0)
-                .inner_margin(4.0)
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(4))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for line in &snap.active_calls {
+                    let count = snap.active_calls.len().min(3);
+                    ui.columns(count, |cols| {
+                        for (idx, line) in snap.active_calls.iter().take(count).enumerate() {
+                            let is_active = line.has_audio_focus;
                             let title = line.peer_display.as_deref().unwrap_or(&line.peer_target);
                             let tag = match line.phase {
-                                CallLinePhase::Incoming => "Ringing",
-                                CallLinePhase::OnHold { .. } => "Hold",
-                                _ if line.has_audio_focus => "Active",
+                                CallLinePhase::Incoming => "Incoming",
+                                CallLinePhase::OnHold { .. } => "On Hold",
+                                _ if is_active => "Active",
                                 _ => "Line",
                             };
-                            let btn =
-                                Button::new(RichText::new(format!("{title} · {tag}")).size(12.0))
-                                    .fill(if line.has_audio_focus {
-                                        pal.accent_yaru
-                                    } else {
-                                        pal.bg_card
-                                    })
-                                    .corner_radius(7.0);
-                            if ui.add(btn).clicked() {
+                            let sub = format!("{} · {tag}", format_call_timer(line));
+                            let pill_frame = Frame::new()
+                                .fill(if is_active {
+                                    pal.bg_card
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(if is_active {
+                                    Stroke::new(1.0_f32, pal.border)
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .corner_radius(CornerRadius::same(9))
+                                .inner_margin(Margin::symmetric(8, 5));
+                            let resp = pill_frame
+                                .show(&mut cols[idx], |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{title} ({})",
+                                                line.account_label
+                                            ))
+                                            .size(12.0)
+                                            .color(if is_active {
+                                                pal.fg_primary
+                                            } else {
+                                                pal.fg_muted
+                                            })
+                                            .strong(),
+                                        );
+                                        ui.label(
+                                            RichText::new(sub)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(pal.fg_muted),
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if resp.clicked() {
                                 if line.phase == CallLinePhase::Incoming {
                                     self.dispatch(UiCommand::Answer {
                                         account_id: line.account_id.clone(),
@@ -356,7 +446,7 @@ impl BmphoneApp {
                         }
                     });
                 });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
         }
 
         let selected: &ActiveCallLine = snap
@@ -371,50 +461,56 @@ impl BmphoneApp {
             return;
         }
 
+        // Peer identity + style badge header row matching Screenshot 2
         ui.horizontal(|ui| {
-            let codec_str = selected
-                .negotiated_codec
-                .as_deref()
-                .unwrap_or("Negotiating");
-            let sec_str = if selected.srtp_active { " · SRTP" } else { "" };
-            Frame::new()
-                .fill(pal.bg_card)
-                .stroke(Stroke::new(1.0_f32, pal.border))
-                .corner_radius(10.0)
-                .inner_margin(Margin::symmetric(8, 3))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!("{codec_str}{sec_str}"))
-                            .monospace()
-                            .size(11.5),
-                    );
-                });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let name = selected
+                    .peer_display
+                    .as_deref()
+                    .unwrap_or(&selected.peer_target);
+                ui.label(
+                    RichText::new(name)
+                        .size(16.5)
+                        .color(pal.fg_primary)
+                        .strong(),
+                );
+                let codec_str = selected
+                    .negotiated_codec
+                    .as_deref()
+                    .unwrap_or("Negotiating");
+                let sec_str = if selected.srtp_active { " · SRTP" } else { "" };
+                let timer = format_call_timer(selected);
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {codec_str}{sec_str} · {timer}",
+                        selected.account_label
+                    ))
+                    .monospace()
+                    .size(11.5)
+                    .color(pal.fg_muted),
+                );
+            });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let timer_str = format_call_timer(selected);
-                ui.label(RichText::new(timer_str).monospace().strong().size(13.5));
+                if outline_pill_sized(
+                    ui,
+                    &pal,
+                    snap.preferences.audio.visualizer.style.label(),
+                    false,
+                    Vec2::new(112.0, 26.0),
+                    11.0,
+                )
+                .on_hover_text("Click to cycle visualizer style")
+                .clicked()
+                {
+                    let next_style = snap.preferences.audio.visualizer.style.next();
+                    self.dispatch(UiCommand::SetVisualizerStyle { style: next_style });
+                }
             });
         });
 
-        ui.add_space(6.0);
-        ui.vertical_centered(|ui| {
-            let name = selected
-                .peer_display
-                .as_deref()
-                .unwrap_or(&selected.peer_target);
-            ui.label(RichText::new(name).size(17.0).strong());
-            ui.label(
-                RichText::new(format!(
-                    "{} · {}",
-                    selected.peer_target, selected.account_label
-                ))
-                .monospace()
-                .size(12.0)
-                .color(pal.fg_muted),
-            );
-        });
-
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let time_secs = ctx.input(|i| i.time);
         if draw_voice_visualizer(
             ui,
@@ -431,7 +527,9 @@ impl BmphoneApp {
             ui.add_space(4.0);
             ui.columns(6, |cols| {
                 for (i, ch) in ['1', '2', '3', '4', '5', '6'].into_iter().enumerate() {
-                    if cols[i].button(ch.to_string()).clicked() {
+                    if outline_pill_button(&mut cols[i], &pal, &ch.to_string(), false, 28.0)
+                        .clicked()
+                    {
                         self.dispatch(UiCommand::SendDtmf {
                             account_id: selected.account_id.clone(),
                             call_id: selected.call_id.clone(),
@@ -442,7 +540,9 @@ impl BmphoneApp {
             });
             ui.columns(6, |cols| {
                 for (i, ch) in ['7', '8', '9', '*', '0', '#'].into_iter().enumerate() {
-                    if cols[i].button(ch.to_string()).clicked() {
+                    if outline_pill_button(&mut cols[i], &pal, &ch.to_string(), false, 28.0)
+                        .clicked()
+                    {
                         self.dispatch(UiCommand::SendDtmf {
                             account_id: selected.account_id.clone(),
                             call_id: selected.call_id.clone(),
@@ -456,12 +556,20 @@ impl BmphoneApp {
         if self.show_incall_transfer {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut self.transfer_target)
-                        .hint_text("Transfer to URI or ext…")
-                        .desired_width(190.0),
+                let input_w = (ui.available_width() - 74.0).max(120.0);
+                styled_input_with(
+                    ui,
+                    &pal,
+                    &mut self.transfer_target,
+                    "Transfer to URI or ext…",
+                    false,
+                    false,
+                    false,
+                    input_w,
                 );
-                if ui.button("Send").clicked() && !self.transfer_target.trim().is_empty() {
+                if solid_button_sized(ui, "Send", pal.accent_yaru, Vec2::new(66.0, 36.0)).clicked()
+                    && !self.transfer_target.trim().is_empty()
+                {
                     let target = self.transfer_target.trim().to_string();
                     self.transfer_target.clear();
                     self.show_incall_transfer = false;
@@ -477,27 +585,26 @@ impl BmphoneApp {
         ui.add_space(6.0);
         let is_held = selected.phase.is_locally_held();
         ui.columns(4, |cols| {
-            let mute_btn =
-                Button::new(if snap.muted { "Unmute" } else { "Mute" }).fill(if snap.muted {
-                    pal.accent_yaru
-                } else {
-                    pal.bg_card
-                });
-            if cols[0]
-                .add_sized([cols[0].available_width(), 32.0], mute_btn)
-                .clicked()
+            if outline_pill_button(
+                &mut cols[0],
+                &pal,
+                if snap.muted { "Unmute" } else { "Mute" },
+                snap.muted,
+                34.0,
+            )
+            .clicked()
             {
                 self.dispatch(UiCommand::SetMuted { muted: !snap.muted });
             }
 
-            let hold_btn = Button::new(if is_held { "Resume" } else { "Hold" }).fill(if is_held {
-                pal.amber_warn
-            } else {
-                pal.bg_card
-            });
-            if cols[1]
-                .add_sized([cols[1].available_width(), 32.0], hold_btn)
-                .clicked()
+            if outline_pill_button(
+                &mut cols[1],
+                &pal,
+                if is_held { "Resume" } else { "Hold" },
+                is_held,
+                34.0,
+            )
+            .clicked()
             {
                 self.dispatch(UiCommand::SetHold {
                     account_id: selected.account_id.clone(),
@@ -506,25 +613,13 @@ impl BmphoneApp {
                 });
             }
 
-            let dtmf_btn = Button::new("DTMF").fill(if self.show_incall_dtmf {
-                pal.bg_elevated
-            } else {
-                pal.bg_card
-            });
-            if cols[2]
-                .add_sized([cols[2].available_width(), 32.0], dtmf_btn)
+            if outline_pill_button(&mut cols[2], &pal, "DTMF", self.show_incall_dtmf, 34.0)
                 .clicked()
             {
                 self.show_incall_dtmf = !self.show_incall_dtmf;
             }
 
-            let xfer_btn = Button::new("Xfer").fill(if self.show_incall_transfer {
-                pal.bg_elevated
-            } else {
-                pal.bg_card
-            });
-            if cols[3]
-                .add_sized([cols[3].available_width(), 32.0], xfer_btn)
+            if outline_pill_button(&mut cols[3], &pal, "Xfer", self.show_incall_transfer, 34.0)
                 .clicked()
             {
                 self.show_incall_transfer = !self.show_incall_transfer;
@@ -532,13 +627,7 @@ impl BmphoneApp {
         });
 
         ui.add_space(6.0);
-        let end_btn = Button::new(RichText::new("End Call").color(Color32::WHITE).strong())
-            .fill(pal.red_danger)
-            .corner_radius(10.0);
-        if ui
-            .add_sized([ui.available_width(), 36.0], end_btn)
-            .clicked()
-        {
+        if solid_button(ui, "End Active Call", pal.red_danger, 40.0).clicked() {
             self.dispatch(UiCommand::Hangup {
                 account_id: selected.account_id.clone(),
                 call_id: selected.call_id.clone(),
@@ -548,56 +637,54 @@ impl BmphoneApp {
 
     fn render_incoming_card(&mut self, ui: &mut Ui, call: &ActiveCallLine) {
         let pal = self.palette;
-        ui.add_space(18.0);
-        ui.vertical_centered(|ui| {
-            Frame::new()
-                .fill(pal.bg_elevated)
-                .stroke(Stroke::new(1.0_f32, pal.border))
-                .corner_radius(12.0)
-                .inner_margin(Margin::symmetric(12, 4))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!("Incoming Call · {}", call.account_label)).size(12.0),
-                    );
+        ui.add_space(16.0);
+        card_frame(&pal).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(pal.bg_subtle)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(12, 4))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("Incoming Call · {}", call.account_label))
+                                .size(12.0)
+                                .color(pal.fg_muted),
+                        );
+                    });
+
+                ui.add_space(18.0);
+                let title = call.peer_display.as_deref().unwrap_or(&call.peer_target);
+                ui.label(
+                    RichText::new(title)
+                        .size(19.0)
+                        .color(pal.fg_primary)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(&call.peer_target)
+                        .monospace()
+                        .size(12.5)
+                        .color(pal.fg_muted),
+                );
+                ui.add_space(24.0);
+
+                ui.columns(2, |cols| {
+                    if solid_button(&mut cols[0], "Decline", pal.red_danger, 40.0).clicked() {
+                        self.dispatch(UiCommand::Hangup {
+                            account_id: call.account_id.clone(),
+                            call_id: call.call_id.clone(),
+                        });
+                    }
+                    if solid_button(&mut cols[1], "Answer", pal.green_online, 40.0).clicked() {
+                        self.dispatch(UiCommand::Answer {
+                            account_id: call.account_id.clone(),
+                            call_id: call.call_id.clone(),
+                        });
+                    }
                 });
-
-            ui.add_space(18.0);
-            let title = call.peer_display.as_deref().unwrap_or(&call.peer_target);
-            ui.label(RichText::new(title).size(19.0).strong());
-            ui.label(
-                RichText::new(&call.peer_target)
-                    .monospace()
-                    .size(12.5)
-                    .color(pal.fg_muted),
-            );
-            ui.add_space(28.0);
-
-            ui.columns(2, |cols| {
-                let dec_btn = Button::new(RichText::new("Decline").color(Color32::WHITE).strong())
-                    .fill(pal.red_danger)
-                    .corner_radius(10.0);
-                if cols[0]
-                    .add_sized([cols[0].available_width(), 38.0], dec_btn)
-                    .clicked()
-                {
-                    self.dispatch(UiCommand::Hangup {
-                        account_id: call.account_id.clone(),
-                        call_id: call.call_id.clone(),
-                    });
-                }
-
-                let ans_btn = Button::new(RichText::new("Answer").color(Color32::WHITE).strong())
-                    .fill(pal.green_online)
-                    .corner_radius(10.0);
-                if cols[1]
-                    .add_sized([cols[1].available_width(), 38.0], ans_btn)
-                    .clicked()
-                {
-                    self.dispatch(UiCommand::Answer {
-                        account_id: call.account_id.clone(),
-                        call_id: call.call_id.clone(),
-                    });
-                }
+                ui.add_space(6.0);
             });
         });
     }
@@ -605,10 +692,16 @@ impl BmphoneApp {
     fn render_contacts_tab(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
         let pal = self.palette;
         ui.horizontal(|ui| {
-            let search_resp = ui.add(
-                TextEdit::singleline(&mut self.search_or_uri)
-                    .hint_text("Search contacts or enter SIP URI…")
-                    .desired_width(ui.available_width() - 68.0),
+            let search_w = (ui.available_width() - 74.0).max(120.0);
+            let search_resp = styled_input_with(
+                ui,
+                &pal,
+                &mut self.search_or_uri,
+                "Search or enter SIP URI…",
+                false,
+                false,
+                false,
+                search_w,
             );
             if search_resp.lost_focus()
                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -622,10 +715,7 @@ impl BmphoneApp {
                 });
             }
 
-            let add_btn = Button::new(RichText::new("+ Add").color(Color32::WHITE))
-                .fill(pal.accent_yaru)
-                .corner_radius(8.0);
-            if ui.add(add_btn).clicked() {
+            if solid_button_sized(ui, "+ Add", pal.accent_yaru, Vec2::new(66.0, 36.0)).clicked() {
                 self.contact_form_open = !self.contact_form_open;
                 if self.contact_form_open {
                     self.contact_draft = ContactDraft {
@@ -639,205 +729,245 @@ impl BmphoneApp {
 
         let filtered = StorageManager::search_contacts(&snap.contacts, &self.search_or_uri);
         if !self.search_or_uri.trim().is_empty() && filtered.is_empty() {
-            Frame::new()
-                .fill(pal.bg_card)
-                .stroke(Stroke::new(1.0_f32, pal.border))
-                .corner_radius(10.0)
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("Dial '{}'", self.search_or_uri.trim()))
-                                .monospace()
-                                .size(12.5),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let call_btn = Button::new(RichText::new("Call").color(Color32::WHITE))
-                                .fill(pal.green_online);
-                            if ui.add(call_btn).clicked() {
-                                let target = self.search_or_uri.trim().to_string();
-                                self.dismiss_call_overlay = false;
-                                self.dispatch(UiCommand::Dial {
-                                    account_id: None,
-                                    target,
-                                });
-                            }
-                        });
+            ui.add_space(4.0);
+            card_frame(&pal).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Dial '{}'", self.search_or_uri.trim()))
+                            .monospace()
+                            .size(12.5)
+                            .color(pal.fg_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if solid_button_sized(ui, "Call", pal.green_online, Vec2::new(64.0, 30.0))
+                            .clicked()
+                        {
+                            let target = self.search_or_uri.trim().to_string();
+                            self.dismiss_call_overlay = false;
+                            self.dispatch(UiCommand::Dial {
+                                account_id: None,
+                                target,
+                            });
+                        }
                     });
                 });
+            });
         }
 
         if self.contact_form_open {
+            ui.add_space(4.0);
             self.render_contact_editor(ui, snap);
         }
 
+        ui.add_space(4.0);
         ScrollArea::vertical()
             .id_salt("contacts-scroll")
             .show(ui, |ui| {
                 if filtered.is_empty() && self.search_or_uri.trim().is_empty() {
-                    ui.add_space(24.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("Your directory is empty")
-                                .size(14.5)
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new("Add frequently called extensions or save numbers directly from Recents.")
-                                .size(12.0)
-                                .color(pal.fg_muted),
-                        );
-                        ui.add_space(8.0);
-                        if snap.accounts.is_empty()
-                            && ui
-                                .button("Configure First SIP Account…")
+                    ui.add_space(18.0);
+                    card_frame(&pal).show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Your directory is empty")
+                                    .size(14.5)
+                                    .color(pal.fg_primary)
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new("Save contacts here or directly from Recents.")
+                                    .size(12.0)
+                                    .color(pal.fg_muted),
+                            );
+                            if snap.accounts.is_empty() {
+                                ui.add_space(8.0);
+                                if solid_button_sized(
+                                    ui,
+                                    "Add SIP Account",
+                                    pal.accent_yaru,
+                                    Vec2::new(148.0, 34.0),
+                                )
                                 .clicked()
-                        {
-                            self.tab = PrimaryTab::Settings;
-                            self.settings_section = SettingsSection::Accounts;
-                            self.account_form_open = true;
-                        }
+                                {
+                                    self.tab = PrimaryTab::Settings;
+                                    self.settings_section = SettingsSection::Accounts;
+                                    self.account_form_open = true;
+                                }
+                            }
+                            ui.add_space(4.0);
+                        });
                     });
                     return;
                 }
 
-                Frame::new()
-                    .fill(pal.bg_card)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(12.0)
-                    .inner_margin(6.0)
-                    .show(ui, |ui| {
-                        for (idx, contact) in filtered.iter().enumerate() {
-                            if idx > 0 {
-                                ui.separator();
-                            }
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new(&contact.display_name).strong());
-                                    ui.label(
-                                        RichText::new(&contact.target)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(pal.fg_muted),
-                                    );
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let call_btn = Button::new(
-                                        RichText::new("Call").color(Color32::WHITE).size(12.0),
-                                    )
-                                    .fill(pal.green_online)
-                                    .corner_radius(8.0);
-                                    if ui.add(call_btn).clicked() {
-                                        self.dismiss_call_overlay = false;
-                                        self.dispatch(UiCommand::Dial {
-                                            account_id: contact.preferred_account.clone(),
-                                            target: contact.target.clone(),
-                                        });
-                                    }
-                                    if ui.small_button("Edit").clicked() {
-                                        self.contact_draft = ContactDraft {
-                                            editing_id: Some(contact.id.clone()),
-                                            display_name: contact.display_name.clone(),
-                                            target: contact.target.clone(),
-                                            preferred_account: contact.preferred_account.clone(),
-                                        };
-                                        self.contact_form_open = true;
-                                    }
-                                    if ui.small_button("×").on_hover_text("Delete").clicked() {
-                                        self.dispatch(UiCommand::DeleteContact {
-                                            contact_id: contact.id.clone(),
-                                        });
-                                    }
-                                });
-                            });
+                card_frame(&pal).show(ui, |ui| {
+                    for (idx, contact) in filtered.iter().enumerate() {
+                        if idx > 0 {
+                            ui.separator();
                         }
-                    });
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    RichText::new(&contact.display_name)
+                                        .color(pal.fg_primary)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(&contact.target)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(pal.fg_muted),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if solid_button_sized(
+                                    ui,
+                                    "Call",
+                                    pal.green_online,
+                                    Vec2::new(56.0, 28.0),
+                                )
+                                .clicked()
+                                {
+                                    self.dismiss_call_overlay = false;
+                                    self.dispatch(UiCommand::Dial {
+                                        account_id: contact.preferred_account.clone(),
+                                        target: contact.target.clone(),
+                                    });
+                                }
+                                if circle_icon_button(ui, &pal, 24.0, false, |p, c, col| {
+                                    paint_close_x(p, c, 9.5, col);
+                                })
+                                .on_hover_text("Delete contact")
+                                .clicked()
+                                {
+                                    self.dispatch(UiCommand::DeleteContact {
+                                        contact_id: contact.id.clone(),
+                                    });
+                                }
+                                if outline_pill_sized(
+                                    ui,
+                                    &pal,
+                                    "Edit",
+                                    false,
+                                    Vec2::new(46.0, 26.0),
+                                    11.5,
+                                )
+                                .clicked()
+                                {
+                                    self.contact_draft = ContactDraft {
+                                        editing_id: Some(contact.id.clone()),
+                                        display_name: contact.display_name.clone(),
+                                        target: contact.target.clone(),
+                                        preferred_account: contact.preferred_account.clone(),
+                                    };
+                                    self.contact_form_open = true;
+                                }
+                            });
+                        });
+                    }
+                });
             });
     }
 
     fn render_contact_editor(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
         let pal = self.palette;
-        Frame::new()
-            .fill(pal.bg_card)
-            .stroke(Stroke::new(1.0_f32, pal.accent_yaru))
-            .corner_radius(10.0)
-            .inner_margin(8.0)
-            .show(ui, |ui| {
-                ui.label(RichText::new("Save Directory Contact").strong().size(12.5));
-                ui.add(
-                    TextEdit::singleline(&mut self.contact_draft.display_name)
-                        .hint_text("Display Name (e.g. Alexey Kovalev)")
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add(
-                    TextEdit::singleline(&mut self.contact_draft.target)
-                        .hint_text("Extension or SIP URI (e.g. 1004@pbx.lan)")
-                        .desired_width(f32::INFINITY),
-                );
+        card_frame(&pal).show(ui, |ui| {
+            ui.label(
+                RichText::new("Save Directory Contact")
+                    .color(pal.fg_primary)
+                    .strong()
+                    .size(13.0),
+            );
+            styled_input(
+                ui,
+                &pal,
+                &mut self.contact_draft.display_name,
+                "Display Name (e.g. Alexey Kovalev)",
+                false,
+                false,
+            );
+            styled_input(
+                ui,
+                &pal,
+                &mut self.contact_draft.target,
+                "Extension or SIP URI (e.g. 1004@pbx.lan)",
+                false,
+                false,
+            );
 
-                if !snap.accounts.is_empty() {
-                    let selected_lbl = self
-                        .contact_draft
-                        .preferred_account
-                        .as_ref()
-                        .and_then(|id| snap.accounts.iter().find(|a| &a.profile.id == id))
-                        .map(|a| a.profile.label.as_str())
-                        .unwrap_or("Default Outbound Line");
-                    egui::ComboBox::from_id_salt("contact-pref-acc")
-                        .selected_text(format!("Line: {selected_lbl}"))
-                        .show_ui(ui, |ui| {
+            if !snap.accounts.is_empty() {
+                let selected_lbl = self
+                    .contact_draft
+                    .preferred_account
+                    .as_ref()
+                    .and_then(|id| snap.accounts.iter().find(|a| &a.profile.id == id))
+                    .map(|a| a.profile.label.as_str())
+                    .unwrap_or("Default Outbound Line");
+                egui::ComboBox::from_id_salt("contact-pref-acc")
+                    .selected_text(format!("Line: {selected_lbl}"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.contact_draft.preferred_account,
+                            None,
+                            "Default Outbound Line",
+                        );
+                        for acc in &snap.accounts {
                             ui.selectable_value(
                                 &mut self.contact_draft.preferred_account,
-                                None,
-                                "Default Outbound Line",
+                                Some(acc.profile.id.clone()),
+                                &acc.profile.label,
                             );
-                            for acc in &snap.accounts {
-                                ui.selectable_value(
-                                    &mut self.contact_draft.preferred_account,
-                                    Some(acc.profile.id.clone()),
-                                    &acc.profile.label,
-                                );
-                            }
-                        });
-                }
+                        }
+                    });
+            }
 
-                ui.horizontal(|ui| {
-                    let save_btn = Button::new(RichText::new("Save").color(Color32::WHITE))
-                        .fill(pal.accent_yaru);
-                    if ui.add(save_btn).clicked() {
-                        let id = self
-                            .contact_draft
-                            .editing_id
-                            .clone()
-                            .unwrap_or_else(|| ContactId(format!("c-{}", now_ms())));
-                        let entry = ContactEntry {
-                            id,
-                            display_name: self.contact_draft.display_name.trim().to_string(),
-                            target: self.contact_draft.target.trim().to_string(),
-                            preferred_account: self.contact_draft.preferred_account.clone(),
-                            notes: None,
-                            created_at_epoch_ms: now_ms(),
-                        };
-                        self.dispatch(UiCommand::UpsertContact { contact: entry });
-                        self.contact_form_open = false;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.contact_form_open = false;
-                    }
-                });
+            ui.columns(2, |cols| {
+                if solid_button(&mut cols[0], "Save", pal.accent_yaru, 34.0).clicked() {
+                    let id = self
+                        .contact_draft
+                        .editing_id
+                        .clone()
+                        .unwrap_or_else(|| ContactId(format!("c-{}", now_ms())));
+                    let entry = ContactEntry {
+                        id,
+                        display_name: self.contact_draft.display_name.trim().to_string(),
+                        target: self.contact_draft.target.trim().to_string(),
+                        preferred_account: self.contact_draft.preferred_account.clone(),
+                        notes: None,
+                        created_at_epoch_ms: now_ms(),
+                    };
+                    self.dispatch(UiCommand::UpsertContact { contact: entry });
+                    self.contact_form_open = false;
+                }
+                if outline_pill_button(&mut cols[1], &pal, "Cancel", false, 34.0).clicked() {
+                    self.contact_form_open = false;
+                }
             });
+        });
     }
 
     fn render_dialpad_tab(&mut self, ui: &mut Ui) {
         let pal = self.palette;
         ui.horizontal(|ui| {
-            ui.add(
-                TextEdit::singleline(&mut self.dialpad_input)
-                    .hint_text("Number or SIP URI")
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(ui.available_width() - 42.0),
+            let inp_w = (ui.available_width() - 42.0).max(120.0);
+            styled_input_with(
+                ui,
+                &pal,
+                &mut self.dialpad_input,
+                "Number or SIP URI",
+                false,
+                true,
+                false,
+                inp_w,
             );
-            if ui.button("⌫").clicked() {
+            if circle_icon_button(ui, &pal, 34.0, false, |p, c, col| {
+                paint_backspace_icon(p, c, 15.0, col);
+            })
+            .on_hover_text("Backspace")
+            .clicked()
+            {
                 self.dialpad_input.pop();
             }
         });
@@ -852,11 +982,7 @@ impl BmphoneApp {
         for row in rows {
             ui.columns(3, |cols| {
                 for (i, ch) in row.into_iter().enumerate() {
-                    let btn = Button::new(RichText::new(ch.to_string()).size(16.0).strong())
-                        .fill(pal.bg_card)
-                        .corner_radius(10.0);
-                    if cols[i]
-                        .add_sized([cols[i].available_width(), 44.0], btn)
+                    if outline_pill_button(&mut cols[i], &pal, &ch.to_string(), false, 44.0)
                         .clicked()
                     {
                         self.dialpad_input.push(ch);
@@ -867,17 +993,7 @@ impl BmphoneApp {
         }
 
         ui.add_space(6.0);
-        let call_btn = Button::new(
-            RichText::new("Call")
-                .color(Color32::WHITE)
-                .size(14.5)
-                .strong(),
-        )
-        .fill(pal.green_online)
-        .corner_radius(10.0);
-        if ui
-            .add_sized([ui.available_width(), 38.0], call_btn)
-            .clicked()
+        if solid_button(ui, "Call", pal.green_online, 40.0).clicked()
             && !self.dialpad_input.trim().is_empty()
         {
             let target = self.dialpad_input.trim().to_string();
@@ -892,121 +1008,160 @@ impl BmphoneApp {
     fn render_recents_tab(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
         let pal = self.palette;
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.recents_filter, RecentsFilter::All, "All");
-            ui.selectable_value(&mut self.recents_filter, RecentsFilter::Missed, "Missed");
+            let seg_w = (ui.available_width() - 68.0).max(120.0);
+            ui.allocate_ui(Vec2::new(seg_w, 36.0), |ui| {
+                segmented_tabs(
+                    ui,
+                    &pal,
+                    "recents_filter",
+                    &[
+                        (RecentsFilter::All, "All"),
+                        (RecentsFilter::Missed, "Missed"),
+                    ],
+                    &mut self.recents_filter,
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !snap.recents.is_empty() && ui.small_button("Clear").clicked() {
+                if !snap.recents.is_empty()
+                    && outline_pill_sized(ui, &pal, "Clear", false, Vec2::new(56.0, 28.0), 12.0)
+                        .clicked()
+                {
                     self.dispatch(UiCommand::ClearRecents);
                 }
             });
         });
 
+        ui.add_space(4.0);
         let visible = StorageManager::filter_recents(&snap.recents, self.recents_filter);
         ScrollArea::vertical()
             .id_salt("recents-scroll")
             .show(ui, |ui| {
                 if visible.is_empty() {
-                    ui.add_space(24.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("No recent calls").color(pal.fg_muted));
+                    ui.add_space(18.0);
+                    card_frame(&pal).show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("No recent calls")
+                                    .size(13.5)
+                                    .color(pal.fg_muted),
+                            );
+                        });
                     });
                     return;
                 }
 
-                Frame::new()
-                    .fill(pal.bg_card)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(12.0)
-                    .inner_margin(6.0)
-                    .show(ui, |ui| {
-                        for (idx, item) in visible.iter().enumerate() {
-                            if idx > 0 {
-                                ui.separator();
-                            }
-                            let arrow = match item.direction {
-                                CallDirectionRecord::Inbound => "↙",
-                                CallDirectionRecord::Outbound => "↗",
-                            };
-                            let is_missed = item.outcome.is_missed();
-                            let title = item.peer_display.as_deref().unwrap_or(&item.peer_target);
-                            let already_saved = snap
-                                .contacts
-                                .iter()
-                                .any(|c| c.target.eq_ignore_ascii_case(&item.peer_target));
-
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{arrow} {title}")).strong().color(
-                                            if is_missed {
-                                                pal.red_danger
-                                            } else {
-                                                pal.fg_primary
-                                            },
-                                        ),
-                                    );
-                                    let subtitle = match &item.outcome {
-                                        CallOutcomeRecord::Answered => {
-                                            format!("{}s", item.duration_secs)
-                                        }
-                                        CallOutcomeRecord::Missed => "Missed".to_string(),
-                                        CallOutcomeRecord::Declined => "Declined".to_string(),
-                                        CallOutcomeRecord::Failed { reason, .. } => {
-                                            format!("Failed ({reason})")
-                                        }
-                                    };
-                                    ui.label(
-                                        RichText::new(subtitle).size(11.5).color(pal.fg_muted),
-                                    );
-                                });
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let call_btn = Button::new(
-                                        RichText::new("Call").color(Color32::WHITE).size(12.0),
-                                    )
-                                    .fill(pal.accent_yaru);
-                                    if ui.add(call_btn).clicked() {
-                                        self.dismiss_call_overlay = false;
-                                        self.dispatch(UiCommand::Dial {
-                                            account_id: Some(item.account_id.clone()),
-                                            target: item.peer_target.clone(),
-                                        });
-                                    }
-                                    if !already_saved && ui.small_button("+ Save").clicked() {
-                                        self.contact_draft = ContactDraft {
-                                            editing_id: None,
-                                            display_name: item
-                                                .peer_display
-                                                .clone()
-                                                .unwrap_or_default(),
-                                            target: item.peer_target.clone(),
-                                            preferred_account: Some(item.account_id.clone()),
-                                        };
-                                        self.contact_form_open = true;
-                                        self.tab = PrimaryTab::Contacts;
-                                    }
-                                });
-                            });
+                card_frame(&pal).show(ui, |ui| {
+                    for (idx, item) in visible.iter().enumerate() {
+                        if idx > 0 {
+                            ui.separator();
                         }
-                    });
+                        let inbound = item.direction == CallDirectionRecord::Inbound;
+                        let is_missed = item.outcome.is_missed();
+                        let title = item.peer_display.as_deref().unwrap_or(&item.peer_target);
+                        let already_saved = snap
+                            .contacts
+                            .iter()
+                            .any(|c| c.target.eq_ignore_ascii_case(&item.peer_target));
+
+                        ui.horizontal(|ui| {
+                            let (arrow_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(14.0, 24.0), Sense::hover());
+                            paint_call_arrow(
+                                ui.painter(),
+                                arrow_rect.center(),
+                                12.0,
+                                inbound,
+                                if is_missed {
+                                    pal.red_danger
+                                } else {
+                                    pal.fg_muted
+                                },
+                            );
+
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    RichText::new(title)
+                                        .color(if is_missed {
+                                            pal.red_danger
+                                        } else {
+                                            pal.fg_primary
+                                        })
+                                        .strong(),
+                                );
+                                let subtitle = match &item.outcome {
+                                    CallOutcomeRecord::Answered => {
+                                        format!("{}s", item.duration_secs)
+                                    }
+                                    CallOutcomeRecord::Missed => "Missed".to_string(),
+                                    CallOutcomeRecord::Declined => "Declined".to_string(),
+                                    CallOutcomeRecord::Failed { reason, .. } => {
+                                        format!("Failed ({reason})")
+                                    }
+                                };
+                                ui.label(RichText::new(subtitle).size(11.5).color(pal.fg_muted));
+                            });
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if solid_button_sized(
+                                    ui,
+                                    "Call",
+                                    pal.accent_yaru,
+                                    Vec2::new(54.0, 28.0),
+                                )
+                                .clicked()
+                                {
+                                    self.dismiss_call_overlay = false;
+                                    self.dispatch(UiCommand::Dial {
+                                        account_id: Some(item.account_id.clone()),
+                                        target: item.peer_target.clone(),
+                                    });
+                                }
+                                if !already_saved
+                                    && outline_pill_sized(
+                                        ui,
+                                        &pal,
+                                        "+ Save",
+                                        false,
+                                        Vec2::new(56.0, 26.0),
+                                        11.5,
+                                    )
+                                    .clicked()
+                                {
+                                    self.contact_draft = ContactDraft {
+                                        editing_id: None,
+                                        display_name: item.peer_display.clone().unwrap_or_default(),
+                                        target: item.peer_target.clone(),
+                                        preferred_account: Some(item.account_id.clone()),
+                                    };
+                                    self.contact_form_open = true;
+                                    self.tab = PrimaryTab::Contacts;
+                                }
+                            });
+                        });
+                    }
+                });
             });
     }
 
     fn render_settings_tab(&mut self, ui: &mut Ui, ctx: &egui::Context, snap: &AppStateSnapshot) {
-        ui.columns(3, |cols| {
-            cols[0].selectable_value(
-                &mut self.settings_section,
-                SettingsSection::Accounts,
-                "Accounts",
-            );
-            cols[1].selectable_value(&mut self.settings_section, SettingsSection::Audio, "Audio");
-            cols[2].selectable_value(&mut self.settings_section, SettingsSection::Logs, "Logs");
-        });
-        ui.separator();
+        segmented_tabs(
+            ui,
+            &self.palette,
+            "settings_sections",
+            &[
+                (SettingsSection::Accounts, "Accounts"),
+                (SettingsSection::Audio, "Audio"),
+                (SettingsSection::Logs, "Logs"),
+            ],
+            &mut self.settings_section,
+        );
+        ui.add_space(6.0);
 
         match self.settings_section {
             SettingsSection::Accounts => self.render_settings_accounts(ui, snap),
-            SettingsSection::Audio => self.render_settings_audio(ui, snap),
+            SettingsSection::Audio => self.render_settings_audio(ui, ctx, snap),
             SettingsSection::Logs => self.render_settings_logs(ui, ctx, snap),
         }
     }
@@ -1014,17 +1169,23 @@ impl BmphoneApp {
     fn render_settings_accounts(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
         let pal = self.palette;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("SIP Accounts").strong());
+            ui.label(
+                RichText::new("SIP Accounts")
+                    .size(14.5)
+                    .color(pal.fg_primary)
+                    .strong(),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let add_btn = Button::new(RichText::new("+ Add Line").color(Color32::WHITE))
-                    .fill(pal.accent_yaru);
-                if ui.add(add_btn).clicked() {
+                if solid_button_sized(ui, "+ Add Line", pal.accent_yaru, Vec2::new(88.0, 30.0))
+                    .clicked()
+                {
                     self.account_draft = AccountDraft::default();
                     self.account_form_open = !self.account_form_open;
                 }
             });
         });
 
+        ui.add_space(4.0);
         ScrollArea::vertical()
             .id_salt("settings-accounts-scroll")
             .show(ui, |ui| {
@@ -1034,250 +1195,278 @@ impl BmphoneApp {
                 }
 
                 if snap.accounts.is_empty() && !self.account_form_open {
-                    ui.label(
-                        RichText::new("No SIP lines configured yet. Click '+ Add Line' above.")
-                            .size(12.0)
-                            .color(pal.fg_muted),
-                    );
+                    card_frame(&pal).show(ui, |ui| {
+                        ui.label(
+                            RichText::new("No SIP lines configured yet. Click '+ Add Line' above.")
+                                .size(12.5)
+                                .color(pal.fg_muted),
+                        );
+                    });
                 } else if !snap.accounts.is_empty() {
-                    Frame::new()
-                        .fill(pal.bg_card)
-                        .stroke(Stroke::new(1.0_f32, pal.border))
-                        .corner_radius(12.0)
-                        .inner_margin(6.0)
-                        .show(ui, |ui| {
-                            for (idx, acc) in snap.accounts.iter().enumerate() {
-                                if idx > 0 {
-                                    ui.separator();
-                                }
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        let def_tag = if acc.is_default_outbound {
-                                            " · Default"
-                                        } else {
-                                            ""
-                                        };
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}{def_tag}",
-                                                acc.profile.label
-                                            ))
-                                            .strong(),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} · {} · {}",
-                                                acc.profile.aor_display(),
-                                                acc.profile.transport.label(),
-                                                acc.status.short_label()
-                                            ))
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(pal.fg_muted),
-                                        );
-                                    });
-
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let on_btn = Button::new(if acc.profile.enabled {
-                                            "ON"
-                                        } else {
-                                            "OFF"
-                                        })
-                                        .fill(if acc.profile.enabled {
-                                            pal.green_online
-                                        } else {
-                                            pal.bg_elevated
-                                        });
-                                        if ui.add(on_btn).clicked() {
-                                            self.dispatch(UiCommand::SetAccountEnabled {
-                                                account_id: acc.profile.id.clone(),
-                                                enabled: !acc.profile.enabled,
-                                            });
-                                        }
-                                        if ui.small_button("Edit").clicked() {
-                                            self.account_draft = AccountDraft {
-                                                editing_id: Some(acc.profile.id.clone()),
-                                                label: acc.profile.label.clone(),
-                                                username: acc.profile.username.clone(),
-                                                password: String::new(),
-                                                domain: acc.profile.domain.clone(),
-                                                registrar_host: acc.profile.registrar_host.clone(),
-                                                registrar_port: acc
-                                                    .profile
-                                                    .registrar_port
-                                                    .to_string(),
-                                                transport: acc.profile.transport,
-                                                srtp_policy: acc.profile.srtp_policy,
-                                                tls_accept_invalid_certs: acc
-                                                    .profile
-                                                    .tls_accept_invalid_certs,
-                                                enabled: acc.profile.enabled,
-                                            };
-                                            self.account_form_open = true;
-                                        }
-                                        if ui.small_button("×").clicked() {
-                                            self.dispatch(UiCommand::RemoveAccount {
-                                                account_id: acc.profile.id.clone(),
-                                            });
-                                        }
-                                    });
-                                });
+                    card_frame(&pal).show(ui, |ui| {
+                        for (idx, acc) in snap.accounts.iter().enumerate() {
+                            if idx > 0 {
+                                ui.separator();
                             }
-                        });
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    let def_tag = if acc.is_default_outbound {
+                                        " · Default"
+                                    } else {
+                                        ""
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("{}{def_tag}", acc.profile.label))
+                                            .color(pal.fg_primary)
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · {} · {}",
+                                            acc.profile.aor_display(),
+                                            acc.profile.transport.label(),
+                                            acc.status.short_label()
+                                        ))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(pal.fg_muted),
+                                    );
+                                });
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if circle_icon_button(ui, &pal, 24.0, false, |p, c, col| {
+                                        paint_close_x(p, c, 9.5, col);
+                                    })
+                                    .on_hover_text("Remove account")
+                                    .clicked()
+                                    {
+                                        self.dispatch(UiCommand::RemoveAccount {
+                                            account_id: acc.profile.id.clone(),
+                                        });
+                                    }
+
+                                    let on_fill = if acc.profile.enabled {
+                                        pal.green_online
+                                    } else {
+                                        pal.fg_muted
+                                    };
+                                    if solid_button_sized(
+                                        ui,
+                                        if acc.profile.enabled { "ON" } else { "OFF" },
+                                        on_fill,
+                                        Vec2::new(42.0, 26.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.dispatch(UiCommand::SetAccountEnabled {
+                                            account_id: acc.profile.id.clone(),
+                                            enabled: !acc.profile.enabled,
+                                        });
+                                    }
+
+                                    if outline_pill_sized(
+                                        ui,
+                                        &pal,
+                                        "Edit",
+                                        false,
+                                        Vec2::new(46.0, 26.0),
+                                        11.5,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.account_draft = AccountDraft {
+                                            editing_id: Some(acc.profile.id.clone()),
+                                            label: acc.profile.label.clone(),
+                                            username: acc.profile.username.clone(),
+                                            password: String::new(),
+                                            domain: acc.profile.domain.clone(),
+                                            registrar_host: acc.profile.registrar_host.clone(),
+                                            registrar_port: acc.profile.registrar_port.to_string(),
+                                            transport: acc.profile.transport,
+                                            srtp_policy: acc.profile.srtp_policy,
+                                            tls_accept_invalid_certs: acc
+                                                .profile
+                                                .tls_accept_invalid_certs,
+                                            enabled: acc.profile.enabled,
+                                        };
+                                        self.account_form_open = true;
+                                    }
+                                });
+                            });
+                        }
+                    });
                 }
             });
     }
 
     fn render_account_editor(&mut self, ui: &mut Ui) {
         let pal = self.palette;
-        Frame::new()
-            .fill(pal.bg_card)
-            .stroke(Stroke::new(1.0_f32, pal.accent_yaru))
-            .corner_radius(10.0)
-            .inner_margin(8.0)
-            .show(ui, |ui| {
-                ui.label(RichText::new("SIP Account Profile").strong());
-                ui.add(
-                    TextEdit::singleline(&mut self.account_draft.label)
-                        .hint_text("Profile Name (e.g. Work PBX)")
-                        .desired_width(f32::INFINITY),
+        card_frame(&pal).show(ui, |ui| {
+            ui.label(
+                RichText::new("SIP Account Profile")
+                    .size(13.5)
+                    .color(pal.fg_primary)
+                    .strong(),
+            );
+            styled_input(
+                ui,
+                &pal,
+                &mut self.account_draft.label,
+                "Profile Name (e.g. Work PBX)",
+                false,
+                false,
+            );
+            styled_input(
+                ui,
+                &pal,
+                &mut self.account_draft.username,
+                "Username / Extension (e.g. 1001)",
+                false,
+                false,
+            );
+            styled_input(
+                ui,
+                &pal,
+                &mut self.account_draft.password,
+                "SIP Password (OS Keyring)",
+                true,
+                true,
+            );
+            styled_input(
+                ui,
+                &pal,
+                &mut self.account_draft.domain,
+                "SIP Domain (e.g. pbx.company.com)",
+                false,
+                false,
+            );
+
+            ui.horizontal(|ui| {
+                let host_w = (ui.available_width() - 82.0).max(110.0);
+                styled_input_with(
+                    ui,
+                    &pal,
+                    &mut self.account_draft.registrar_host,
+                    "Registrar Host",
+                    false,
+                    false,
+                    false,
+                    host_w,
                 );
-                ui.add(
-                    TextEdit::singleline(&mut self.account_draft.username)
-                        .hint_text("Username / Extension (e.g. 1001)")
-                        .desired_width(f32::INFINITY),
+                styled_input_with(
+                    ui,
+                    &pal,
+                    &mut self.account_draft.registrar_port,
+                    "Port",
+                    false,
+                    true,
+                    false,
+                    74.0,
                 );
-                ui.add(
-                    TextEdit::singleline(&mut self.account_draft.password)
-                        .password(true)
-                        .hint_text("SIP Password (saved in OS Keyring 🔒)")
-                        .desired_width(f32::INFINITY),
+            });
+
+            let prev_tr = self.account_draft.transport;
+            if inline_pill_selector(
+                ui,
+                &pal,
+                "acc_transport",
+                "Transport",
+                &[
+                    (SipTransportKind::Udp, "UDP"),
+                    (SipTransportKind::Tcp, "TCP"),
+                    (SipTransportKind::Tls, "TLS"),
+                ],
+                &mut self.account_draft.transport,
+            ) && prev_tr != self.account_draft.transport
+            {
+                self.account_draft.registrar_port =
+                    self.account_draft.transport.default_port().to_string();
+            }
+
+            inline_pill_selector(
+                ui,
+                &pal,
+                "acc_srtp",
+                "SRTP",
+                &[
+                    (SrtpPolicy::Disabled, "Off"),
+                    (SrtpPolicy::SdesOptional, "Opt"),
+                    (SrtpPolicy::SdesRequired, "Req"),
+                ],
+                &mut self.account_draft.srtp_policy,
+            );
+
+            if self.account_draft.transport == SipTransportKind::Tls {
+                ui.checkbox(
+                    &mut self.account_draft.tls_accept_invalid_certs,
+                    "Accept self-signed TLS certs (Lab)",
                 );
-                ui.add(
-                    TextEdit::singleline(&mut self.account_draft.domain)
-                        .hint_text("SIP Domain (e.g. pbx.company.com)")
-                        .desired_width(f32::INFINITY),
+            } else if self.account_draft.srtp_policy == SrtpPolicy::SdesRequired {
+                ui.label(
+                    RichText::new("SDES Required mandates TLS transport")
+                        .size(11.5)
+                        .color(pal.red_danger),
                 );
-                ui.horizontal(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut self.account_draft.registrar_host)
-                            .hint_text("Registrar Host")
-                            .desired_width(180.0),
-                    );
-                    ui.add(
-                        TextEdit::singleline(&mut self.account_draft.registrar_port)
-                            .hint_text("Port")
-                            .desired_width(64.0),
-                    );
-                });
+            }
 
-                ui.horizontal(|ui| {
-                    ui.label("Transport:");
-                    for tr in [
-                        SipTransportKind::Udp,
-                        SipTransportKind::Tcp,
-                        SipTransportKind::Tls,
-                    ] {
-                        if ui
-                            .selectable_label(self.account_draft.transport == tr, tr.label())
-                            .clicked()
-                        {
-                            self.account_draft.transport = tr;
-                            self.account_draft.registrar_port = tr.default_port().to_string();
-                        }
-                    }
-                });
+            ui.add_space(2.0);
+            ui.columns(2, |cols| {
+                if solid_button(&mut cols[0], "Save Line", pal.accent_yaru, 36.0).clicked() {
+                    let id = self
+                        .account_draft
+                        .editing_id
+                        .clone()
+                        .unwrap_or_else(|| AccountId(format!("acc-{}", now_ms())));
+                    let reg_host = if self.account_draft.registrar_host.trim().is_empty() {
+                        self.account_draft.domain.trim().to_string()
+                    } else {
+                        self.account_draft.registrar_host.trim().to_string()
+                    };
+                    let port = self
+                        .account_draft
+                        .registrar_port
+                        .trim()
+                        .parse::<u16>()
+                        .unwrap_or_else(|_| self.account_draft.transport.default_port());
 
-                ui.horizontal(|ui| {
-                    ui.label("SRTP:");
-                    ui.selectable_value(
-                        &mut self.account_draft.srtp_policy,
-                        SrtpPolicy::Disabled,
-                        "Off",
+                    let mut profile = AccountProfile::new(
+                        id,
+                        self.account_draft.label.trim(),
+                        self.account_draft.username.trim(),
+                        self.account_draft.domain.trim(),
+                        reg_host,
                     );
-                    ui.selectable_value(
-                        &mut self.account_draft.srtp_policy,
-                        SrtpPolicy::SdesOptional,
-                        "Optional",
-                    );
-                    ui.selectable_value(
-                        &mut self.account_draft.srtp_policy,
-                        SrtpPolicy::SdesRequired,
-                        "Required",
-                    );
-                });
+                    profile.registrar_port = port;
+                    profile.transport = self.account_draft.transport;
+                    profile.srtp_policy = self.account_draft.srtp_policy;
+                    profile.tls_accept_invalid_certs = self.account_draft.tls_accept_invalid_certs;
+                    profile.enabled = self.account_draft.enabled;
 
-                if self.account_draft.transport == SipTransportKind::Tls {
-                    ui.checkbox(
-                        &mut self.account_draft.tls_accept_invalid_certs,
-                        "Accept self-signed TLS certs (Lab)",
-                    );
-                } else if self.account_draft.srtp_policy == SrtpPolicy::SdesRequired {
-                    ui.label(
-                        RichText::new("SDES Required mandates TLS transport")
-                            .size(11.5)
-                            .color(pal.red_danger),
-                    );
-                }
-
-                ui.horizontal(|ui| {
-                    let save_btn = Button::new(RichText::new("Save Line").color(Color32::WHITE))
-                        .fill(pal.accent_yaru);
-                    if ui.add(save_btn).clicked() {
-                        let id = self
-                            .account_draft
-                            .editing_id
-                            .clone()
-                            .unwrap_or_else(|| AccountId(format!("acc-{}", now_ms())));
-                        let reg_host = if self.account_draft.registrar_host.trim().is_empty() {
-                            self.account_draft.domain.trim().to_string()
-                        } else {
-                            self.account_draft.registrar_host.trim().to_string()
-                        };
-                        let port = self
-                            .account_draft
-                            .registrar_port
-                            .trim()
-                            .parse::<u16>()
-                            .unwrap_or_else(|_| self.account_draft.transport.default_port());
-
-                        let mut profile = AccountProfile::new(
-                            id,
-                            self.account_draft.label.trim(),
-                            self.account_draft.username.trim(),
-                            self.account_draft.domain.trim(),
-                            reg_host,
-                        );
-                        profile.registrar_port = port;
-                        profile.transport = self.account_draft.transport;
-                        profile.srtp_policy = self.account_draft.srtp_policy;
-                        profile.tls_accept_invalid_certs =
-                            self.account_draft.tls_accept_invalid_certs;
-                        profile.enabled = self.account_draft.enabled;
-
-                        let pw = if self.account_draft.password.is_empty() {
-                            None
-                        } else {
-                            Some(RedactedSecret::new(self.account_draft.password.clone()))
-                        };
-                        if profile.validate().is_ok() {
-                            self.account_draft.password.clear();
-                            self.account_form_open = false;
-                        }
-                        self.dispatch(UiCommand::UpsertAccount {
-                            profile,
-                            password: pw,
-                        });
-                    }
-                    if ui.button("Cancel").clicked() {
+                    let pw = if self.account_draft.password.is_empty() {
+                        None
+                    } else {
+                        Some(RedactedSecret::new(self.account_draft.password.clone()))
+                    };
+                    if profile.validate().is_ok() {
                         self.account_draft.password.clear();
                         self.account_form_open = false;
                     }
-                });
+                    self.dispatch(UiCommand::UpsertAccount {
+                        profile,
+                        password: pw,
+                    });
+                }
+                if outline_pill_button(&mut cols[1], &pal, "Cancel", false, 36.0).clicked() {
+                    self.account_draft.password.clear();
+                    self.account_form_open = false;
+                }
             });
+        });
     }
 
-    fn render_settings_audio(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
+    fn render_settings_audio(&mut self, ui: &mut Ui, ctx: &egui::Context, snap: &AppStateSnapshot) {
         let pal = self.palette;
         let mut prefs = snap.preferences.clone();
         let mut changed = false;
@@ -1285,87 +1474,123 @@ impl BmphoneApp {
         ScrollArea::vertical()
             .id_salt("settings-audio-scroll")
             .show(ui, |ui| {
-                Frame::new()
-                    .fill(pal.bg_card)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(12.0)
-                    .inner_margin(8.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Audio & Echo Cancellation").strong());
-                        changed |= ui
-                            .checkbox(
-                                &mut prefs.audio.aec3_enabled,
-                                "Internal Pure-Rust AEC3 (48 kHz)",
-                            )
-                            .changed();
-                        ui.label(
-                            RichText::new("Live PipeWire/cpal Mic & Speaker self-test activates in v0.3.0.")
-                                .size(11.5)
-                                .color(pal.fg_muted),
-                        );
-                    });
+                card_frame(&pal).show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Audio & Echo Cancellation")
+                            .color(pal.fg_primary)
+                            .strong(),
+                    );
+                    changed |= ui
+                        .checkbox(
+                            &mut prefs.audio.aec3_enabled,
+                            "Internal Pure-Rust AEC3 (48 kHz)",
+                        )
+                        .changed();
+                    ui.label(
+                        RichText::new("Live PipeWire/cpal Mic & Speaker self-test activates in v0.3.0.")
+                            .size(11.5)
+                            .color(pal.fg_muted),
+                    );
+                });
 
                 ui.add_space(6.0);
-                Frame::new()
-                    .fill(pal.bg_card)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(12.0)
-                    .inner_margin(8.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("In-Call Dot-Array Visualizer").strong());
-                        changed |= ui
-                            .checkbox(
-                                &mut prefs.audio.visualizer.enabled,
-                                "Enable Voice Visualizer",
-                            )
-                            .changed();
-
-                        for style in VisualizerStyle::ALL {
-                            if ui
-                                .radio(prefs.audio.visualizer.style == style, style.label())
-                                .clicked()
-                            {
-                                prefs.audio.visualizer.style = style;
-                                changed = true;
-                            }
-                        }
-
-                        ui.horizontal(|ui| {
-                            ui.label("Sensitivity:");
+                card_frame(&pal).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Voice Visualizer Style")
+                                .color(pal.fg_primary)
+                                .strong(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut prefs.audio.visualizer.sensitivity,
-                                        0.25..=2.5,
-                                    )
-                                    .show_value(true),
-                                )
+                                .checkbox(&mut prefs.audio.visualizer.enabled, "Enabled")
                                 .changed();
                         });
                     });
 
-                ui.add_space(6.0);
-                Frame::new()
-                    .fill(pal.bg_card)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(12.0)
-                    .inner_margin(8.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Desktop Behavior").strong());
+                    // 2x2 style selector pills
+                    for pair in VisualizerStyle::ALL.chunks(2) {
+                        ui.columns(2, |cols| {
+                            for (i, &style) in pair.iter().enumerate() {
+                                let selected = prefs.audio.visualizer.style == style;
+                                if outline_pill_button(
+                                    &mut cols[i],
+                                    &pal,
+                                    style.label(),
+                                    selected,
+                                    30.0,
+                                )
+                                .clicked()
+                                {
+                                    prefs.audio.visualizer.style = style;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Sensitivity").size(12.5).color(pal.fg_muted));
                         changed |= ui
-                            .checkbox(
-                                &mut prefs.close_to_tray,
-                                "Close [×] hides window to background tray",
+                            .add(
+                                egui::Slider::new(
+                                    &mut prefs.audio.visualizer.sensitivity,
+                                    0.25..=2.5,
+                                )
+                                .show_value(true),
                             )
                             .changed();
-                        if !snap.tray_available {
-                            ui.label(
-                                RichText::new("Note: No SNI tray watcher detected; launch bmphone again from GNOME Dash to raise window.")
-                                    .size(11.5)
-                                    .color(pal.fg_muted),
-                            );
-                        }
                     });
+
+                    // Live animated preview of the selected visualizer style
+                    let t = ctx.input(|i| i.time);
+                    let wave = (t as f32 * 0.85).sin();
+                    let preview_vis = if snap.active_calls.is_empty() {
+                        VoiceVisSnapshot {
+                            tx_rms: if wave > 0.0 { 0.22 + wave * 0.55 } else { 0.08 },
+                            rx_rms: if wave <= 0.0 {
+                                0.22 + (-wave) * 0.55
+                            } else {
+                                0.08
+                            },
+                            ..Default::default()
+                        }
+                    } else {
+                        snap.voice_vis
+                    };
+                    if draw_voice_visualizer(
+                        ui,
+                        t,
+                        &preview_vis,
+                        &prefs.audio.visualizer,
+                        &pal,
+                    ) {
+                        prefs.audio.visualizer.style = prefs.audio.visualizer.style.next();
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(6.0);
+                card_frame(&pal).show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Desktop Behavior")
+                            .color(pal.fg_primary)
+                            .strong(),
+                    );
+                    changed |= ui
+                        .checkbox(
+                            &mut prefs.close_to_tray,
+                            "Close [×] hides window to background tray",
+                        )
+                        .changed();
+                    if !snap.tray_available {
+                        ui.label(
+                            RichText::new("Note: No SNI tray watcher detected; launch bmphone again from GNOME Dash to raise window.")
+                                .size(11.5)
+                                .color(pal.fg_muted),
+                        );
+                    }
+                });
             });
 
         if changed {
@@ -1377,15 +1602,31 @@ impl BmphoneApp {
         let pal = self.palette;
         let prev_level = self.log_level_filter;
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.log_level_filter, LogLevel::Info, "INFO+");
-            ui.selectable_value(&mut self.log_level_filter, LogLevel::Warn, "WARN+");
-            ui.selectable_value(&mut self.log_level_filter, LogLevel::Error, "ERROR");
+            let seg_w = (ui.available_width() - 122.0).max(140.0);
+            ui.allocate_ui(Vec2::new(seg_w, 36.0), |ui| {
+                segmented_tabs(
+                    ui,
+                    &pal,
+                    "log_level_tabs",
+                    &[
+                        (LogLevel::Info, "INFO+"),
+                        (LogLevel::Warn, "WARN+"),
+                        (LogLevel::Error, "ERROR"),
+                    ],
+                    &mut self.log_level_filter,
+                );
+            });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("Clear").clicked() {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if outline_pill_sized(ui, &pal, "Clear", false, Vec2::new(54.0, 28.0), 12.0)
+                    .clicked()
+                {
                     self.dispatch(UiCommand::ClearLogs);
                 }
-                if ui.small_button("Copy").clicked() {
+                if outline_pill_sized(ui, &pal, "Copy", false, Vec2::new(54.0, 28.0), 12.0)
+                    .clicked()
+                {
                     let txt = self
                         .controller
                         .log_buffer()
@@ -1396,56 +1637,47 @@ impl BmphoneApp {
                 }
             });
         });
+
         if self.log_level_filter != prev_level {
             self.dispatch(UiCommand::SetLogFilterLevel {
                 level: self.log_level_filter,
             });
         }
 
-        Frame::new()
-            .fill(pal.bg_card)
-            .stroke(Stroke::new(1.0_f32, pal.border))
-            .corner_radius(10.0)
-            .inner_margin(6.0)
-            .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("logs-scroll")
-                    .max_height(240.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        if snap.logs.is_empty() {
+        ui.add_space(4.0);
+        card_frame(&pal).show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("logs-scroll")
+                .max_height(240.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if snap.logs.is_empty() {
+                        ui.label(
+                            RichText::new("No log entries at selected level.")
+                                .monospace()
+                                .size(11.5)
+                                .color(pal.fg_muted),
+                        );
+                    } else {
+                        for entry in &snap.logs {
+                            let col = match entry.level {
+                                LogLevel::Info => pal.fg_primary,
+                                LogLevel::Warn => pal.amber_warn,
+                                LogLevel::Error => pal.red_danger,
+                            };
                             ui.label(
-                                RichText::new("No log entries at selected level.")
+                                RichText::new(entry.format_line())
                                     .monospace()
                                     .size(11.5)
-                                    .color(pal.fg_muted),
+                                    .color(col),
                             );
-                        } else {
-                            for entry in &snap.logs {
-                                let col = match entry.level {
-                                    LogLevel::Info => pal.fg_primary,
-                                    LogLevel::Warn => pal.amber_warn,
-                                    LogLevel::Error => pal.red_danger,
-                                };
-                                ui.label(
-                                    RichText::new(entry.format_line())
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(col),
-                                );
-                            }
                         }
-                    });
-            });
+                    }
+                });
+        });
 
         ui.add_space(6.0);
-        let quit_btn = Button::new(RichText::new("Quit bmphone").color(Color32::WHITE))
-            .fill(pal.red_danger)
-            .corner_radius(8.0);
-        if ui
-            .add_sized([ui.available_width(), 32.0], quit_btn)
-            .clicked()
-        {
+        if solid_button(ui, "Quit bmphone", pal.red_danger, 38.0).clicked() {
             self.allow_close_now = true;
             self.dispatch(UiCommand::Shutdown);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1454,6 +1686,10 @@ impl BmphoneApp {
 }
 
 impl eframe::App for BmphoneApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let detected_theme = self.theme_detector.current_theme();
         if self.applied_theme != Some(detected_theme) {
@@ -1497,68 +1733,73 @@ impl eframe::App for BmphoneApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close_now {
-            if snap.preferences.close_to_tray && snap.tray_available {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            } else {
-                self.allow_close_now = true;
-                let _ = self.controller.handle_command(UiCommand::Shutdown);
-            }
+            self.handle_close_action(ctx, &snap);
         }
 
-        if !snap.active_calls.is_empty() {
+        let animate_audio_preview = self.tab == PrimaryTab::Settings
+            && self.settings_section == SettingsSection::Audio
+            && snap.preferences.audio.visualizer.enabled;
+        if !snap.active_calls.is_empty() || animate_audio_preview {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
         let pal = self.palette;
 
         egui::TopBottomPanel::top("header-bar")
+            .show_separator_line(true)
             .frame(
                 Frame::new()
                     .fill(pal.bg_card)
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .stroke(Stroke::new(1.0_f32, pal.border)),
+                    .corner_radius(CornerRadius {
+                        nw: 16,
+                        ne: 16,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .inner_margin(Margin::symmetric(12, 10)),
             )
             .show(ctx, |ui| {
-                self.render_header_bar(ui, &snap);
+                self.render_header_bar(ui, ctx, &snap);
             });
 
         egui::TopBottomPanel::bottom("bottom-switcher")
-            .frame(
-                Frame::new()
-                    .fill(pal.bg_card)
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .stroke(Stroke::new(1.0_f32, pal.border)),
-            )
+            .show_separator_line(false)
+            .frame(Frame::NONE)
             .show(ctx, |ui| {
-                ui.columns(3, |cols| {
-                    for (idx, (target, label)) in [
-                        (PrimaryTab::Contacts, "Contacts"),
+                let contacts_label = if snap.active_calls.is_empty() {
+                    "Contacts"
+                } else {
+                    "Call / Contacts"
+                };
+                let active_nav = if (!snap.active_calls.is_empty() && !self.dismiss_call_overlay)
+                    || self.tab == PrimaryTab::Dialpad
+                {
+                    PrimaryTab::Contacts
+                } else {
+                    self.tab
+                };
+
+                if let Some(next_tab) = bottom_nav_bar(
+                    ui,
+                    &pal,
+                    &[
+                        (PrimaryTab::Contacts, contacts_label),
                         (PrimaryTab::Recents, "Recents"),
                         (PrimaryTab::Settings, "Settings"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let selected = self.tab == target
-                            && (snap.active_calls.is_empty() || self.dismiss_call_overlay);
-                        let txt = RichText::new(label).size(13.0).color(if selected {
-                            pal.accent_yaru
-                        } else {
-                            pal.fg_primary
-                        });
-                        if cols[idx].selectable_label(selected, txt).clicked() {
-                            self.tab = target;
-                            if !snap.active_calls.is_empty() {
-                                self.dismiss_call_overlay = true;
-                            }
-                        }
+                    ],
+                    active_nav,
+                ) {
+                    if next_tab == PrimaryTab::Contacts && !snap.active_calls.is_empty() {
+                        self.dismiss_call_overlay = false;
+                    } else if !snap.active_calls.is_empty() {
+                        self.dismiss_call_overlay = true;
                     }
-                });
+                    self.tab = next_tab;
+                }
             });
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(pal.bg_window).inner_margin(10.0))
+            .frame(Frame::new().fill(pal.bg_window).inner_margin(12.0))
             .show(ctx, |ui| {
                 let mut clear_banner = false;
                 if let Some((msg, is_err)) = &self.status_banner {
@@ -1570,19 +1811,23 @@ impl eframe::App for BmphoneApp {
                     Frame::new()
                         .fill(pal.bg_card)
                         .stroke(Stroke::new(1.0_f32, border_col))
-                        .corner_radius(8.0)
-                        .inner_margin(6.0)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(msg).size(11.5));
+                                ui.label(RichText::new(msg).size(12.0).color(pal.fg_primary));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("×").clicked() {
+                                    if circle_icon_button(ui, &pal, 20.0, false, |p, c, col| {
+                                        paint_close_x(p, c, 8.5, col);
+                                    })
+                                    .clicked()
+                                    {
                                         clear_banner = true;
                                     }
                                 });
                             });
                         });
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                 }
                 if clear_banner {
                     self.status_banner = None;
@@ -1599,6 +1844,18 @@ impl eframe::App for BmphoneApp {
                     }
                 }
             });
+
+        // Paint crisp 1px rounded window border around the frameless shell.
+        ctx.layer_painter(LayerId::new(
+            Order::Foreground,
+            Id::new("outer-window-border"),
+        ))
+        .rect_stroke(
+            ctx.screen_rect().shrink(0.5),
+            CornerRadius::same(16),
+            Stroke::new(1.0_f32, pal.border),
+            StrokeKind::Inside,
+        );
     }
 }
 

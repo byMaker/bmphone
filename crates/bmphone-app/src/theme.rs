@@ -1,10 +1,13 @@
-//! MODULE_CONTRACT: Ubuntu GNOME (Libadwaita Dark/Light + Yaru `#E95420`) visual theme definitions, semantic color palette, and procedural RGBA window icon generator for `bmphone-app`.
-//! INVARIANTS: `#![forbid(unsafe_code)]`; adapts dynamically to `ThemeMode` (`Dark` / `Light`) without resetting application state; maintains high-contrast legibility across all surfaces.
+//! MODULE_CONTRACT: Ubuntu GNOME (Libadwaita Dark/Light + Yaru `#E95420`) visual palette, typography setup (`install_ui_fonts`), `egui::Visuals` integration, and RGBA window icon synthesis.
+//! INVARIANTS: `#![forbid(unsafe_code)]`; `widgets.active.fg_stroke` always uses `pal.fg_primary` (never `Color32::WHITE`) so `Visuals::strong_text_color()` maintains full contrast in both Light and Dark themes; `override_text_color` remains `None`.
 //! SAFETY_AND_RT: Pure CPU styling structures and deterministic `32x32` RGBA icon synthesis.
 
-use bmphone_core::ThemeMode;
+use std::sync::Arc;
+
+use bmphone_core::{SystemUiFonts, ThemeMode};
 use egui::{
-    Color32, Context, CornerRadius, FontId, IconData, Margin, Stroke, Style, TextStyle, Visuals,
+    Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, IconData,
+    Margin, Stroke, Style, TextStyle, Visuals,
 };
 
 /// Semantic color palette matching Ubuntu GNOME (Libadwaita + Yaru).
@@ -12,7 +15,8 @@ use egui::{
 pub struct GnomeYaruPalette {
     pub bg_window: Color32,
     pub bg_card: Color32,
-    pub bg_elevated: Color32,
+    pub bg_subtle: Color32,
+    pub bg_input: Color32,
     pub border: Color32,
     pub fg_primary: Color32,
     pub fg_muted: Color32,
@@ -27,33 +31,59 @@ impl GnomeYaruPalette {
     pub fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Dark => Self {
-                bg_window: Color32::from_rgb(36, 36, 36),
-                bg_card: Color32::from_rgb(48, 48, 48),
-                bg_elevated: Color32::from_rgb(58, 58, 58),
-                border: Color32::from_rgb(68, 68, 68),
-                fg_primary: Color32::from_rgb(246, 245, 244),
-                fg_muted: Color32::from_rgb(154, 153, 150),
+                bg_window: Color32::from_rgb(34, 34, 34),
+                bg_card: Color32::from_rgb(46, 46, 46),
+                bg_subtle: Color32::from_rgb(56, 56, 56),
+                bg_input: Color32::from_rgb(37, 37, 37),
+                border: Color32::from_rgb(66, 66, 66),
+                fg_primary: Color32::from_rgb(244, 244, 242),
+                fg_muted: Color32::from_rgb(158, 157, 154),
                 accent_yaru: Color32::from_rgb(233, 84, 32),
                 green_online: Color32::from_rgb(46, 194, 126),
                 blue_peer: Color32::from_rgb(98, 160, 234),
                 amber_warn: Color32::from_rgb(245, 194, 17),
-                red_danger: Color32::from_rgb(224, 27, 36),
+                red_danger: Color32::from_rgb(198, 46, 36),
             },
             ThemeMode::Light => Self {
-                bg_window: Color32::from_rgb(250, 250, 250),
+                bg_window: Color32::from_rgb(245, 245, 244),
                 bg_card: Color32::from_rgb(255, 255, 255),
-                bg_elevated: Color32::from_rgb(238, 238, 236),
-                border: Color32::from_rgb(220, 218, 214),
-                fg_primary: Color32::from_rgb(46, 52, 54),
-                fg_muted: Color32::from_rgb(110, 109, 107),
+                bg_subtle: Color32::from_rgb(239, 239, 238),
+                bg_input: Color32::from_rgb(248, 248, 247),
+                border: Color32::from_rgb(227, 226, 223),
+                fg_primary: Color32::from_rgb(36, 36, 36),
+                fg_muted: Color32::from_rgb(118, 117, 115),
                 accent_yaru: Color32::from_rgb(233, 84, 32),
-                green_online: Color32::from_rgb(38, 162, 105),
-                blue_peer: Color32::from_rgb(53, 132, 228),
-                amber_warn: Color32::from_rgb(205, 147, 9),
-                red_danger: Color32::from_rgb(192, 28, 40),
+                green_online: Color32::from_rgb(31, 157, 85),
+                blue_peer: Color32::from_rgb(43, 125, 233),
+                amber_warn: Color32::from_rgb(217, 130, 11),
+                red_danger: Color32::from_rgb(179, 38, 30),
             },
         }
     }
+}
+
+/// Installs pre-validated Linux system fonts (`Ubuntu Sans` / `DejaVu Sans`) ahead of `egui` defaults.
+pub fn install_ui_fonts(ctx: &Context, fonts: SystemUiFonts) {
+    let mut defs = FontDefinitions::default();
+    if let Some(bytes) = fonts.proportional {
+        defs.font_data.insert(
+            "system-ui".to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        if let Some(family) = defs.families.get_mut(&FontFamily::Proportional) {
+            family.insert(0, "system-ui".to_owned());
+        }
+    }
+    if let Some(bytes) = fonts.monospace {
+        defs.font_data.insert(
+            "system-mono".to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        if let Some(family) = defs.families.get_mut(&FontFamily::Monospace) {
+            family.insert(0, "system-mono".to_owned());
+        }
+    }
+    ctx.set_fonts(defs);
 }
 
 /// Applies the Ubuntu GNOME Libadwaita + Yaru visual style to an `egui::Context`.
@@ -66,46 +96,48 @@ pub fn apply_gnome_yaru_theme(ctx: &Context, mode: ThemeMode) -> GnomeYaruPalett
 
     visuals.panel_fill = pal.bg_window;
     visuals.window_fill = pal.bg_card;
-    visuals.extreme_bg_color = pal.bg_card;
-    visuals.faint_bg_color = pal.bg_elevated;
-    visuals.override_text_color = Some(pal.fg_primary);
-    visuals.selection.bg_fill = pal.accent_yaru.gamma_multiply(0.32);
+    visuals.extreme_bg_color = pal.bg_input;
+    visuals.faint_bg_color = pal.bg_subtle;
+    visuals.override_text_color = None;
+    visuals.selection.bg_fill = pal.accent_yaru.gamma_multiply(0.24);
     visuals.selection.stroke = Stroke::new(1.0_f32, pal.accent_yaru);
-    visuals.window_corner_radius = CornerRadius::same(12);
-    visuals.menu_corner_radius = CornerRadius::same(10);
+    visuals.window_corner_radius = CornerRadius::same(14);
+    visuals.menu_corner_radius = CornerRadius::same(12);
     visuals.window_stroke = Stroke::new(1.0_f32, pal.border);
 
-    let rounding = CornerRadius::same(8);
+    let rounding = CornerRadius::same(10);
     visuals.widgets.noninteractive.bg_fill = pal.bg_card;
+    visuals.widgets.noninteractive.weak_bg_fill = pal.bg_card;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.fg_primary);
     visuals.widgets.noninteractive.corner_radius = rounding;
 
-    visuals.widgets.inactive.bg_fill = pal.bg_card;
+    visuals.widgets.inactive.bg_fill = pal.bg_subtle;
     visuals.widgets.inactive.weak_bg_fill = pal.bg_card;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.fg_primary);
     visuals.widgets.inactive.corner_radius = rounding;
 
-    visuals.widgets.hovered.bg_fill = pal.bg_elevated;
-    visuals.widgets.hovered.weak_bg_fill = pal.bg_elevated;
+    visuals.widgets.hovered.bg_fill = pal.bg_subtle;
+    visuals.widgets.hovered.weak_bg_fill = pal.bg_subtle;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent_yaru);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.fg_primary);
     visuals.widgets.hovered.corner_radius = rounding;
 
-    visuals.widgets.active.bg_fill = pal.accent_yaru;
-    visuals.widgets.active.weak_bg_fill = pal.accent_yaru;
+    // `Visuals::strong_text_color()` reads `widgets.active.fg_stroke`, so keep it `pal.fg_primary`!
+    visuals.widgets.active.bg_fill = pal.bg_subtle;
+    visuals.widgets.active.weak_bg_fill = pal.bg_subtle;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent_yaru);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.fg_primary);
     visuals.widgets.active.corner_radius = rounding;
 
     let mut style = Style {
         visuals,
         ..Style::default()
     };
-    style.spacing.item_spacing = egui::vec2(6.0, 6.0);
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
-    style.spacing.window_margin = Margin::same(10);
+    style.spacing.window_margin = Margin::same(0);
     style
         .text_styles
         .insert(TextStyle::Small, FontId::proportional(11.5));
@@ -138,7 +170,6 @@ pub fn build_window_icon() -> IconData {
             let idx = (y * side + x) * 4;
             if dist <= 14.5 {
                 let edge_alpha = ((14.5 - dist) * 255.0).clamp(0.0, 255.0) as u8;
-                // Inner white handset-dot motif
                 let dot_left = ((fx + 4.5).powi(2) + (fy - 2.0).powi(2)).sqrt();
                 let dot_mid = (fx.powi(2) + fy.powi(2)).sqrt();
                 let dot_right = ((fx - 4.5).powi(2) + (fy + 2.0).powi(2)).sqrt();

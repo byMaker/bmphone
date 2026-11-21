@@ -6,6 +6,7 @@
 
 pub mod credentials;
 pub mod desktop;
+pub mod fonts;
 pub mod linux_dbus;
 pub mod linux_tray;
 pub mod logging;
@@ -20,6 +21,7 @@ pub use desktop::{
     NotificationBackend, StaticThemeDetector, ThemeDetector, ThemeMode, TrayAction, TrayBackend,
     TrayState,
 };
+pub use fonts::{load_linux_ui_fonts, SystemUiFonts};
 pub use linux_dbus::{
     acquire_or_forward_single_instance, has_status_notifier_watcher, InstanceWakeEvent,
     LinuxNotificationBackend, LinuxThemeDetector, SingleInstanceHandle, SingleInstanceOutcome,

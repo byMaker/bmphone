@@ -1,4 +1,4 @@
-//! MODULE_CONTRACT: Linux desktop binary entrypoint (`bmphone`) wiring single-instance D-Bus activation, `OsKeyringCredentialStore`, `LinuxTrayBackend` (SNI/AppIndicator), `LinuxNotificationBackend`, `LinuxThemeDetector`, `PhoneController`, and the compact Ubuntu GNOME `eframe` window.
+//! MODULE_CONTRACT: Linux desktop binary entrypoint (`bmphone`) wiring single-instance D-Bus activation, `OsKeyringCredentialStore`, `LinuxTrayBackend` (SNI/AppIndicator), `LinuxNotificationBackend`, `LinuxThemeDetector`, `PhoneController`, Linux UI fonts, and the frameless rounded Ubuntu GNOME `eframe` window.
 //! INVARIANTS: `#![forbid(unsafe_code)]`; zero `.unwrap()`/`.expect()` in production paths; background repaint heartbeat keeps SIP/tray/notification polling responsive even when the window is hidden on Wayland.
 //! SAFETY_AND_RT: Main thread drives `eframe::run_native`; all network, keyring, and D-Bus IPC run asynchronously off the render path.
 
@@ -7,6 +7,7 @@
 mod theme;
 mod ui;
 mod visualizer;
+mod widgets;
 
 use std::env;
 use std::process::ExitCode;
@@ -16,10 +17,10 @@ use std::thread;
 use std::time::Duration;
 
 use bmphone_core::{
-    acquire_or_forward_single_instance, AppLogBuffer, AppPaths, ControllerDeps,
-    LinuxNotificationBackend, LinuxThemeDetector, LinuxTrayBackend, NoopNotificationBackend,
-    NoopTrayBackend, OsKeyringCredentialStore, PhoneController, SingleFocusAudioHub,
-    SingleInstanceOutcome, StorageManager, UiCommand,
+    acquire_or_forward_single_instance, load_linux_ui_fonts, AppLogBuffer, AppPaths,
+    ControllerDeps, LinuxNotificationBackend, LinuxThemeDetector, LinuxTrayBackend,
+    NoopNotificationBackend, NoopTrayBackend, OsKeyringCredentialStore, PhoneController,
+    SingleFocusAudioHub, SingleInstanceOutcome, StorageManager, UiCommand,
 };
 
 use crate::ui::BmphoneApp;
@@ -79,11 +80,15 @@ fn main() -> ExitCode {
     };
 
     let theme_detector = Arc::new(LinuxThemeDetector::new());
+    let system_fonts = load_linux_ui_fonts();
+
     let viewport = egui::ViewportBuilder::default()
         .with_title("bmphone")
         .with_app_id("bmphone")
-        .with_inner_size([348.0, 520.0])
-        .with_min_inner_size([316.0, 460.0])
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_inner_size([356.0, 544.0])
+        .with_min_inner_size([328.0, 480.0])
         .with_icon(Arc::new(theme::build_window_icon()));
 
     let native_options = eframe::NativeOptions {
@@ -98,6 +103,8 @@ fn main() -> ExitCode {
         "bmphone",
         native_options,
         Box::new(move |cc| {
+            theme::install_ui_fonts(&cc.egui_ctx, system_fonts);
+
             let egui_ctx = cc.egui_ctx.clone();
             let _ = thread::Builder::new()
                 .name("bmphone-ui-heartbeat".to_string())
