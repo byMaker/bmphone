@@ -11,9 +11,11 @@ pub mod uri_util;
 
 pub use bmphone_audio::{SingleFocusAudioHub, VoiceVisSnapshot};
 pub use bmphone_platform::{
-    AppLogBuffer, AppPaths, CredentialError, CredentialStore, InMemoryCredentialStore,
-    IncomingCallNotification, LogEntry, LogLevel, NoopNotificationBackend, NoopTrayBackend,
-    NotificationAction, NotificationBackend, OsKeyringCredentialStore, RedactedSecret,
+    acquire_or_forward_single_instance, has_status_notifier_watcher, AppLogBuffer, AppPaths,
+    CredentialError, CredentialStore, InMemoryCredentialStore, IncomingCallNotification,
+    InstanceWakeEvent, LinuxNotificationBackend, LinuxThemeDetector, LinuxTrayBackend, LogEntry,
+    LogLevel, NoopNotificationBackend, NoopTrayBackend, NotificationAction, NotificationBackend,
+    OsKeyringCredentialStore, RedactedSecret, SingleInstanceHandle, SingleInstanceOutcome,
     StaticThemeDetector, ThemeDetector, ThemeMode, TrayAction, TrayBackend, TrayState,
 };
 pub use bmphone_storage::{

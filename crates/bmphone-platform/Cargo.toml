@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 directories.workspace = true
 keyring.workspace = true
+dbus.workspace = true
+ksni.workspace = true

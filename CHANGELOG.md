@@ -5,6 +5,15 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-21
+
+### Added
+- `bmphone-app`: compact single-window (`348x520 px`) Ubuntu GNOME (Libadwaita + Yaru `#E95420`) desktop UI in English using `eframe` / `egui` (`glow`, Wayland & X11) with Contacts-first home, search/quick-URI bar, inline contact & multi-account editors, on-demand `#` dialpad, `Recents` with `+ Save` to Contacts, multi-line active call switcher, and `Settings` (`Accounts`, `Audio`, redacted `Logs` with clipboard copy and clean quit).
+- `bmphone-app::visualizer`: `egui::Painter` implementations of all 4 selectable pure-dot voice visualizers (`Dot Matrix Wave`, `Silk Particle Flow`, `Cloud Transfer`, `Mirror Horizon`) with sensitivity control and live click-to-cycle during calls.
+- `bmphone-platform`: `LinuxTrayBackend` (`StatusNotifierItem` + `com.canonical.dbusmenu` via `ksni`) with dynamic ARGB32 status badge synthesis and `StatusNotifierWatcher` detection for graceful vanilla GNOME fallback.
+- `bmphone-platform`: `LinuxNotificationBackend` (`org.freedesktop.Notifications`) with `Critical` incoming-call banners (`Answer` / `Decline` buttons) and automatic `CloseNotification` on answer or `CANCEL`.
+- `bmphone-platform`: `LinuxThemeDetector` polling XDG Desktop Portal `org.freedesktop.appearance` `color-scheme` (`Dark` / `Light`) and `acquire_or_forward_single_instance` (`com.bymaker.bmphone.SingleInstance`) raising existing windows or forwarding `sip:` URIs.
+
 ## [0.1.0] - 2026-11-21
 
 ### Added

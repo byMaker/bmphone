@@ -89,6 +89,7 @@ pub struct PhoneController {
     black_box_order: VecDeque<(AccountId, String)>,
     black_boxes: HashMap<(AccountId, String), String>,
     next_id_seq: u64,
+    window_raise_requested: bool,
     should_quit: bool,
 }
 
@@ -128,6 +129,7 @@ impl PhoneController {
             black_box_order: VecDeque::new(),
             black_boxes: HashMap::new(),
             next_id_seq: 1,
+            window_raise_requested: false,
             should_quit: false,
         };
 
@@ -150,6 +152,13 @@ impl PhoneController {
         self.should_quit
     }
 
+    /// Consumes any pending request (from tray click, notification click, or incoming call) to unhide and focus the window.
+    pub fn take_window_raise_request(&mut self) -> bool {
+        let req = self.window_raise_requested;
+        self.window_raise_requested = false;
+        req
+    }
+
     pub fn log_buffer(&self) -> &Arc<AppLogBuffer> {
         &self.logs
     }
@@ -167,7 +176,9 @@ impl PhoneController {
     pub fn tick(&mut self) {
         while let Some(action) = self.tray.poll_action() {
             match action {
-                TrayAction::ShowWindow => {}
+                TrayAction::ShowWindow => {
+                    self.window_raise_requested = true;
+                }
                 TrayAction::ToggleDoNotDisturb => {
                     let next = !self.preferences.do_not_disturb;
                     let _ = self.handle_command(UiCommand::SetDoNotDisturb { enabled: next });
@@ -191,6 +202,7 @@ impl PhoneController {
                     account_id,
                     call_id,
                 } => {
+                    self.window_raise_requested = true;
                     if let Ok(acc_id) = AccountId::new(account_id) {
                         let _ = self.handle_command(UiCommand::Answer {
                             account_id: acc_id,
@@ -209,7 +221,9 @@ impl PhoneController {
                         });
                     }
                 }
-                NotificationAction::FocusWindow => {}
+                NotificationAction::FocusWindow => {
+                    self.window_raise_requested = true;
+                }
             }
         }
 
@@ -1070,6 +1084,7 @@ impl PhoneController {
                         caller_display: caller_banner,
                         caller_uri: peer_target.clone(),
                     });
+                self.window_raise_requested = true;
 
                 self.logs.push(
                     LogLevel::Info,

@@ -1,17 +1,28 @@
-//! MODULE_CONTRACT: Linux desktop binary entrypoint (`bmphone`) initializing `AppPaths`, `StorageManager`, `OsKeyringCredentialStore`, and `PhoneController` (Stage 1 headless foundation; Stage 2 mounts the Ubuntu GNOME `eframe`/`egui` window).
-//! INVARIANTS: `#![forbid(unsafe_code)]`; zero `.unwrap()`/`.expect()` in production execution; graceful exit codes on CLI inspection flags (`--version`, `--headless-check`).
-//! SAFETY_AND_RT: Startup initialization runs on the main process thread prior to audio/UI loops.
+//! MODULE_CONTRACT: Linux desktop binary entrypoint (`bmphone`) wiring single-instance D-Bus activation, `OsKeyringCredentialStore`, `LinuxTrayBackend` (SNI/AppIndicator), `LinuxNotificationBackend`, `LinuxThemeDetector`, `PhoneController`, and the compact Ubuntu GNOME `eframe` window.
+//! INVARIANTS: `#![forbid(unsafe_code)]`; zero `.unwrap()`/`.expect()` in production paths; background repaint heartbeat keeps SIP/tray/notification polling responsive even when the window is hidden on Wayland.
+//! SAFETY_AND_RT: Main thread drives `eframe::run_native`; all network, keyring, and D-Bus IPC run asynchronously off the render path.
 
 #![forbid(unsafe_code)]
 
+mod theme;
+mod ui;
+mod visualizer;
+
 use std::env;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use bmphone_core::{
-    AppLogBuffer, AppPaths, ControllerDeps, NoopNotificationBackend, NoopTrayBackend,
-    OsKeyringCredentialStore, PhoneController, StorageManager, UiCommand,
+    acquire_or_forward_single_instance, AppLogBuffer, AppPaths, ControllerDeps,
+    LinuxNotificationBackend, LinuxThemeDetector, LinuxTrayBackend, NoopNotificationBackend,
+    NoopTrayBackend, OsKeyringCredentialStore, PhoneController, SingleFocusAudioHub,
+    SingleInstanceOutcome, StorageManager, UiCommand,
 };
+
+use crate::ui::BmphoneApp;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -21,7 +32,7 @@ fn main() -> ExitCode {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "bmphone {}\nUsage: bmphone [--headless-check | --version]",
+            "bmphone {}\nUsage: bmphone [--headless-check | --version | sip:<target>]",
             env!("CARGO_PKG_VERSION")
         );
         return ExitCode::SUCCESS;
@@ -32,11 +43,96 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
+    if args.iter().any(|a| a == "--headless-check") {
+        return run_headless_check(&paths);
+    }
+
+    let initial_sip_uri = args.iter().find(|a| {
+        let lower = a.to_ascii_lowercase();
+        lower.starts_with("sip:") || lower.starts_with("sips:") || lower.starts_with("tel:")
+    });
+
+    let single_instance =
+        match acquire_or_forward_single_instance(initial_sip_uri.map(String::as_str)) {
+            SingleInstanceOutcome::Primary(handle) => handle,
+            SingleInstanceOutcome::ForwardedToExisting => {
+                return ExitCode::SUCCESS;
+            }
+        };
+
     let deps = ControllerDeps {
         storage: StorageManager::new(&paths.config_dir, &paths.data_dir),
         credentials: Arc::new(OsKeyringCredentialStore::default()),
         logs: Arc::new(AppLogBuffer::default()),
-        audio_hub: Arc::new(bmphone_core::SingleFocusAudioHub::new()),
+        audio_hub: Arc::new(SingleFocusAudioHub::new()),
+        tray: Arc::new(LinuxTrayBackend::new()),
+        notifications: Arc::new(LinuxNotificationBackend::new()),
+        bind_ip: PhoneController::default_bind_ip(),
+    };
+
+    let controller = match PhoneController::boot(deps) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("bmphone startup error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let theme_detector = Arc::new(LinuxThemeDetector::new());
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("bmphone")
+        .with_app_id("bmphone")
+        .with_inner_size([348.0, 520.0])
+        .with_min_inner_size([316.0, 460.0])
+        .with_icon(Arc::new(theme::build_window_icon()));
+
+    let native_options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    let stop_heartbeat = Arc::new(AtomicBool::new(false));
+    let stop_hb_worker = Arc::clone(&stop_heartbeat);
+
+    let res = eframe::run_native(
+        "bmphone",
+        native_options,
+        Box::new(move |cc| {
+            let egui_ctx = cc.egui_ctx.clone();
+            let _ = thread::Builder::new()
+                .name("bmphone-ui-heartbeat".to_string())
+                .spawn(move || {
+                    while !stop_hb_worker.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(120));
+                        egui_ctx.request_repaint();
+                    }
+                });
+
+            Ok(Box::new(BmphoneApp::new(
+                &cc.egui_ctx,
+                controller,
+                theme_detector,
+                single_instance,
+            )))
+        }),
+    );
+
+    stop_heartbeat.store(true, Ordering::Release);
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("bmphone GUI error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_headless_check(paths: &AppPaths) -> ExitCode {
+    let deps = ControllerDeps {
+        storage: StorageManager::new(&paths.config_dir, &paths.data_dir),
+        credentials: Arc::new(OsKeyringCredentialStore::default()),
+        logs: Arc::new(AppLogBuffer::default()),
+        audio_hub: Arc::new(SingleFocusAudioHub::new()),
         tray: Arc::new(NoopTrayBackend),
         notifications: Arc::new(NoopNotificationBackend),
         bind_ip: PhoneController::default_bind_ip(),
@@ -60,7 +156,6 @@ fn main() -> ExitCode {
         snap.recents.len(),
         snap.preferences.audio.visualizer.style.label(),
     );
-
     let _ = controller.handle_command(UiCommand::Shutdown);
     ExitCode::SUCCESS
 }
