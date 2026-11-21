@@ -98,6 +98,7 @@ enum RuntimeCommand {
     StartMicEchoTest,
     PlaySpeakerTest,
     PreviewRingtone(String),
+    PlayDtmfTone(char),
     Shutdown,
 }
 
@@ -249,6 +250,10 @@ impl AudioRuntime {
         let _ = self
             .cmd_tx
             .send(RuntimeCommand::PreviewRingtone(ringtone_id.into()));
+    }
+
+    pub fn play_dtmf_tone(&self, digit: char) {
+        let _ = self.cmd_tx.send(RuntimeCommand::PlayDtmfTone(digit));
     }
 
     pub fn devices(&self) -> AudioDeviceList {
@@ -487,6 +492,9 @@ fn run_dsp_worker(
                 }
                 RuntimeCommand::PreviewRingtone(id) => {
                     tone_player.start_ringtone_preview(&id);
+                }
+                RuntimeCommand::PlayDtmfTone(digit) => {
+                    tone_player.start_dtmf_tone(digit);
                 }
                 RuntimeCommand::Shutdown => {
                     shutdown = true;

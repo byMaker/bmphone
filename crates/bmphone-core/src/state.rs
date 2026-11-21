@@ -216,6 +216,9 @@ pub enum UiCommand {
     SetAudioMonitorActive {
         active: bool,
     },
+    PlayDtmfFeedback {
+        digit: char,
+    },
     ReconnectNetwork,
     Shutdown,
 }

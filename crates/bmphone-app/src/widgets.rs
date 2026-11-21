@@ -347,26 +347,24 @@ pub fn styled_input_with(
         ),
     );
 
-    let text_resp = ui
-        .scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
-            ui.centered_and_justified(|ui| {
-                let font_style = if monospace {
-                    egui::TextStyle::Monospace
-                } else {
-                    egui::TextStyle::Body
-                };
-                ui.add(
-                    TextEdit::singleline(value)
-                        .id(edit_id)
-                        .frame(false)
-                        .password(password)
-                        .font(font_style)
-                        .text_color(pal.fg_primary)
-                        .hint_text(RichText::new(hint).color(pal.fg_muted))
-                        .desired_width(text_rect.width()),
-                )
-            })
-            .inner
+    let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
+    let text_resp = child_ui
+        .centered_and_justified(|ui| {
+            let font_style = if monospace {
+                egui::TextStyle::Monospace
+            } else {
+                egui::TextStyle::Body
+            };
+            ui.add(
+                TextEdit::singleline(value)
+                    .id(edit_id)
+                    .frame(false)
+                    .password(password)
+                    .font(font_style)
+                    .text_color(pal.fg_primary)
+                    .hint_text(RichText::new(hint).color(pal.fg_muted))
+                    .desired_width(text_rect.width()),
+            )
         })
         .inner;
 

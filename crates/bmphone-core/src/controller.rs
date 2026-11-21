@@ -71,7 +71,8 @@ struct TrackedCall {
     negotiated_codec: Option<String>,
     srtp_active: bool,
     locally_declined: bool,
-    dtmf_history: String,
+    tx_dtmf: String,
+    rx_dtmf: String,
     last_transfer_status: Option<String>,
 }
 
@@ -608,12 +609,15 @@ impl PhoneController {
                     }
                 }
                 let ch = parsed.to_char();
+                if let Some(rt) = &self.audio_runtime {
+                    rt.play_dtmf_tone(ch);
+                }
                 if let Some(call) = self
                     .calls
                     .iter_mut()
                     .find(|c| c.account_id == account_id && c.call_id == call_id)
                 {
-                    append_dtmf_char(&mut call.dtmf_history, ch);
+                    append_dtmf_char(&mut call.tx_dtmf, ch);
                 }
                 self.logs.push(
                     LogLevel::Info,
@@ -777,6 +781,12 @@ impl PhoneController {
                 }
                 Ok(None)
             }
+            UiCommand::PlayDtmfFeedback { digit } => {
+                if let Some(rt) = &self.audio_runtime {
+                    rt.play_dtmf_tone(digit);
+                }
+                Ok(None)
+            }
             UiCommand::ReconnectNetwork => {
                 self.reconnect_all_networks();
                 self.sync_tray_state();
@@ -840,7 +850,7 @@ impl PhoneController {
                     negotiated_codec: c.negotiated_codec.clone(),
                     srtp_active: c.srtp_active,
                     has_audio_focus,
-                    dtmf_history: c.dtmf_history.clone(),
+                    dtmf_history: format_dtmf_history(&c.tx_dtmf, &c.rx_dtmf),
                     last_transfer_status: c.last_transfer_status.clone(),
                 }
             })
@@ -1189,7 +1199,8 @@ impl PhoneController {
                     negotiated_codec: None,
                     srtp_active: srtp_configured,
                     locally_declined: false,
-                    dtmf_history: String::new(),
+                    tx_dtmf: String::new(),
+                    rx_dtmf: String::new(),
                     last_transfer_status: None,
                 });
                 self.grant_audio_focus(account_id, &call_id);
@@ -1269,7 +1280,8 @@ impl PhoneController {
                     negotiated_codec: None,
                     srtp_active: srtp_configured,
                     locally_declined: false,
-                    dtmf_history: String::new(),
+                    tx_dtmf: String::new(),
+                    rx_dtmf: String::new(),
                     last_transfer_status: None,
                 });
             }
@@ -1525,7 +1537,7 @@ impl PhoneController {
                     .iter_mut()
                     .find(|c| &c.account_id == account_id && c.call_id == call_id)
                 {
-                    append_dtmf_char(&mut call.dtmf_history, ch);
+                    append_dtmf_char(&mut call.rx_dtmf, ch);
                 }
                 self.logs.push(
                     LogLevel::Info,
@@ -1728,6 +1740,15 @@ fn append_dtmf_char(history: &mut String, ch: char) {
         let mut chars = history.chars();
         chars.next();
         *history = chars.as_str().to_string();
+    }
+}
+
+fn format_dtmf_history(tx: &str, rx: &str) -> String {
+    match (tx.is_empty(), rx.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => tx.to_string(),
+        (true, false) => format!("Rx {rx}"),
+        (false, false) => format!("{tx} (Rx {rx})"),
     }
 }
 

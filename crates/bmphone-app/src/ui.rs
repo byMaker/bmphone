@@ -496,55 +496,67 @@ impl BmphoneApp {
 
         // Peer identity + style badge header row matching Screenshot 2
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                let name = selected
-                    .peer_display
-                    .as_deref()
-                    .unwrap_or(&selected.peer_target);
-                ui.label(
-                    RichText::new(name)
-                        .size(18.5)
-                        .color(pal.fg_primary)
-                        .strong(),
-                );
-                let codec_str = selected
-                    .negotiated_codec
-                    .as_deref()
-                    .unwrap_or("Negotiating");
-                let sec_str = if selected.srtp_active { " · SRTP" } else { "" };
-                let timer = format_call_timer(selected);
-                ui.label(
-                    RichText::new(format!(
-                        "{} · {codec_str}{sec_str} · {timer}",
-                        selected.account_label
-                    ))
-                    .monospace()
-                    .size(13.0)
-                    .color(pal.fg_muted),
-                );
-            });
+            let text_w = (ui.available_width() - 188.0).max(90.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(text_w, 44.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let name = selected
+                        .peer_display
+                        .as_deref()
+                        .unwrap_or(&selected.peer_target);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(name)
+                                .size(18.5)
+                                .color(pal.fg_primary)
+                                .strong(),
+                        )
+                        .truncate(),
+                    );
+                    let codec_str = selected
+                        .negotiated_codec
+                        .as_deref()
+                        .unwrap_or("Negotiating");
+                    let sec_str = if selected.srtp_active { " · SRTP" } else { "" };
+                    let timer = format_call_timer(selected);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} · {codec_str}{sec_str} · {timer}",
+                                selected.account_label
+                            ))
+                            .monospace()
+                            .size(13.0)
+                            .color(pal.fg_muted),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                let style = snap.preferences.audio.visualizer.style;
                 if outline_pill_sized(
                     ui,
                     &pal,
-                    snap.preferences.audio.visualizer.style.label(),
+                    style.short_label(),
                     false,
-                    Vec2::new(114.0, 30.0),
+                    Vec2::new(92.0, 30.0),
                     12.5,
                 )
-                .on_hover_text("Click to cycle visualizer style")
+                .on_hover_text(format!("Style: {} (click to cycle)", style.label()))
                 .clicked()
                 {
-                    let next_style = snap.preferences.audio.visualizer.style.next();
+                    let next_style = style.next();
                     self.dispatch(UiCommand::SetVisualizerStyle { style: next_style });
                 }
 
                 let aec_on = snap.preferences.audio.aec3_enabled;
                 let aec_label = if aec_on { "AEC: ON" } else { "AEC: OFF" };
-                if outline_pill_sized(ui, &pal, aec_label, aec_on, Vec2::new(86.0, 30.0), 12.5)
+                if outline_pill_sized(ui, &pal, aec_label, aec_on, Vec2::new(82.0, 30.0), 12.5)
                     .on_hover_text(
                         "Toggle internal AEC3 echo cancellation live (OFF = clean direct audio)",
                     )
@@ -668,7 +680,8 @@ impl BmphoneApp {
             ui.add_space(4.0);
 
             ui.horizontal(|ui| {
-                let input_w = (ui.available_width() - 74.0).max(120.0);
+                let gap = ui.spacing().item_spacing.x;
+                let input_w = (ui.available_width() - 66.0 - gap - 2.0).max(120.0);
                 styled_input_with(
                     ui,
                     &pal,
@@ -804,7 +817,8 @@ impl BmphoneApp {
     fn render_contacts_tab(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
         let pal = self.palette;
         ui.horizontal(|ui| {
-            let search_w = (ui.available_width() - 82.0).max(140.0);
+            let gap = ui.spacing().item_spacing.x;
+            let search_w = (ui.available_width() - 74.0 - gap - 2.0).max(130.0);
             let search_resp = styled_input_with(
                 ui,
                 &pal,
@@ -918,20 +932,31 @@ impl BmphoneApp {
                             ui.separator();
                         }
                         ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(
-                                    RichText::new(&contact.display_name)
-                                        .color(pal.fg_primary)
-                                        .strong(),
-                                );
-                                ui.label(
-                                    RichText::new(&contact.target)
-                                        .monospace()
-                                        .size(13.0)
-                                        .color(pal.fg_muted),
-                                );
-                            });
+                            let text_w = (ui.available_width() - 166.0).max(80.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(text_w, 38.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&contact.display_name)
+                                                .color(pal.fg_primary)
+                                                .strong(),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&contact.target)
+                                                .monospace()
+                                                .size(13.0)
+                                                .color(pal.fg_muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 if solid_button_sized(
@@ -1063,7 +1088,8 @@ impl BmphoneApp {
     fn render_dialpad_tab(&mut self, ui: &mut Ui) {
         let pal = self.palette;
         ui.horizontal(|ui| {
-            let inp_w = (ui.available_width() - 48.0).max(140.0);
+            let gap = ui.spacing().item_spacing.x;
+            let inp_w = (ui.available_width() - 40.0 - gap - 2.0).max(130.0);
             styled_input_with(
                 ui,
                 &pal,
@@ -1098,6 +1124,7 @@ impl BmphoneApp {
                         .clicked()
                     {
                         self.dialpad_input.push(ch);
+                        self.dispatch(UiCommand::PlayDtmfFeedback { digit: ch });
                     }
                 }
             });
@@ -1190,29 +1217,43 @@ impl BmphoneApp {
                                 },
                             );
 
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(
-                                    RichText::new(title)
-                                        .color(if is_missed {
-                                            pal.red_danger
-                                        } else {
-                                            pal.fg_primary
-                                        })
-                                        .strong(),
-                                );
-                                let subtitle = match &item.outcome {
-                                    CallOutcomeRecord::Answered => {
-                                        format!("{}s", item.duration_secs)
-                                    }
-                                    CallOutcomeRecord::Missed => "Missed".to_string(),
-                                    CallOutcomeRecord::Declined => "Declined".to_string(),
-                                    CallOutcomeRecord::Failed { reason, .. } => {
-                                        format!("Failed ({reason})")
-                                    }
-                                };
-                                ui.label(RichText::new(subtitle).size(12.5).color(pal.fg_muted));
-                            });
+                            let buttons_w = if already_saved { 72.0 } else { 142.0 };
+                            let text_w = (ui.available_width() - buttons_w - 24.0).max(80.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(text_w, 38.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title)
+                                                .color(if is_missed {
+                                                    pal.red_danger
+                                                } else {
+                                                    pal.fg_primary
+                                                })
+                                                .strong(),
+                                        )
+                                        .truncate(),
+                                    );
+                                    let subtitle = match &item.outcome {
+                                        CallOutcomeRecord::Answered => {
+                                            format!("{}s", item.duration_secs)
+                                        }
+                                        CallOutcomeRecord::Missed => "Missed".to_string(),
+                                        CallOutcomeRecord::Declined => "Declined".to_string(),
+                                        CallOutcomeRecord::Failed { reason, .. } => {
+                                            format!("Failed ({reason})")
+                                        }
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(subtitle).size(12.5).color(pal.fg_muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1321,43 +1362,63 @@ impl BmphoneApp {
                                 ui.separator();
                             }
                             ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    let def_tag = if acc.is_default_outbound {
-                                        " · Default"
-                                    } else {
-                                        ""
-                                    };
-                                    ui.label(
-                                        RichText::new(format!("{}{def_tag}", acc.profile.label))
-                                            .color(pal.fg_primary)
-                                            .strong(),
-                                    );
-                                    let codecs_str: String = acc
-                                        .profile
-                                        .preferred_codecs
-                                        .iter()
-                                        .map(|c| c.short_badge())
-                                        .collect::<Vec<_>>()
-                                        .join(",");
-                                    let srtp_tag =
-                                        if acc.profile.srtp_policy == SrtpPolicy::Disabled {
-                                            ""
+                                let text_w = (ui.available_width() - 152.0).max(80.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(text_w, 38.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        let def_tag = if acc.is_default_outbound {
+                                            " · Default"
                                         } else {
-                                            " · SRTP"
+                                            ""
                                         };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} · {} · {codecs_str}{srtp_tag} · {}",
-                                            acc.profile.aor_display(),
-                                            acc.profile.transport.label(),
-                                            acc.status.short_label()
-                                        ))
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(pal.fg_muted),
-                                    );
-                                });
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{}{def_tag}",
+                                                    acc.profile.label
+                                                ))
+                                                .color(pal.fg_primary)
+                                                .strong(),
+                                            )
+                                            .truncate(),
+                                        );
+                                        let codecs_str = if acc.profile.preferred_codecs.len() > 1 {
+                                            format!(
+                                                "{}+{}",
+                                                acc.profile.preferred_codecs[0].short_badge(),
+                                                acc.profile.preferred_codecs.len() - 1
+                                            )
+                                        } else {
+                                            acc.profile
+                                                .preferred_codecs
+                                                .first()
+                                                .map(|c| c.short_badge().to_string())
+                                                .unwrap_or_else(|| "PCMU".to_string())
+                                        };
+                                        let srtp_tag =
+                                            if acc.profile.srtp_policy == SrtpPolicy::Disabled {
+                                                ""
+                                            } else {
+                                                " · SRTP"
+                                            };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{} · {} · {codecs_str}{srtp_tag} · {}",
+                                                    acc.profile.aor_display(),
+                                                    acc.profile.transport.label(),
+                                                    acc.status.short_label()
+                                                ))
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(pal.fg_muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -1502,7 +1563,8 @@ impl BmphoneApp {
             );
 
             ui.horizontal(|ui| {
-                let host_w = (ui.available_width() - 82.0).max(110.0);
+                let gap = ui.spacing().item_spacing.x;
+                let host_w = (ui.available_width() - 74.0 - gap - 2.0).max(110.0);
                 styled_input_with(
                     ui,
                     &pal,
@@ -2301,7 +2363,17 @@ impl eframe::App for BmphoneApp {
 
         egui::TopBottomPanel::bottom("bottom-switcher")
             .show_separator_line(false)
-            .frame(Frame::NONE)
+            .frame(
+                Frame::new()
+                    .fill(pal.bg_card)
+                    .corner_radius(CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 16,
+                        se: 16,
+                    })
+                    .inner_margin(Margin::ZERO),
+            )
             .show(ctx, |ui| {
                 let contacts_label = if snap.active_calls.is_empty() {
                     "Contacts"

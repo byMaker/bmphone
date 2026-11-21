@@ -376,6 +376,15 @@ impl VisualizerStyle {
         }
     }
 
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::DotMatrixWave => "Dot Matrix",
+            Self::SilkParticleFlow => "Silk Flow",
+            Self::CloudTransfer => "Cloud Xfer",
+            Self::MirrorHorizon => "Horizon",
+        }
+    }
+
     pub fn next(self) -> Self {
         match self {
             Self::DotMatrixWave => Self::SilkParticleFlow,

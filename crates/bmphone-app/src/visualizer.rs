@@ -98,7 +98,7 @@ impl VisualizerMotionState {
         } else {
             if vis.tx_frame_seq != self.last_tx_seq {
                 self.last_tx_seq = vis.tx_frame_seq;
-                if target_tx > 0.08 && self.tx_since_spawn >= 0.11 {
+                if target_tx > 0.05 && self.tx_since_spawn >= 0.10 {
                     self.tx_pulses[self.tx_cursor] = (0.0, target_tx.clamp(0.25, 1.0));
                     self.tx_cursor = (self.tx_cursor + 1) % MAX_PULSES;
                     self.tx_since_spawn = 0.0;
@@ -106,7 +106,7 @@ impl VisualizerMotionState {
             }
             if vis.rx_frame_seq != self.last_rx_seq {
                 self.last_rx_seq = vis.rx_frame_seq;
-                if target_rx > 0.08 && self.rx_since_spawn >= 0.11 {
+                if target_rx > 0.05 && self.rx_since_spawn >= 0.10 {
                     self.rx_pulses[self.rx_cursor] = (0.0, target_rx.clamp(0.25, 1.0));
                     self.rx_cursor = (self.rx_cursor + 1) % MAX_PULSES;
                     self.rx_since_spawn = 0.0;
@@ -294,9 +294,9 @@ fn draw_dot_matrix(
             let amp = ((tx_wave + rx_wave) * focus).min(1.1);
             let overlap = (tx_wave * rx_wave * 4.2).min(1.0);
 
-            let radius = 1.25 + amp * 2.95;
-            let dy = (t * 2.4 + (ix as f32) * 0.38).sin() * amp * 3.6;
-            let color = if amp > 0.06 {
+            let radius = 1.25 + amp * 3.15;
+            let dy = (t * 2.4 + (ix as f32) * 0.38).sin() * amp * 4.2;
+            let color = if amp > 0.03 {
                 let sum = tx_wave + rx_wave;
                 let mix = if sum > 0.005 { rx_wave / sum } else { u };
                 blend_tx_rx(pal, mix, overlap, (0.28 + amp * 0.72).min(0.96))
@@ -512,7 +512,7 @@ fn draw_mirror_horizon(
         for k in -half_dots..=half_dots {
             let py = cy + (k as f32) * 5.6;
             let fade = 1.0 - (k.abs() as f32) / (half_dots as f32 + 1.0);
-            let color = if total > 0.08 {
+            let color = if total > 0.03 {
                 blend_tx_rx(pal, mix, overlap, 0.25 + fade * 0.72)
             } else {
                 pal.fg_muted.gamma_multiply(0.28)
@@ -521,7 +521,7 @@ fn draw_mirror_horizon(
         }
 
         // Peak-hold cap dots floating above & below active speech columns.
-        if motion.horizon_peaks[i] > 0.16 && peak_dot > half_dots {
+        if motion.horizon_peaks[i] > 0.10 && peak_dot > half_dots {
             let cap_color = blend_tx_rx(pal, mix, overlap, 0.78);
             for sign in [-1_i32, 1_i32] {
                 let cap_y = cy + ((sign * peak_dot) as f32) * 5.6;

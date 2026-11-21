@@ -5,6 +5,13 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-11-21
+
+### Fixed
+- `bmphone-audio::tones`, `bmphone-audio::engine`, & `bmphone-core`: added `110 ms` ITU-T Q.23 dual-tone local DTMF sidetone (`ActiveToneKind::DtmfSidetone`, `UiCommand::PlayDtmfFeedback`) routed cleanly via the isolated alert queue on both dialpad clicks and active-call DTMF sends, and separated `tx_dtmf` / `rx_dtmf` tracking in `PhoneController` so far-end echoed/received digits render distinctly (`DTMF: 123 (Rx 123)`).
+- `bmphone-audio::telemetry` & `bmphone-app::visualizer`: replaced linear `rms * 3.2` scaling in `compute_frame_vis_metrics` with logarithmic `dBFS` perceptual scaling (`-56..-8 dBFS` RMS, `-58..-10 dBFS` low/mid, `-60..-12 dBFS` high) and lowered visualizer activation thresholds so unboosted `0 dB` headset calls drive crisp voice and packet-pulse motion.
+- `bmphone-app::widgets`, `bmphone-storage`, & `bmphone-app::ui`: fixed `styled_input_with` horizontal cursor advancement using detached `ui.new_child(...)` + spacing-aware width math, bounded left label columns with `.truncate()` across `Accounts` (compact `OPUS+3` codec summary), `Contacts`, `Recents`, and In-Call header (`VisualizerStyle::short_label()`), and gave `TopBottomPanel::bottom("bottom-switcher")` a matching `16 px` rounded card frame.
+
 ## [0.5.0] - 2026-11-21
 
 ### Added

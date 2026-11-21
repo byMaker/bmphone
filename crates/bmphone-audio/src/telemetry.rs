@@ -139,11 +139,20 @@ pub fn compute_frame_vis_metrics(samples: &[i16]) -> (f32, [f32; 3]) {
     let rms_mid = (mid_sq * inv_n).sqrt() as f32;
     let rms_high = (high_sq * inv_n).sqrt() as f32;
 
-    let norm_rms = (rms * 3.2).clamp(0.0, 1.0);
-    let b0 = (rms_low * 3.6).clamp(0.0, 1.0);
-    let b1 = (rms_mid * 3.8).clamp(0.0, 1.0);
-    let b2 = (rms_high * 4.4).clamp(0.0, 1.0);
+    let norm_rms = rms_to_perceptual(rms, -56.0, -8.0);
+    let b0 = rms_to_perceptual(rms_low, -58.0, -10.0);
+    let b1 = rms_to_perceptual(rms_mid, -58.0, -10.0);
+    let b2 = rms_to_perceptual(rms_high, -60.0, -12.0);
     (norm_rms, [b0, b1, b2])
+}
+
+/// Maps linear `0.0..=1.0` RMS amplitude onto perceptual logarithmic `dBFS` motion.
+fn rms_to_perceptual(rms: f32, floor_db: f32, ceil_db: f32) -> f32 {
+    if !rms.is_finite() || rms <= 1e-6 {
+        return 0.0;
+    }
+    let db = 20.0 * rms.log10();
+    ((db - floor_db) / (ceil_db - floor_db)).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -199,5 +208,26 @@ mod tests {
             high_bands[2] > high_bands[0] && high_bands[2] > high_bands[1],
             "expected 6000 Hz to dominate high band: {high_bands:?}"
         );
+    }
+
+    #[test]
+    fn normal_headset_speech_level_maps_to_clear_visible_motion() {
+        // Real unboosted PipeWire headset capture often sits around -32 dBFS (~820 peak i16).
+        let mut quiet_voice = [0i16; 960];
+        for (i, sample) in quiet_voice.iter_mut().enumerate() {
+            let phase = (i as f32) * 2.0 * std::f32::consts::PI * 340.0 / 48_000.0;
+            *sample = (phase.sin() * 820.0) as i16;
+        }
+        let (rms, bands) = compute_frame_vis_metrics(&quiet_voice);
+        assert!(
+            rms > 0.35 && rms < 0.70,
+            "expected -35 dBFS headset speech to produce clear visible motion, got {rms}"
+        );
+        assert!(bands[0] > 0.25);
+
+        let silence = [0i16; 960];
+        let (silent_rms, silent_bands) = compute_frame_vis_metrics(&silence);
+        assert_eq!(silent_rms, 0.0);
+        assert_eq!(silent_bands, [0.0; 3]);
     }
 }

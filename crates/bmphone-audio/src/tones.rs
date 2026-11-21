@@ -49,6 +49,7 @@ pub enum ActiveToneKind {
     RingtonePreview,
     OutboundRingback,
     SpeakerTestChime,
+    DtmfSidetone,
 }
 
 /// Stateful allocation-free `48 kHz` procedural tone generator producing `10 ms` (`480`-sample) blocks.
@@ -59,6 +60,8 @@ pub struct TonePlayer {
     sample_cursor: u64,
     phase_a: f32,
     phase_b: f32,
+    dtmf_low_hz: f32,
+    dtmf_high_hz: f32,
 }
 
 impl Default for TonePlayer {
@@ -75,6 +78,8 @@ impl TonePlayer {
             sample_cursor: 0,
             phase_a: 0.0,
             phase_b: 0.0,
+            dtmf_low_hz: 0.0,
+            dtmf_high_hz: 0.0,
         }
     }
 
@@ -114,6 +119,16 @@ impl TonePlayer {
     pub fn start_speaker_test(&mut self) {
         self.kind = ActiveToneKind::SpeakerTestChime;
         self.reset_osc();
+    }
+
+    /// Triggers a `110 ms` ITU-T Q.23 dual-tone local sidetone for keypad feedback.
+    pub fn start_dtmf_tone(&mut self, digit: char) {
+        if let Some((low_hz, high_hz)) = dtmf_frequencies_hz(digit) {
+            self.kind = ActiveToneKind::DtmfSidetone;
+            self.dtmf_low_hz = low_hz;
+            self.dtmf_high_hz = high_hz;
+            self.reset_osc();
+        }
     }
 
     pub fn stop(&mut self) {
@@ -180,6 +195,32 @@ impl TonePlayer {
                         self.phase_a = (self.phase_a + TAU * freq / sr) % TAU;
                         self.phase_b = (self.phase_b + TAU * (freq * 2.0) / sr) % TAU;
                         *s = (val * 32767.0) as i16;
+                    } else {
+                        *s = 0;
+                    }
+                    self.sample_cursor += 1;
+                }
+                true
+            }
+            ActiveToneKind::DtmfSidetone => {
+                // ITU-T Q.23 dual-tone local sidetone (110 ms = 5_280 samples @ 48 kHz).
+                let total_samples = 5_280u64;
+                if self.sample_cursor >= total_samples {
+                    self.stop();
+                    out.fill(0);
+                    return false;
+                }
+                let sr = CANONICAL_SAMPLE_RATE_HZ as f32;
+                let low_hz = self.dtmf_low_hz;
+                let high_hz = self.dtmf_high_hz;
+                for s in out.iter_mut() {
+                    let pos = self.sample_cursor;
+                    if pos < total_samples {
+                        let env = edge_envelope(pos, total_samples, 240);
+                        let val = (self.phase_a.sin() + self.phase_b.sin()) * 0.14 * env;
+                        self.phase_a = (self.phase_a + TAU * low_hz / sr) % TAU;
+                        self.phase_b = (self.phase_b + TAU * high_hz / sr) % TAU;
+                        *s = (val.clamp(-0.95, 0.95) * 32767.0) as i16;
                     } else {
                         *s = 0;
                     }
@@ -296,6 +337,29 @@ fn synthesize_preset_sample(
     }
 }
 
+/// Standard ITU-T Q.23 DTMF dual-tone frequencies `(row_low_hz, col_high_hz)`.
+pub fn dtmf_frequencies_hz(digit: char) -> Option<(f32, f32)> {
+    match digit {
+        '1' => Some((697.0, 1209.0)),
+        '2' => Some((697.0, 1336.0)),
+        '3' => Some((697.0, 1477.0)),
+        '4' => Some((770.0, 1209.0)),
+        '5' => Some((770.0, 1336.0)),
+        '6' => Some((770.0, 1477.0)),
+        '7' => Some((852.0, 1209.0)),
+        '8' => Some((852.0, 1336.0)),
+        '9' => Some((852.0, 1477.0)),
+        '*' => Some((941.0, 1209.0)),
+        '0' => Some((941.0, 1336.0)),
+        '#' => Some((941.0, 1477.0)),
+        'A' | 'a' => Some((697.0, 1633.0)),
+        'B' | 'b' => Some((770.0, 1633.0)),
+        'C' | 'c' => Some((852.0, 1633.0)),
+        'D' | 'd' => Some((941.0, 1633.0)),
+        _ => None,
+    }
+}
+
 fn edge_envelope(pos: u64, len: u64, ramp_samples: u64) -> f32 {
     if pos < ramp_samples {
         (pos as f32) / (ramp_samples as f32)
@@ -364,5 +428,32 @@ mod tests {
         }
         assert!(active_blocks >= 80);
         assert!(!player.is_active());
+    }
+
+    #[test]
+    fn dtmf_sidetone_synthesizes_110ms_dual_tone_and_stops() {
+        let mut buf = [0i16; 480];
+        for digit in ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '#'] {
+            let mut player = TonePlayer::new();
+            player.start_dtmf_tone(digit);
+            assert!(player.is_active());
+
+            let mut active_blocks = 0usize;
+            let mut max_abs = 0i32;
+            for _ in 0..20 {
+                if player.next_block_10ms(&mut buf) {
+                    active_blocks += 1;
+                    for &s in &buf {
+                        max_abs = max_abs.max((s as i32).abs());
+                    }
+                }
+            }
+            assert_eq!(
+                active_blocks, 11,
+                "digit {digit} should emit 11 x 10ms blocks"
+            );
+            assert!(max_abs > 1_000 && max_abs < 32_767);
+            assert!(!player.is_active());
+        }
     }
 }
