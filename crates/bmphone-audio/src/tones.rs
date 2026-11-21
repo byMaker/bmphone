@@ -2,9 +2,51 @@
 //! INVARIANTS: `#![forbid(unsafe_code)]`; zero heap allocations or file I/O during real-time `10 ms` (`480`-sample) frame synthesis; amplitudes strictly bounded within `[-32767, 32767]` with smooth fade envelopes to prevent speaker clicks.
 //! SAFETY_AND_RT: Pure oscillator/envelope math executing on fixed `480`-sample slices inside the audio worker loop.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 use crate::{AEC3_SUBBLOCK_SAMPLES_10MS, CANONICAL_SAMPLE_RATE_HZ};
+
+/// Copyable preset identifier safe to pass through lock-free real-time command queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RingtonePresetId {
+    #[default]
+    YaruSoftPulse,
+    NordicMarimba,
+    ClassicDesk,
+    MinimalDroplet,
+}
+
+impl RingtonePresetId {
+    pub fn from_str_id(id: &str) -> Self {
+        match id {
+            "nordic_marimba" => Self::NordicMarimba,
+            "classic_desk" => Self::ClassicDesk,
+            "minimal_droplet" => Self::MinimalDroplet,
+            _ => Self::YaruSoftPulse,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::YaruSoftPulse => "yaru_soft_pulse",
+            Self::NordicMarimba => "nordic_marimba",
+            Self::ClassicDesk => "classic_desk",
+            Self::MinimalDroplet => "minimal_droplet",
+        }
+    }
+}
+
+/// Real-time command delivered to callback-resident [`TonePlayer`] via wait-free SPSC queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToneCommand {
+    StartIncoming(RingtonePresetId),
+    StartPreview(RingtonePresetId),
+    StartOutboundRingback,
+    StartSpeakerTest,
+    StartDtmf(char),
+    StopCallAlert,
+    StopAll,
+}
 
 /// Metadata for a built-in procedural ringtone preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,16 +94,19 @@ pub enum ActiveToneKind {
     DtmfSidetone,
 }
 
-/// Stateful allocation-free `48 kHz` procedural tone generator producing `10 ms` (`480`-sample) blocks.
+/// Stateful allocation-free `48 kHz` procedural tone generator synthesizing directly into output buffers.
 #[derive(Debug)]
 pub struct TonePlayer {
     kind: ActiveToneKind,
-    preset_id: &'static str,
+    preset: RingtonePresetId,
     sample_cursor: u64,
     phase_a: f32,
     phase_b: f32,
     dtmf_low_hz: f32,
     dtmf_high_hz: f32,
+    warmup_silence_samples: u32,
+    last_sample_f: f32,
+    declick_offset_f: f32,
 }
 
 impl Default for TonePlayer {
@@ -72,216 +117,307 @@ impl Default for TonePlayer {
 
 impl TonePlayer {
     pub fn new() -> Self {
+        Self::with_stream_warmup(0)
+    }
+
+    /// Creates a generator that outputs `warmup_samples` of silence before starting its first note
+    /// so freshly opened PipeWire/ALSA streams settle without swallowing tone attacks.
+    pub fn with_stream_warmup(warmup_samples: u32) -> Self {
         Self {
             kind: ActiveToneKind::None,
-            preset_id: RINGTONE_PRESETS[0].id,
+            preset: RingtonePresetId::YaruSoftPulse,
             sample_cursor: 0,
             phase_a: 0.0,
             phase_b: 0.0,
             dtmf_low_hz: 0.0,
             dtmf_high_hz: 0.0,
+            warmup_silence_samples: warmup_samples,
+            last_sample_f: 0.0,
+            declick_offset_f: 0.0,
         }
     }
 
     pub fn is_active(&self) -> bool {
-        self.kind != ActiveToneKind::None
+        self.kind != ActiveToneKind::None || self.declick_offset_f.abs() > 1e-5
     }
 
     pub fn active_kind(&self) -> ActiveToneKind {
         self.kind
     }
 
-    pub fn start_incoming_ringtone(&mut self, preset_id: &str) {
-        let preset = find_ringtone_preset(preset_id);
-        if self.kind == ActiveToneKind::IncomingRingtone && self.preset_id == preset.id {
-            return;
+    pub fn apply_command(&mut self, cmd: ToneCommand) {
+        match cmd {
+            ToneCommand::StartIncoming(preset) => {
+                if self.kind == ActiveToneKind::IncomingRingtone && self.preset == preset {
+                    return;
+                }
+                self.begin_tone(ActiveToneKind::IncomingRingtone, Some(preset));
+            }
+            ToneCommand::StartPreview(preset) => {
+                self.begin_tone(ActiveToneKind::RingtonePreview, Some(preset));
+            }
+            ToneCommand::StartOutboundRingback => {
+                if self.kind == ActiveToneKind::OutboundRingback {
+                    return;
+                }
+                self.begin_tone(ActiveToneKind::OutboundRingback, None);
+            }
+            ToneCommand::StartSpeakerTest => {
+                self.begin_tone(ActiveToneKind::SpeakerTestChime, None);
+            }
+            ToneCommand::StartDtmf(digit) => {
+                self.start_dtmf_tone(digit);
+            }
+            ToneCommand::StopCallAlert => {
+                if matches!(
+                    self.kind,
+                    ActiveToneKind::IncomingRingtone | ActiveToneKind::OutboundRingback
+                ) {
+                    self.stop();
+                }
+            }
+            ToneCommand::StopAll => {
+                self.stop();
+            }
         }
-        self.kind = ActiveToneKind::IncomingRingtone;
-        self.preset_id = preset.id;
-        self.reset_osc();
+    }
+
+    pub fn start_incoming_ringtone(&mut self, preset_id: &str) {
+        self.apply_command(ToneCommand::StartIncoming(RingtonePresetId::from_str_id(
+            preset_id,
+        )));
     }
 
     pub fn start_ringtone_preview(&mut self, preset_id: &str) {
-        let preset = find_ringtone_preset(preset_id);
-        self.kind = ActiveToneKind::RingtonePreview;
-        self.preset_id = preset.id;
-        self.reset_osc();
+        self.apply_command(ToneCommand::StartPreview(RingtonePresetId::from_str_id(
+            preset_id,
+        )));
     }
 
     pub fn start_outbound_ringback(&mut self) {
-        if self.kind == ActiveToneKind::OutboundRingback {
-            return;
-        }
-        self.kind = ActiveToneKind::OutboundRingback;
-        self.reset_osc();
+        self.apply_command(ToneCommand::StartOutboundRingback);
     }
 
     pub fn start_speaker_test(&mut self) {
-        self.kind = ActiveToneKind::SpeakerTestChime;
-        self.reset_osc();
+        self.apply_command(ToneCommand::StartSpeakerTest);
     }
 
     /// Triggers a `110 ms` ITU-T Q.23 dual-tone local sidetone for keypad feedback.
     pub fn start_dtmf_tone(&mut self, digit: char) {
         if let Some((low_hz, high_hz)) = dtmf_frequencies_hz(digit) {
-            self.kind = ActiveToneKind::DtmfSidetone;
             self.dtmf_low_hz = low_hz;
             self.dtmf_high_hz = high_hz;
-            self.reset_osc();
+            self.begin_tone(ActiveToneKind::DtmfSidetone, None);
         }
     }
 
     pub fn stop(&mut self) {
         if self.kind != ActiveToneKind::None {
+            if self.last_sample_f.abs() > 1e-5 {
+                self.declick_offset_f =
+                    (self.declick_offset_f + self.last_sample_f).clamp(-0.5, 0.5);
+                self.last_sample_f = 0.0;
+            }
             self.kind = ActiveToneKind::None;
-            self.reset_osc();
+            self.sample_cursor = 0;
+            self.phase_a = 0.0;
+            self.phase_b = 0.0;
         }
     }
 
-    fn reset_osc(&mut self) {
+    fn begin_tone(&mut self, kind: ActiveToneKind, preset: Option<RingtonePresetId>) {
+        if self.last_sample_f.abs() > 1e-5 {
+            self.declick_offset_f = (self.declick_offset_f + self.last_sample_f).clamp(-0.5, 0.5);
+            self.last_sample_f = 0.0;
+        }
+        self.kind = kind;
+        if let Some(p) = preset {
+            self.preset = p;
+        }
         self.sample_cursor = 0;
         self.phase_a = 0.0;
         self.phase_b = 0.0;
     }
 
+    /// Generates arbitrary-length `48 kHz` mono samples scaled by `gain_linear` with $C^0$ de-click stitching.
+    /// Returns `true` if either a tone or a de-click release tail emitted audio during this call.
+    pub fn fill_samples_48k(&mut self, out: &mut [i16], gain_linear: f32) -> bool {
+        if out.is_empty() {
+            return self.is_active();
+        }
+        if !self.is_active() {
+            out.fill(0);
+            return false;
+        }
+
+        let gain = if gain_linear.is_finite() {
+            gain_linear.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        let sr = CANONICAL_SAMPLE_RATE_HZ as f32;
+        let mut emitted_any = false;
+
+        for s in out.iter_mut() {
+            let active_f = if self.kind != ActiveToneKind::None && self.warmup_silence_samples > 0 {
+                self.warmup_silence_samples -= 1;
+                0.0
+            } else {
+                let raw = match self.kind {
+                    ActiveToneKind::None => 0.0,
+                    ActiveToneKind::OutboundRingback => {
+                        // ETSI 425 Hz ringback: 1.0s ON / 4.0s OFF repeating
+                        let cycle_len = (CANONICAL_SAMPLE_RATE_HZ as u64) * 5;
+                        let on_len = CANONICAL_SAMPLE_RATE_HZ as u64;
+                        let pos = self.sample_cursor % cycle_len;
+                        let v = if pos < on_len {
+                            let env = raised_cosine_edge(pos, on_len, 720, 720);
+                            self.phase_a = (self.phase_a + TAU * 425.0 / sr) % TAU;
+                            self.phase_a.sin() * 0.105 * env
+                        } else {
+                            self.phase_a = 0.0;
+                            0.0
+                        };
+                        self.sample_cursor += 1;
+                        v
+                    }
+                    ActiveToneKind::SpeakerTestChime => {
+                        // Clean 0.9s three-note chime: C5 (523.25 Hz) -> E5 (659.25 Hz) -> G5 (783.99 Hz)
+                        let total_samples = (CANONICAL_SAMPLE_RATE_HZ as u64 * 9) / 10;
+                        if self.sample_cursor >= total_samples {
+                            self.stop();
+                            0.0
+                        } else {
+                            let pos = self.sample_cursor;
+                            let (freq, local_pos, seg_len) = if pos < 12_000 {
+                                (523.25, pos, 12_000)
+                            } else if pos < 24_000 {
+                                (659.25, pos - 12_000, 12_000)
+                            } else {
+                                (783.99, pos - 24_000, total_samples - 24_000)
+                            };
+                            if local_pos == 0 {
+                                self.phase_a = 0.0;
+                                self.phase_b = 0.0;
+                            }
+                            let env = smooth_note_env(local_pos, seg_len);
+                            self.phase_a = (self.phase_a + TAU * freq / sr) % TAU;
+                            self.phase_b = (self.phase_b + TAU * (freq * 2.0) / sr) % TAU;
+                            self.sample_cursor += 1;
+                            if self.sample_cursor >= total_samples {
+                                self.stop();
+                            }
+                            (self.phase_a.sin() * 0.80 + self.phase_b.sin() * 0.20) * 0.135 * env
+                        }
+                    }
+                    ActiveToneKind::DtmfSidetone => {
+                        // ITU-T Q.23 dual-tone local sidetone (110 ms = 5_280 samples @ 48 kHz).
+                        let total_samples = 5_280u64;
+                        if self.sample_cursor >= total_samples {
+                            self.stop();
+                            0.0
+                        } else {
+                            let pos = self.sample_cursor;
+                            let env = raised_cosine_edge(pos, total_samples, 384, 480);
+                            self.phase_a = (self.phase_a + TAU * self.dtmf_low_hz / sr) % TAU;
+                            self.phase_b = (self.phase_b + TAU * self.dtmf_high_hz / sr) % TAU;
+                            self.sample_cursor += 1;
+                            if self.sample_cursor >= total_samples {
+                                self.stop();
+                            }
+                            (self.phase_a.sin() + self.phase_b.sin()) * 0.045 * env
+                        }
+                    }
+                    ActiveToneKind::IncomingRingtone | ActiveToneKind::RingtonePreview => {
+                        let one_shot = self.kind == ActiveToneKind::RingtonePreview;
+                        let cycle_samples = (CANONICAL_SAMPLE_RATE_HZ as u64) * 3; // 3.0 s motif
+                        if one_shot && self.sample_cursor >= cycle_samples {
+                            self.stop();
+                            0.0
+                        } else {
+                            let pos = self.sample_cursor % cycle_samples;
+                            let v = synthesize_preset_sample(
+                                self.preset,
+                                pos,
+                                sr,
+                                &mut self.phase_a,
+                                &mut self.phase_b,
+                            );
+                            self.sample_cursor += 1;
+                            if one_shot && self.sample_cursor >= cycle_samples {
+                                self.stop();
+                            }
+                            v
+                        }
+                    }
+                };
+                (raw * gain).clamp(-0.95, 0.95)
+            };
+
+            if self.declick_offset_f.abs() > 1e-5 {
+                self.declick_offset_f *= 0.985;
+            } else {
+                self.declick_offset_f = 0.0;
+            }
+
+            let combined = soft_clip_unit(active_f + self.declick_offset_f);
+            self.last_sample_f = combined;
+            if combined.abs() > 1e-5 || self.kind != ActiveToneKind::None {
+                emitted_any = true;
+            }
+            *s = (combined * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+        }
+
+        emitted_any
+    }
+
     /// Generates the next `10 ms` (`480`-sample) `48 kHz` alert block; returns `true` if audio samples were emitted.
     pub fn next_block_10ms(&mut self, out: &mut [i16; AEC3_SUBBLOCK_SAMPLES_10MS]) -> bool {
-        match self.kind {
-            ActiveToneKind::None => {
-                out.fill(0);
-                false
-            }
-            ActiveToneKind::OutboundRingback => {
-                // ETSI 425 Hz ringback: 1.0s ON / 4.0s OFF repeating
-                let sr = CANONICAL_SAMPLE_RATE_HZ as f32;
-                let cycle_len = (CANONICAL_SAMPLE_RATE_HZ as u64) * 5;
-                let on_len = CANONICAL_SAMPLE_RATE_HZ as u64;
-                for s in out.iter_mut() {
-                    let pos = self.sample_cursor % cycle_len;
-                    if pos < on_len {
-                        let env = edge_envelope(pos, on_len, 480);
-                        let val = self.phase_a.sin() * 0.16 * env;
-                        self.phase_a = (self.phase_a + TAU * 425.0 / sr) % TAU;
-                        *s = (val * 32767.0) as i16;
-                    } else {
-                        *s = 0;
-                    }
-                    self.sample_cursor += 1;
-                }
-                true
-            }
-            ActiveToneKind::SpeakerTestChime => {
-                // Clean 0.9s two-note chime: C5 (523.25 Hz) -> E5 (659.25 Hz) -> G5 (783.99 Hz)
-                let total_samples = (CANONICAL_SAMPLE_RATE_HZ as u64 * 9) / 10;
-                if self.sample_cursor >= total_samples {
-                    self.stop();
-                    out.fill(0);
-                    return false;
-                }
-                let sr = CANONICAL_SAMPLE_RATE_HZ as f32;
-                for s in out.iter_mut() {
-                    let pos = self.sample_cursor;
-                    if pos < total_samples {
-                        let (freq, local_pos, seg_len) = if pos < 12_000 {
-                            (523.25, pos, 12_000)
-                        } else if pos < 24_000 {
-                            (659.25, pos - 12_000, 12_000)
-                        } else {
-                            (783.99, pos - 24_000, total_samples - 24_000)
-                        };
-                        let env = smooth_note_env(local_pos, seg_len);
-                        let val =
-                            (self.phase_a.sin() * 0.75 + self.phase_b.sin() * 0.25) * 0.24 * env;
-                        self.phase_a = (self.phase_a + TAU * freq / sr) % TAU;
-                        self.phase_b = (self.phase_b + TAU * (freq * 2.0) / sr) % TAU;
-                        *s = (val * 32767.0) as i16;
-                    } else {
-                        *s = 0;
-                    }
-                    self.sample_cursor += 1;
-                }
-                true
-            }
-            ActiveToneKind::DtmfSidetone => {
-                // ITU-T Q.23 dual-tone local sidetone (110 ms = 5_280 samples @ 48 kHz).
-                let total_samples = 5_280u64;
-                if self.sample_cursor >= total_samples {
-                    self.stop();
-                    out.fill(0);
-                    return false;
-                }
-                let sr = CANONICAL_SAMPLE_RATE_HZ as f32;
-                let low_hz = self.dtmf_low_hz;
-                let high_hz = self.dtmf_high_hz;
-                for s in out.iter_mut() {
-                    let pos = self.sample_cursor;
-                    if pos < total_samples {
-                        let env = edge_envelope(pos, total_samples, 240);
-                        let val = (self.phase_a.sin() + self.phase_b.sin()) * 0.14 * env;
-                        self.phase_a = (self.phase_a + TAU * low_hz / sr) % TAU;
-                        self.phase_b = (self.phase_b + TAU * high_hz / sr) % TAU;
-                        *s = (val.clamp(-0.95, 0.95) * 32767.0) as i16;
-                    } else {
-                        *s = 0;
-                    }
-                    self.sample_cursor += 1;
-                }
-                true
-            }
-            ActiveToneKind::IncomingRingtone | ActiveToneKind::RingtonePreview => {
-                let one_shot = self.kind == ActiveToneKind::RingtonePreview;
-                let cycle_samples = (CANONICAL_SAMPLE_RATE_HZ as u64) * 3; // 3.0 s motif
-                if one_shot && self.sample_cursor >= cycle_samples {
-                    self.stop();
-                    out.fill(0);
-                    return false;
-                }
-                let sr = CANONICAL_SAMPLE_RATE_HZ as f32;
-                let preset = self.preset_id;
-                for s in out.iter_mut() {
-                    let pos = self.sample_cursor % cycle_samples;
-                    let sample_f = synthesize_preset_sample(
-                        preset,
-                        pos,
-                        sr,
-                        &mut self.phase_a,
-                        &mut self.phase_b,
-                    );
-                    *s = (sample_f.clamp(-0.95, 0.95) * 32767.0) as i16;
-                    self.sample_cursor += 1;
-                }
-                true
-            }
-        }
+        self.fill_samples_48k(out, 1.0)
+    }
+}
+
+fn soft_clip_unit(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= 0.85 {
+        x
+    } else {
+        let excess = a - 0.85;
+        let shaped = 0.85 + excess / (1.0 + excess * 4.0);
+        shaped.min(0.98) * x.signum()
     }
 }
 
 fn synthesize_preset_sample(
-    preset: &str,
+    preset: RingtonePresetId,
     pos: u64,
     sr: f32,
     phase_a: &mut f32,
     phase_b: &mut f32,
 ) -> f32 {
     match preset {
-        "nordic_marimba" => {
+        RingtonePresetId::NordicMarimba => {
             // Warm marimba arpeggio (0.0..1.4s active, 1.4..3.0s rest)
             let notes = [440.0_f32, 554.37, 659.25, 880.0];
             let step_len = 14_400u64; // 300 ms
             let idx = (pos / step_len) as usize;
             if idx < notes.len() {
                 let local = pos % step_len;
+                if local == 0 {
+                    *phase_a = 0.0;
+                    *phase_b = 0.0;
+                }
                 let freq = notes[idx];
                 let env = exp_pluck_env(local, step_len, 420.0);
                 *phase_a = (*phase_a + TAU * freq / sr) % TAU;
                 *phase_b = (*phase_b + TAU * (freq * 2.0) / sr) % TAU;
-                (phase_a.sin() * 0.8 + phase_b.sin() * 0.2) * 0.25 * env
+                (phase_a.sin() * 0.82 + phase_b.sin() * 0.18) * 0.150 * env
             } else {
                 0.0
             }
         }
-        "classic_desk" => {
-            // Dual-tone 440 + 480 Hz classic studio bell Cadence (0.0..0.4s, 0.6..1.0s)
+        RingtonePresetId::ClassicDesk => {
+            // Dual-tone 440 + 480 Hz classic studio bell cadence (0.0..0.4s, 0.6..1.0s)
             let active_a = pos < 19_200;
             let active_b = (28_800..48_000).contains(&pos);
             if active_a || active_b {
@@ -290,16 +426,20 @@ fn synthesize_preset_sample(
                 } else {
                     (pos - 28_800, 19_200)
                 };
-                let env = edge_envelope(local, len, 360);
-                let mod_lfo = 0.7 + 0.3 * ((pos as f32) * TAU * 18.0 / sr).sin();
+                if local == 0 {
+                    *phase_a = 0.0;
+                    *phase_b = 0.0;
+                }
+                let env = raised_cosine_edge(local, len, 640, 640);
+                let mod_lfo = 0.72 + 0.28 * ((pos as f32) * TAU * 18.0 / sr).sin();
                 *phase_a = (*phase_a + TAU * 440.0 / sr) % TAU;
                 *phase_b = (*phase_b + TAU * 480.0 / sr) % TAU;
-                (phase_a.sin() + phase_b.sin()) * 0.14 * env * mod_lfo
+                (phase_a.sin() + phase_b.sin()) * 0.072 * env * mod_lfo
             } else {
                 0.0
             }
         }
-        "minimal_droplet" => {
+        RingtonePresetId::MinimalDroplet => {
             // Two soft pure water-drop chimes at 0.0s and 0.45s
             let active_a = pos < 18_000;
             let active_b = (21_600..42_000).contains(&pos);
@@ -309,15 +449,18 @@ fn synthesize_preset_sample(
                 } else {
                     (1046.50, pos - 21_600, 20_400)
                 };
+                if local == 0 {
+                    *phase_a = 0.0;
+                }
                 let env = exp_pluck_env(local, len, 300.0);
                 *phase_a = (*phase_a + TAU * freq / sr) % TAU;
-                phase_a.sin() * 0.26 * env
+                phase_a.sin() * 0.150 * env
             } else {
                 0.0
             }
         }
-        _ => {
-            // "yaru_soft_pulse": two soft warm harmonic pulses (E4+B4 -> G#4+E5)
+        RingtonePresetId::YaruSoftPulse => {
+            // Two soft warm harmonic pulses (E4+B4 -> G#4+E5)
             let active_a = pos < 26_000;
             let active_b = (31_000..66_000).contains(&pos);
             if active_a || active_b {
@@ -326,10 +469,14 @@ fn synthesize_preset_sample(
                 } else {
                     (415.30, 659.25, pos - 31_000, 35_000)
                 };
+                if local == 0 {
+                    *phase_a = 0.0;
+                    *phase_b = 0.0;
+                }
                 let env = smooth_note_env(local, len);
                 *phase_a = (*phase_a + TAU * f1 / sr) % TAU;
                 *phase_b = (*phase_b + TAU * f2 / sr) % TAU;
-                (phase_a.sin() * 0.65 + phase_b.sin() * 0.35) * 0.24 * env
+                (phase_a.sin() * 0.68 + phase_b.sin() * 0.32) * 0.145 * env
             } else {
                 0.0
             }
@@ -360,35 +507,48 @@ pub fn dtmf_frequencies_hz(digit: char) -> Option<(f32, f32)> {
     }
 }
 
-fn edge_envelope(pos: u64, len: u64, ramp_samples: u64) -> f32 {
-    if pos < ramp_samples {
-        (pos as f32) / (ramp_samples as f32)
-    } else if pos + ramp_samples > len {
-        ((len - pos) as f32) / (ramp_samples as f32)
+fn raised_cosine_edge(pos: u64, len: u64, attack: u64, release: u64) -> f32 {
+    if len == 0 {
+        return 0.0;
+    }
+    let att = attack.min(len / 2);
+    let rel = release.min(len / 2);
+    if att > 0 && pos < att {
+        let ratio = (pos as f32) / (att as f32);
+        0.5 * (1.0 - (PI * ratio).cos())
+    } else if rel > 0 && pos + rel > len {
+        let rem = len.saturating_sub(1 + pos);
+        let ratio = (rem as f32) / (rel as f32);
+        0.5 * (1.0 - (PI * ratio).cos())
     } else {
         1.0
     }
 }
 
 fn smooth_note_env(pos: u64, len: u64) -> f32 {
-    let attack = 640u64.min(len / 4).max(1);
+    let attack = 720u64.min(len / 3).max(1);
     if pos < attack {
-        (pos as f32) / (attack as f32)
+        let ratio = (pos as f32) / (attack as f32);
+        0.5 * (1.0 - (PI * ratio).cos())
     } else {
-        let decay = ((len - pos) as f32) / ((len - attack).max(1) as f32);
-        decay.powf(1.3)
+        let decay = ((len.saturating_sub(1 + pos)) as f32) / ((len - attack).max(1) as f32);
+        decay.powf(1.35)
     }
 }
 
 fn exp_pluck_env(pos: u64, len: u64, tau_ms: f32) -> f32 {
-    let attack = 240u64.min(len / 4).max(1);
+    let attack = 480u64.min(len / 4).max(1);
     let att = if pos < attack {
-        (pos as f32) / (attack as f32)
+        let ratio = (pos as f32) / (attack as f32);
+        0.5 * (1.0 - (PI * ratio).cos())
     } else {
         1.0
     };
-    let tail_fade = if pos + 480 > len {
-        ((len - pos) as f32) / 480.0
+    let tail_samples = 640u64.min(len / 3);
+    let tail_fade = if tail_samples > 0 && pos + tail_samples > len {
+        let rem = len.saturating_sub(1 + pos);
+        let ratio = (rem as f32) / (tail_samples as f32);
+        0.5 * (1.0 - (PI * ratio).cos())
     } else {
         1.0
     };
@@ -455,5 +615,75 @@ mod tests {
             assert!(max_abs > 1_000 && max_abs < 32_767);
             assert!(!player.is_active());
         }
+    }
+
+    #[test]
+    fn all_tones_are_click_free_and_within_headset_loudness_budget() {
+        fn scan_continuity(samples: &[i16], max_peak_allowed: i32, max_step_allowed: i32) -> i32 {
+            let mut peak = 0i32;
+            let mut prev = 0i32;
+            for (idx, &s) in samples.iter().enumerate() {
+                let v = s as i32;
+                peak = peak.max(v.abs());
+                let step = (v - prev).abs();
+                assert!(
+                    step <= max_step_allowed,
+                    "sample step discontinuity {step} > {max_step_allowed} at idx {idx} (prev={prev}, cur={v})"
+                );
+                prev = v;
+            }
+            assert!(
+                peak > 1_000 && peak < max_peak_allowed,
+                "peak {peak} outside (1000..{max_peak_allowed})"
+            );
+            peak
+        }
+
+        let mut buf = [0i16; 148_800]; // 3.1 s @ 48 kHz
+        for preset in RINGTONE_PRESETS {
+            let mut player = TonePlayer::new();
+            player.start_ringtone_preview(preset.id);
+            assert!(player.fill_samples_48k(&mut buf, 1.0));
+            scan_continuity(&buf, 6_500, 900);
+            assert!(!player.is_active());
+        }
+
+        let mut chime_buf = [0i16; 48_000];
+        let mut player = TonePlayer::new();
+        player.start_speaker_test();
+        assert!(player.fill_samples_48k(&mut chime_buf, 1.0));
+        scan_continuity(&chime_buf, 6_500, 900);
+
+        let mut rb_buf = [0i16; 52_800];
+        player.start_outbound_ringback();
+        assert!(player.fill_samples_48k(&mut rb_buf, 1.0));
+        scan_continuity(&rb_buf, 6_500, 900);
+
+        let mut dtmf_buf = [0i16; 6_000];
+        for digit in ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '#'] {
+            let mut dp = TonePlayer::new();
+            dp.start_dtmf_tone(digit);
+            assert!(dp.fill_samples_48k(&mut dtmf_buf, 1.0));
+            scan_continuity(&dtmf_buf, 4_000, 900);
+        }
+
+        // Mid-wave rapid retriggering: DTMF '1' -> '2' -> '3' every 45 ms, and ringtone preview retrigger.
+        let mut retrigger_dtmf = [0i16; 2_160 * 3 + 6_000];
+        let mut rp = TonePlayer::new();
+        rp.apply_command(ToneCommand::StartDtmf('1'));
+        rp.fill_samples_48k(&mut retrigger_dtmf[..2_160], 1.0);
+        rp.apply_command(ToneCommand::StartDtmf('2'));
+        rp.fill_samples_48k(&mut retrigger_dtmf[2_160..4_320], 1.0);
+        rp.apply_command(ToneCommand::StartDtmf('3'));
+        rp.fill_samples_48k(&mut retrigger_dtmf[4_320..6_480], 1.0);
+        rp.fill_samples_48k(&mut retrigger_dtmf[6_480..], 1.0);
+        scan_continuity(&retrigger_dtmf, 4_000, 900);
+
+        let mut retrigger_preview = [0i16; 12_000 + 148_800];
+        rp.apply_command(ToneCommand::StartPreview(RingtonePresetId::MinimalDroplet));
+        rp.fill_samples_48k(&mut retrigger_preview[..12_000], 1.0);
+        rp.apply_command(ToneCommand::StartPreview(RingtonePresetId::MinimalDroplet));
+        rp.fill_samples_48k(&mut retrigger_preview[12_000..], 1.0);
+        scan_continuity(&retrigger_preview, 6_500, 900);
     }
 }

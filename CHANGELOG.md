@@ -5,6 +5,13 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-11-21
+
+### Fixed
+- `bmphone-audio::engine` & `bmphone-audio::tones`: moved `TonePlayer` waveform synthesis directly inside the real-time `cpal` output callback (`OutputMixerState`) driven by a lock-free `ToneCommand` SPSC queue (`32` slots) and `alert_gain_q1000` atomic, eliminating `10 ms`-tick underruns under PipeWire's `1024`-frame (`21.33 ms`) ALSA quantum.
+- `bmphone-audio::engine`: added `2 400`-sample (`50 ms`) silence pre-seed before `stream.play()`, `960`-sample (`20 ms`) cold stream warmup, widened `out_drift` bounds (`1 920..6 240` samples = `40..130 ms`), smooth exponential underrun decay (`last_voice_sample`), and `soft_mix_i16` knee limiting above `26 000`.
+- `bmphone-audio::tones`: replaced sharp linear ramps with $C^1$-continuous raised-cosine envelopes, added $C^0$ de-click tail stitching (`declick_offset_f`) across rapid tone retriggers, and recalibrated headset alert amplitudes (`-20.9 dBFS` DTMF sidetone, `-16.5..-19.6 dBFS` ringtones/ringback/chimes) with continuity & PipeWire `1024`-quantum regression tests.
+
 ## [0.5.1] - 2026-11-21
 
 ### Fixed

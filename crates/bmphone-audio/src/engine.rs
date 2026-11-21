@@ -19,13 +19,17 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use crate::aec3::{Aec3Metrics, Aec3Pipeline};
 use crate::resample::{DriftCompensator, LinearResampler};
 use crate::router::{RealtimeAudioEndpoints, SingleFocusAudioHub, SPSC_RING_CAPACITY_SAMPLES};
-use crate::tones::{ActiveToneKind, TonePlayer, RINGTONE_PRESETS};
+use crate::tones::{RingtonePresetId, ToneCommand, TonePlayer, RINGTONE_PRESETS};
 use crate::{AEC3_SUBBLOCK_SAMPLES_10MS, CANONICAL_SAMPLE_RATE_HZ};
 
 const DSP_TICK: Duration = Duration::from_millis(10);
 const HW_IN_RING_CAPACITY: usize = 16_384;
 const CAPTURE_STAGE_MAX_SAMPLES: usize = 3_840; // 80 ms cap before trimming latency
 const CAPTURE_STAGE_TRIM_TO: usize = 960; // 20 ms
+const OUTPUT_PRESEED_SAMPLES: usize = 2_400; // 50 ms cushion (> 2 x 1024 PipeWire quantum)
+const OUTPUT_STREAM_WARMUP_SAMPLES: u32 = 960; // 20 ms cold-open settle before advancing tones
+const TONE_CMD_RING_CAPACITY: usize = 32;
+const TONE_HOLD_GUARD_TICKS: u16 = 25; // 250 ms until RT callback sets `tone_playing`
 const IDLE_CLOSE_HYSTERESIS_TICKS: u16 = 60; // 600 ms
 const REOPEN_BACKOFF_TICKS: u16 = 50; // 500 ms on broken/unplugged device
 const MIC_TEST_DURATION_SAMPLES: usize = CANONICAL_SAMPLE_RATE_HZ as usize * 3; // 3.0s @ 48 kHz
@@ -378,7 +382,132 @@ struct ActiveOutputStream {
     _stream: Stream,
     broken: Arc<AtomicBool>,
     voice_tx: Producer<i16>,
-    alert_tx: Producer<i16>,
+    tone_cmd_tx: Producer<ToneCommand>,
+    tone_playing: Arc<AtomicBool>,
+    alert_gain_q1000: Arc<AtomicU16>,
+}
+
+struct OutputMixerState {
+    out_rate_hz: u32,
+    voice_rx: Consumer<i16>,
+    tone_cmd_rx: Consumer<ToneCommand>,
+    tone_player: TonePlayer,
+    tone_playing: Arc<AtomicBool>,
+    alert_gain_q1000: Arc<AtomicU16>,
+    resampler: LinearResampler,
+    stage_48k: [i16; 1_024],
+    stage_len: usize,
+    last_voice_sample: i16,
+}
+
+impl OutputMixerState {
+    fn new(
+        out_rate_hz: u32,
+        voice_rx: Consumer<i16>,
+        tone_cmd_rx: Consumer<ToneCommand>,
+        tone_playing: Arc<AtomicBool>,
+        alert_gain_q1000: Arc<AtomicU16>,
+        warmup_samples: u32,
+    ) -> Self {
+        Self {
+            out_rate_hz: out_rate_hz.max(8_000),
+            voice_rx,
+            tone_cmd_rx,
+            tone_player: TonePlayer::with_stream_warmup(warmup_samples),
+            tone_playing,
+            alert_gain_q1000,
+            resampler: LinearResampler::new(CANONICAL_SAMPLE_RATE_HZ, out_rate_hz),
+            stage_48k: [0i16; 1_024],
+            stage_len: 0,
+            last_voice_sample: 0,
+        }
+    }
+
+    fn pull_mixed_48k_chunk(&mut self, dst: &mut [i16], alert_gain: f32) {
+        let n = dst.len();
+        let v_got = pop_consumer(&mut self.voice_rx, dst);
+        if v_got > 0 {
+            self.last_voice_sample = dst[v_got - 1];
+        }
+        for sample in dst.iter_mut().skip(v_got) {
+            self.last_voice_sample = ((i32::from(self.last_voice_sample) * 244) >> 8) as i16;
+            *sample = self.last_voice_sample;
+        }
+
+        let mut a_buf = [0i16; 256];
+        if self
+            .tone_player
+            .fill_samples_48k(&mut a_buf[..n], alert_gain)
+        {
+            for (v, &a) in dst.iter_mut().zip(a_buf[..n].iter()) {
+                *v = soft_mix_i16(*v, a);
+            }
+        }
+    }
+
+    fn render_mono_frames(&mut self, out_frames: &mut [i16]) {
+        while let Ok(cmd) = self.tone_cmd_rx.pop() {
+            self.tone_player.apply_command(cmd);
+        }
+        let alert_gain = (self.alert_gain_q1000.load(Ordering::Relaxed) as f32) * 0.001;
+
+        if self.out_rate_hz == CANONICAL_SAMPLE_RATE_HZ {
+            let mut offset = 0usize;
+            while offset < out_frames.len() {
+                let chunk = (out_frames.len() - offset).min(256);
+                self.pull_mixed_48k_chunk(&mut out_frames[offset..offset + chunk], alert_gain);
+                offset += chunk;
+            }
+            self.tone_playing
+                .store(self.tone_player.is_active(), Ordering::Relaxed);
+            return;
+        }
+
+        let mut written = 0usize;
+        while written < out_frames.len() {
+            if self.stage_len <= 512 {
+                let free = self.stage_48k.len().saturating_sub(self.stage_len);
+                let pull_n = free.min(256);
+                if pull_n > 0 {
+                    let start = self.stage_len;
+                    let mut tmp = [0i16; 256];
+                    self.pull_mixed_48k_chunk(&mut tmp[..pull_n], alert_gain);
+                    self.stage_48k[start..start + pull_n].copy_from_slice(&tmp[..pull_n]);
+                    self.stage_len += pull_n;
+                }
+            }
+            if self.stage_len == 0 {
+                out_frames[written..].fill(0);
+                break;
+            }
+            let (consumed, produced) = self.resampler.process(
+                &self.stage_48k[..self.stage_len],
+                &mut out_frames[written..],
+            );
+            if consumed > 0 && consumed <= self.stage_len {
+                self.stage_48k.copy_within(consumed..self.stage_len, 0);
+                self.stage_len -= consumed;
+            }
+            written += produced;
+            if consumed == 0 && produced == 0 {
+                out_frames[written..].fill(0);
+                break;
+            }
+        }
+        self.tone_playing
+            .store(self.tone_player.is_active(), Ordering::Relaxed);
+    }
+}
+
+fn soft_mix_i16(a: i16, b: i16) -> i16 {
+    let sum = i32::from(a) + i32::from(b);
+    let abs = sum.abs();
+    if abs <= 26_000 {
+        return sum as i16;
+    }
+    let excess = abs - 26_000;
+    let compressed = 26_000 + (excess * 6_767) / (excess + 6_767);
+    (compressed * sum.signum()).clamp(-32_767, 32_767) as i16
 }
 
 enum MicTestWorkerState {
@@ -404,10 +533,12 @@ fn run_dsp_worker(
     let mut prev_voice_active = false;
     let mut monitor_active = false;
     let mut aec3 = Aec3Pipeline::new();
-    let mut tone_player = TonePlayer::new();
     let mut in_resampler = LinearResampler::new(CANONICAL_SAMPLE_RATE_HZ, CANONICAL_SAMPLE_RATE_HZ);
     let mut in_drift = DriftCompensator::with_bounds(480, 5_760);
-    let mut out_drift = DriftCompensator::with_bounds(480, 5_760);
+    let mut out_drift = DriftCompensator::with_bounds(1_920, 6_240);
+    let mut active_call_alert = AlertToneMode::None;
+    let mut pending_tone_cmd: Option<ToneCommand> = None;
+    let mut tone_hold_ticks = 0u16;
 
     // Pre-allocated worker buffers (zero allocation inside steady-state 10 ms ticks).
     let mut capture_stage = vec![0i16; CAPTURE_STAGE_MAX_SAMPLES + 2_048];
@@ -441,31 +572,59 @@ fn run_dsp_worker(
                         active_output = None;
                         output_retry_backoff = 0;
                     }
+                    if let Some(out) = active_output.as_ref() {
+                        out.alert_gain_q1000.store(
+                            alert_gain_q1000_from_db(next.speaker_gain_db),
+                            Ordering::Relaxed,
+                        );
+                    }
                     if next.aec3_enabled != settings.aec3_enabled {
                         aec3.reset();
                     }
                     if next.ringtone_id != settings.ringtone_id
-                        && tone_player.active_kind() == ActiveToneKind::IncomingRingtone
+                        && active_call_alert == AlertToneMode::IncomingRingtone
                     {
-                        tone_player.start_incoming_ringtone(&next.ringtone_id);
+                        dispatch_tone_cmd(
+                            ToneCommand::StartIncoming(RingtonePresetId::from_str_id(
+                                &next.ringtone_id,
+                            )),
+                            &mut active_output,
+                            &mut pending_tone_cmd,
+                            &mut tone_hold_ticks,
+                        );
                     }
                     settings = next;
                 }
                 RuntimeCommand::SetCallState(next_call) => {
                     call_state = next_call;
-                    match call_state.alert_tone {
-                        AlertToneMode::IncomingRingtone => {
-                            tone_player.start_incoming_ringtone(&settings.ringtone_id);
-                        }
-                        AlertToneMode::OutboundRingback => {
-                            tone_player.start_outbound_ringback();
-                        }
-                        AlertToneMode::None => {
-                            if matches!(
-                                tone_player.active_kind(),
-                                ActiveToneKind::IncomingRingtone | ActiveToneKind::OutboundRingback
-                            ) {
-                                tone_player.stop();
+                    if call_state.alert_tone != active_call_alert {
+                        active_call_alert = call_state.alert_tone;
+                        match call_state.alert_tone {
+                            AlertToneMode::IncomingRingtone => {
+                                dispatch_tone_cmd(
+                                    ToneCommand::StartIncoming(RingtonePresetId::from_str_id(
+                                        &settings.ringtone_id,
+                                    )),
+                                    &mut active_output,
+                                    &mut pending_tone_cmd,
+                                    &mut tone_hold_ticks,
+                                );
+                            }
+                            AlertToneMode::OutboundRingback => {
+                                dispatch_tone_cmd(
+                                    ToneCommand::StartOutboundRingback,
+                                    &mut active_output,
+                                    &mut pending_tone_cmd,
+                                    &mut tone_hold_ticks,
+                                );
+                            }
+                            AlertToneMode::None => {
+                                dispatch_tone_cmd(
+                                    ToneCommand::StopCallAlert,
+                                    &mut active_output,
+                                    &mut pending_tone_cmd,
+                                    &mut tone_hold_ticks,
+                                );
                             }
                         }
                     }
@@ -488,13 +647,28 @@ fn run_dsp_worker(
                     });
                 }
                 RuntimeCommand::PlaySpeakerTest => {
-                    tone_player.start_speaker_test();
+                    dispatch_tone_cmd(
+                        ToneCommand::StartSpeakerTest,
+                        &mut active_output,
+                        &mut pending_tone_cmd,
+                        &mut tone_hold_ticks,
+                    );
                 }
                 RuntimeCommand::PreviewRingtone(id) => {
-                    tone_player.start_ringtone_preview(&id);
+                    dispatch_tone_cmd(
+                        ToneCommand::StartPreview(RingtonePresetId::from_str_id(&id)),
+                        &mut active_output,
+                        &mut pending_tone_cmd,
+                        &mut tone_hold_ticks,
+                    );
                 }
                 RuntimeCommand::PlayDtmfTone(digit) => {
-                    tone_player.start_dtmf_tone(digit);
+                    dispatch_tone_cmd(
+                        ToneCommand::StartDtmf(digit),
+                        &mut active_output,
+                        &mut pending_tone_cmd,
+                        &mut tone_hold_ticks,
+                    );
                 }
                 RuntimeCommand::Shutdown => {
                     shutdown = true;
@@ -513,6 +687,14 @@ fn run_dsp_worker(
             if let Some(ep) = endpoints.as_mut() {
                 drain_consumer(&mut ep.speaker_rx);
             }
+            if let Some(out) = active_output.as_mut() {
+                let queued = SPSC_RING_CAPACITY_SAMPLES.saturating_sub(out.voice_tx.slots());
+                if queued < 1_920 {
+                    let pad = 1_920 - queued;
+                    let zeros = [0i16; 1_920];
+                    push_producer(&mut out.voice_tx, &zeros[..pad]);
+                }
+            }
         } else if !call_state.voice_active && prev_voice_active {
             aec3.reset();
             shared.set_aec_metrics(Aec3Metrics::default());
@@ -522,8 +704,15 @@ fn run_dsp_worker(
         let is_mic_recording = matches!(mic_test_state, MicTestWorkerState::Recording { .. });
         let is_mic_playing = matches!(mic_test_state, MicTestWorkerState::PlayingBack { .. });
 
+        let tone_wanted = pending_tone_cmd.is_some()
+            || tone_hold_ticks > 0
+            || active_output
+                .as_ref()
+                .is_some_and(|o| o.tone_playing.load(Ordering::Relaxed));
+        tone_hold_ticks = tone_hold_ticks.saturating_sub(1);
+
         let want_input = call_state.voice_active || monitor_active || is_mic_recording;
-        let want_output = call_state.voice_active || is_mic_playing || tone_player.is_active();
+        let want_output = call_state.voice_active || is_mic_playing || tone_wanted;
 
         // Check stream error flags (USB/Bluetooth unplug recovery).
         if active_input
@@ -575,15 +764,26 @@ fn run_dsp_worker(
             if active_output.is_none() {
                 if output_retry_backoff > 0 {
                     output_retry_backoff -= 1;
-                } else if let Some(mut stream) =
-                    open_output_stream(&host, settings.output_device.as_deref())
-                {
-                    // Pre-seed 30 ms of silence into voice ring to cushion first callback wakeup.
-                    let silence = [0i16; 1_440];
-                    push_producer(&mut stream.voice_tx, &silence);
-                    active_output = Some(stream);
                 } else {
-                    output_retry_backoff = REOPEN_BACKOFF_TICKS;
+                    let initial_alert_gain = alert_gain_q1000_from_db(settings.speaker_gain_db);
+                    if let Some(mut stream) = open_output_stream(
+                        &host,
+                        settings.output_device.as_deref(),
+                        initial_alert_gain,
+                    ) {
+                        if let Some(cmd) = pending_tone_cmd.take() {
+                            let _ = stream.tone_cmd_tx.push(cmd);
+                        } else if active_call_alert == AlertToneMode::IncomingRingtone {
+                            let _ = stream.tone_cmd_tx.push(ToneCommand::StartIncoming(
+                                RingtonePresetId::from_str_id(&settings.ringtone_id),
+                            ));
+                        } else if active_call_alert == AlertToneMode::OutboundRingback {
+                            let _ = stream.tone_cmd_tx.push(ToneCommand::StartOutboundRingback);
+                        }
+                        active_output = Some(stream);
+                    } else {
+                        output_retry_backoff = REOPEN_BACKOFF_TICKS;
+                    }
                 }
             }
         } else if active_output.is_some() {
@@ -653,17 +853,7 @@ fn run_dsp_worker(
             }
         }
 
-        // 3. Drive isolated procedural alert tones (`TonePlayer` -> `cpal alert_tx`, never entering AEC3).
-        if tone_player.is_active() {
-            let mut alert_block = [0i16; AEC3_SUBBLOCK_SAMPLES_10MS];
-            if tone_player.next_block_10ms(&mut alert_block) {
-                if let Some(out) = active_output.as_mut() {
-                    push_producer(&mut out.alert_tx, &alert_block);
-                }
-            }
-        }
-
-        // 4. Drain `cpal` raw input, resample to 48 kHz, run `AEC3`, apply Mic Gain, compute VU & feed `mic_tx` / Mic Test.
+        // 3. Drain `cpal` raw input, resample to 48 kHz, run `AEC3`, apply Mic Gain, compute VU & feed `mic_tx` / Mic Test.
         if let Some(inp) = active_input.as_mut() {
             let raw_read = pop_consumer(&mut inp.hw_in_rx, &mut hw_raw_scratch);
             if raw_read > 0 {
@@ -723,6 +913,15 @@ fn run_dsp_worker(
                     mic_test_buf[*cursor..*cursor + take].copy_from_slice(&block[..take]);
                     *cursor += take;
                     if *cursor >= mic_test_buf.len() {
+                        if let Some(out) = active_output.as_mut() {
+                            let queued =
+                                SPSC_RING_CAPACITY_SAMPLES.saturating_sub(out.voice_tx.slots());
+                            if queued < 1_920 {
+                                let pad = 1_920 - queued;
+                                let zeros = [0i16; 1_920];
+                                push_producer(&mut out.voice_tx, &zeros[..pad]);
+                            }
+                        }
                         mic_test_state = MicTestWorkerState::PlayingBack { cursor: 0 };
                         shared.set_mic_test_phase(MicTestPhase::PlayingBack {
                             remaining_ms: 3_000,
@@ -759,6 +958,27 @@ fn run_dsp_worker(
         } else if now.duration_since(next_tick) > Duration::from_millis(80) {
             next_tick = now;
         }
+    }
+}
+
+fn dispatch_tone_cmd(
+    cmd: ToneCommand,
+    active_output: &mut Option<ActiveOutputStream>,
+    pending_tone_cmd: &mut Option<ToneCommand>,
+    tone_hold_ticks: &mut u16,
+) {
+    let holds_playback = !matches!(cmd, ToneCommand::StopCallAlert | ToneCommand::StopAll);
+    if holds_playback {
+        *tone_hold_ticks = (*tone_hold_ticks).max(TONE_HOLD_GUARD_TICKS);
+    }
+    if let Some(out) = active_output.as_mut() {
+        if out.tone_cmd_tx.push(cmd).is_err() && holds_playback {
+            *pending_tone_cmd = Some(cmd);
+        }
+    } else if holds_playback {
+        *pending_tone_cmd = Some(cmd);
+    } else {
+        *pending_tone_cmd = None;
     }
 }
 
@@ -922,7 +1142,11 @@ fn open_input_stream(host: &Host, preferred: Option<&str>) -> Option<ActiveInput
     })
 }
 
-fn open_output_stream(host: &Host, preferred: Option<&str>) -> Option<ActiveOutputStream> {
+fn open_output_stream(
+    host: &Host,
+    preferred: Option<&str>,
+    initial_alert_gain_q1000: u16,
+) -> Option<ActiveOutputStream> {
     let device = find_output_device(host, preferred)?;
     let default_cfg = device.default_output_config().ok();
     let supported: Vec<SupportedStreamConfigRange> = device
@@ -934,32 +1158,35 @@ fn open_output_stream(host: &Host, preferred: Option<&str>) -> Option<ActiveOutp
     let channels = (stream_cfg.channels as usize).max(1);
     let out_rate_hz = stream_cfg.sample_rate.0;
 
-    let (voice_tx, mut voice_rx) = RingBuffer::new(SPSC_RING_CAPACITY_SAMPLES);
-    let (alert_tx, mut alert_rx) = RingBuffer::new(SPSC_RING_CAPACITY_SAMPLES);
+    let (mut voice_tx, voice_rx) = RingBuffer::new(SPSC_RING_CAPACITY_SAMPLES);
+    // Pre-seed 50 ms of silence before stream.play() so PipeWire's initial 2 x 1024-frame burst never underruns.
+    let preseed = [0i16; OUTPUT_PRESEED_SAMPLES];
+    push_producer(&mut voice_tx, &preseed);
+
+    let (tone_cmd_tx, tone_cmd_rx) = RingBuffer::new(TONE_CMD_RING_CAPACITY);
+    let tone_playing = Arc::new(AtomicBool::new(false));
+    let alert_gain_q1000 = Arc::new(AtomicU16::new(initial_alert_gain_q1000));
+
     let broken = Arc::new(AtomicBool::new(false));
     let broken_err = Arc::clone(&broken);
     let err_fn = move |_err| {
         broken_err.store(true, Ordering::Release);
     };
 
-    let mut resampler = LinearResampler::new(CANONICAL_SAMPLE_RATE_HZ, out_rate_hz);
-    let mut stage_48k = [0i16; 512];
-    let mut stage_len = 0usize;
+    let mut mixer = OutputMixerState::new(
+        out_rate_hz,
+        voice_rx,
+        tone_cmd_rx,
+        Arc::clone(&tone_playing),
+        Arc::clone(&alert_gain_q1000),
+        OUTPUT_STREAM_WARMUP_SAMPLES,
+    );
 
     let stream = match sample_format {
         SampleFormat::F32 => device.build_output_stream(
             &stream_cfg,
             move |out: &mut [f32], _| {
-                fill_output_slice_f32(
-                    out,
-                    channels,
-                    out_rate_hz,
-                    &mut voice_rx,
-                    &mut alert_rx,
-                    &mut resampler,
-                    &mut stage_48k,
-                    &mut stage_len,
-                );
+                fill_output_slice_f32(out, channels, &mut mixer);
             },
             err_fn,
             None,
@@ -967,16 +1194,7 @@ fn open_output_stream(host: &Host, preferred: Option<&str>) -> Option<ActiveOutp
         SampleFormat::I16 => device.build_output_stream(
             &stream_cfg,
             move |out: &mut [i16], _| {
-                fill_output_slice_i16(
-                    out,
-                    channels,
-                    out_rate_hz,
-                    &mut voice_rx,
-                    &mut alert_rx,
-                    &mut resampler,
-                    &mut stage_48k,
-                    &mut stage_len,
-                );
+                fill_output_slice_i16(out, channels, &mut mixer);
             },
             err_fn,
             None,
@@ -984,16 +1202,7 @@ fn open_output_stream(host: &Host, preferred: Option<&str>) -> Option<ActiveOutp
         SampleFormat::U16 => device.build_output_stream(
             &stream_cfg,
             move |out: &mut [u16], _| {
-                fill_output_slice_u16(
-                    out,
-                    channels,
-                    out_rate_hz,
-                    &mut voice_rx,
-                    &mut alert_rx,
-                    &mut resampler,
-                    &mut stage_48k,
-                    &mut stage_len,
-                );
+                fill_output_slice_u16(out, channels, &mut mixer);
             },
             err_fn,
             None,
@@ -1010,7 +1219,9 @@ fn open_output_stream(host: &Host, preferred: Option<&str>) -> Option<ActiveOutp
         _stream: stream,
         broken,
         voice_tx,
-        alert_tx,
+        tone_cmd_tx,
+        tone_playing,
+        alert_gain_q1000,
     })
 }
 
@@ -1135,99 +1346,13 @@ fn push_mono_u16(tx: &mut Producer<i16>, data: &[u16], channels: usize) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pull_mixed_mono_frames(
-    out_frames: &mut [i16],
-    out_rate_hz: u32,
-    voice_rx: &mut Consumer<i16>,
-    alert_rx: &mut Consumer<i16>,
-    resampler: &mut LinearResampler,
-    stage_48k: &mut [i16; 512],
-    stage_len: &mut usize,
-) {
-    if out_rate_hz == CANONICAL_SAMPLE_RATE_HZ {
-        let mut v_buf = [0i16; 256];
-        let mut a_buf = [0i16; 256];
-        let mut written = 0usize;
-        while written < out_frames.len() {
-            let chunk = (out_frames.len() - written).min(256);
-            let v_slice = &mut v_buf[..chunk];
-            let a_slice = &mut a_buf[..chunk];
-            let v_got = pop_consumer_zero_tail(voice_rx, v_slice);
-            let a_got = pop_consumer_zero_tail(alert_rx, a_slice);
-            if v_got == 0 && a_got == 0 {
-                out_frames[written..].fill(0);
-                break;
-            }
-            for i in 0..chunk {
-                out_frames[written + i] = v_slice[i].saturating_add(a_slice[i]);
-            }
-            written += chunk;
-        }
-        return;
-    }
-
-    let mut written = 0usize;
-    let mut v_tmp = [0i16; 512];
-    let mut a_tmp = [0i16; 512];
-    while written < out_frames.len() {
-        let space = stage_48k.len().saturating_sub(*stage_len);
-        if space > 0 {
-            let avail_max = voice_rx.slots().max(alert_rx.slots()).min(space);
-            if avail_max > 0 {
-                let _ = pop_consumer_zero_tail(voice_rx, &mut v_tmp[..avail_max]);
-                let _ = pop_consumer_zero_tail(alert_rx, &mut a_tmp[..avail_max]);
-                for i in 0..avail_max {
-                    stage_48k[*stage_len + i] = v_tmp[i].saturating_add(a_tmp[i]);
-                }
-                *stage_len += avail_max;
-            }
-        }
-
-        if *stage_len == 0 {
-            out_frames[written..].fill(0);
-            break;
-        }
-
-        let (consumed, produced) =
-            resampler.process(&stage_48k[..*stage_len], &mut out_frames[written..]);
-        if consumed > 0 && consumed <= *stage_len {
-            stage_48k.copy_within(consumed..*stage_len, 0);
-            *stage_len -= consumed;
-        }
-        written += produced;
-        if consumed == 0 && produced == 0 {
-            out_frames[written..].fill(0);
-            break;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fill_output_slice_f32(
-    out: &mut [f32],
-    channels: usize,
-    out_rate_hz: u32,
-    voice_rx: &mut Consumer<i16>,
-    alert_rx: &mut Consumer<i16>,
-    resampler: &mut LinearResampler,
-    stage_48k: &mut [i16; 512],
-    stage_len: &mut usize,
-) {
+fn fill_output_slice_f32(out: &mut [f32], channels: usize, mixer: &mut OutputMixerState) {
     let mut mono = [0i16; 256];
     let mut frame_off = 0usize;
     let total_frames = out.len() / channels;
     while frame_off < total_frames {
         let n = (total_frames - frame_off).min(mono.len());
-        pull_mixed_mono_frames(
-            &mut mono[..n],
-            out_rate_hz,
-            voice_rx,
-            alert_rx,
-            resampler,
-            stage_48k,
-            stage_len,
-        );
+        mixer.render_mono_frames(&mut mono[..n]);
         for (i, &sample) in mono.iter().enumerate().take(n) {
             let sample_f = (sample as f32) / 32768.0;
             let base = (frame_off + i) * channels;
@@ -1237,31 +1362,13 @@ fn fill_output_slice_f32(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fill_output_slice_i16(
-    out: &mut [i16],
-    channels: usize,
-    out_rate_hz: u32,
-    voice_rx: &mut Consumer<i16>,
-    alert_rx: &mut Consumer<i16>,
-    resampler: &mut LinearResampler,
-    stage_48k: &mut [i16; 512],
-    stage_len: &mut usize,
-) {
+fn fill_output_slice_i16(out: &mut [i16], channels: usize, mixer: &mut OutputMixerState) {
     let mut mono = [0i16; 256];
     let mut frame_off = 0usize;
     let total_frames = out.len() / channels;
     while frame_off < total_frames {
         let n = (total_frames - frame_off).min(mono.len());
-        pull_mixed_mono_frames(
-            &mut mono[..n],
-            out_rate_hz,
-            voice_rx,
-            alert_rx,
-            resampler,
-            stage_48k,
-            stage_len,
-        );
+        mixer.render_mono_frames(&mut mono[..n]);
         for (i, &s) in mono.iter().enumerate().take(n) {
             let base = (frame_off + i) * channels;
             out[base..base + channels].fill(s);
@@ -1270,31 +1377,13 @@ fn fill_output_slice_i16(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fill_output_slice_u16(
-    out: &mut [u16],
-    channels: usize,
-    out_rate_hz: u32,
-    voice_rx: &mut Consumer<i16>,
-    alert_rx: &mut Consumer<i16>,
-    resampler: &mut LinearResampler,
-    stage_48k: &mut [i16; 512],
-    stage_len: &mut usize,
-) {
+fn fill_output_slice_u16(out: &mut [u16], channels: usize, mixer: &mut OutputMixerState) {
     let mut mono = [0i16; 256];
     let mut frame_off = 0usize;
     let total_frames = out.len() / channels;
     while frame_off < total_frames {
         let n = (total_frames - frame_off).min(mono.len());
-        pull_mixed_mono_frames(
-            &mut mono[..n],
-            out_rate_hz,
-            voice_rx,
-            alert_rx,
-            resampler,
-            stage_48k,
-            stage_len,
-        );
+        mixer.render_mono_frames(&mut mono[..n]);
         for (i, &sample) in mono.iter().enumerate().take(n) {
             let u = ((sample as i32) + 32_768).clamp(0, 65_535) as u16;
             let base = (frame_off + i) * channels;
@@ -1329,14 +1418,6 @@ fn pop_consumer(rx: &mut Consumer<i16>, out: &mut [i16]) -> usize {
     0
 }
 
-fn pop_consumer_zero_tail(rx: &mut Consumer<i16>, out: &mut [i16]) -> usize {
-    let got = pop_consumer(rx, out);
-    if got < out.len() {
-        out[got..].fill(0);
-    }
-    got
-}
-
 fn drain_consumer(rx: &mut Consumer<i16>) {
     let avail = rx.slots();
     if avail > 0 {
@@ -1344,6 +1425,16 @@ fn drain_consumer(rx: &mut Consumer<i16>) {
             chunk.commit_all();
         }
     }
+}
+
+fn alert_gain_q1000_from_db(db: f32) -> u16 {
+    let clamped = if db.is_finite() {
+        db.clamp(-12.0, 6.0)
+    } else {
+        0.0
+    };
+    let linear = 10.0_f32.powf(clamped / 20.0);
+    (linear * 1_000.0).round().clamp(200.0, 2_000.0) as u16
 }
 
 fn db_to_gain_q8(db: f32, max_db: f32) -> u16 {
@@ -1410,5 +1501,103 @@ mod tests {
         assert_eq!(devs[1], "pulse");
         assert_eq!(devs[2], "default");
         assert_eq!(devs[3], "hw:CARD=USB,DEV=0");
+    }
+
+    #[test]
+    fn pipewire_1024_quantum_callbacks_play_tones_with_zero_dropouts_or_clicks() {
+        for out_rate_hz in [48_000_u32, 44_100_u32] {
+            let (mut voice_tx, voice_rx) = RingBuffer::new(SPSC_RING_CAPACITY_SAMPLES);
+            let preseed = [0i16; OUTPUT_PRESEED_SAMPLES];
+            push_producer(&mut voice_tx, &preseed);
+
+            let (mut tone_cmd_tx, tone_cmd_rx) = RingBuffer::new(TONE_CMD_RING_CAPACITY);
+            let tone_playing = Arc::new(AtomicBool::new(false));
+            let alert_gain_q1000 = Arc::new(AtomicU16::new(1_000));
+
+            let mut mixer = OutputMixerState::new(
+                out_rate_hz,
+                voice_rx,
+                tone_cmd_rx,
+                Arc::clone(&tone_playing),
+                Arc::clone(&alert_gain_q1000),
+                OUTPUT_STREAM_WARMUP_SAMPLES,
+            );
+
+            // 1. MinimalDroplet cold start under PipeWire 2 x 1024 startup burst + steady 1024 callbacks.
+            tone_cmd_tx
+                .push(ToneCommand::StartPreview(RingtonePresetId::MinimalDroplet))
+                .expect("queue preview");
+            let mut mono_stream = Vec::new();
+            let mut stereo_buf = vec![0.0_f32; 1024 * 2];
+            for cb in 0..45 {
+                fill_output_slice_f32(&mut stereo_buf, 2, &mut mixer);
+                if cb == 0 {
+                    // Simulate immediate second callback in PipeWire startup burst.
+                    fill_output_slice_f32(&mut stereo_buf, 2, &mut mixer);
+                    mono_stream.extend(stereo_buf.iter().step_by(2).copied());
+                    continue;
+                }
+                mono_stream.extend(stereo_buf.iter().step_by(2).copied());
+            }
+
+            // Check continuity and bounds across full stream (including stereo f32 callback output).
+            let mut prev = 0.0_f32;
+            let mut max_abs = 0.0_f32;
+            for (idx, &y) in mono_stream.iter().enumerate() {
+                assert!(y.is_finite() && y.abs() <= 1.0, "clipped at {idx}: {y}");
+                max_abs = max_abs.max(y.abs());
+                let step = (y - prev).abs();
+                assert!(
+                    step < 0.045,
+                    "click/discontinuity at rate={out_rate_hz} idx={idx}: step={step}"
+                );
+                prev = y;
+            }
+            assert!(max_abs > 0.04 && max_abs < 0.25);
+
+            // Verify zero mid-note dropouts during MinimalDroplet's first chime body (after warmup).
+            let first_nonzero = mono_stream
+                .iter()
+                .position(|&s| s.abs() > 0.003)
+                .expect("expected active chime samples");
+            let body_len = ((10_000_u64 * (out_rate_hz as u64)) / 48_000) as usize;
+            let active_body = &mono_stream[first_nonzero..first_nonzero + body_len];
+            for (w_idx, win) in active_body.as_chunks::<64>().0.iter().enumerate() {
+                let win_peak = win.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+                assert!(
+                    win_peak > 0.002,
+                    "detected zero-hole dropout in MinimalDroplet body at rate={out_rate_hz} win={w_idx}"
+                );
+            }
+
+            // 2. Active voice + simultaneous SpeakerTest + DTMF '5' on warm stream.
+            let voice_phase_step = 2.0 * std::f32::consts::PI * 220.0 / 48_000.0;
+            let mut voice_chunk = [0i16; 960];
+            for (i, s) in voice_chunk.iter_mut().enumerate() {
+                *s = ((i as f32 * voice_phase_step).sin() * 14_000.0) as i16;
+            }
+            tone_cmd_tx.push(ToneCommand::StartSpeakerTest).unwrap();
+            let mut mixed_mono = Vec::new();
+            for cb in 0..35 {
+                if voice_tx.slots() >= 960 {
+                    push_producer(&mut voice_tx, &voice_chunk);
+                }
+                if cb == 6 {
+                    tone_cmd_tx.push(ToneCommand::StartDtmf('5')).unwrap();
+                }
+                fill_output_slice_f32(&mut stereo_buf, 2, &mut mixer);
+                mixed_mono.extend(stereo_buf.iter().step_by(2).copied());
+            }
+            let mut prev_m = 0.0_f32;
+            for (idx, &y) in mixed_mono.iter().enumerate() {
+                assert!(y.is_finite() && y.abs() <= 1.0);
+                let step = (y - prev_m).abs();
+                assert!(
+                    step < 0.06,
+                    "voice+tone discontinuity at rate={out_rate_hz} idx={idx}: step={step}"
+                );
+                prev_m = y;
+            }
+        }
     }
 }
