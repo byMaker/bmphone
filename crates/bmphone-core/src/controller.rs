@@ -1,0 +1,1399 @@
+//! MODULE_CONTRACT: Multi-account `SipEngine` supervisor (`PhoneController`) implementing single-focus audio auto-Hold arbitration, DND call screening, Recents/Contacts synchronization, and redacted telemetry logging.
+//! INVARIANTS: Every enabled `AccountProfile` owns an isolated `SipEngine`; answering, dialing, or focusing a call automatically places any previously active call (on the same or another account) on `SIP Hold`; secrets are registered with `AppLogBuffer` before engine startup.
+//! SAFETY_AND_RT: Drains `EngineEvent` queues via non-blocking `try_recv_event`; cleans up all worker threads deterministically on `Shutdown` or `Drop`.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bmphone_audio::SingleFocusAudioHub;
+use bmphone_platform::{
+    AppLogBuffer, CredentialStore, IncomingCallNotification, LogLevel, NotificationAction,
+    NotificationBackend, TrayAction, TrayBackend, TrayState,
+};
+use bmphone_storage::{
+    AccountId, AccountProfile, AppPreferences, CallDirectionRecord, CallHistoryEntry,
+    CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, SipTransportKind, SrtpPolicy,
+    StorageManager,
+};
+use bmsip_core::dialog::{RegistrationState, UaConfig};
+use bmsip_core::sdp::{RtpCodec, SrtpMode};
+use bmsip_core::sip::{SipTransport, SipUri};
+use bmsip_engine::{EngineCommand, EngineConfig, EngineEvent, SipEngine, TlsConfig};
+use bmsip_media::DtmfDigit;
+
+use crate::error::CoreError;
+use crate::state::{
+    AccountRegistrationStatus, AccountRuntimeSummary, ActiveCallLine, AppStateSnapshot,
+    CallLinePhase, UiCommand,
+};
+use crate::uri_util::{extract_peer_identity, resolve_dial_target_uri};
+
+const MAX_CACHED_BLACK_BOXES: usize = 32;
+
+/// Platform & audio dependencies injected into [`PhoneController`].
+pub struct ControllerDeps {
+    pub storage: StorageManager,
+    pub credentials: Arc<dyn CredentialStore>,
+    pub logs: Arc<AppLogBuffer>,
+    pub audio_hub: Arc<SingleFocusAudioHub>,
+    pub tray: Arc<dyn TrayBackend>,
+    pub notifications: Arc<dyn NotificationBackend>,
+    pub bind_ip: IpAddr,
+}
+
+struct RunningAccount {
+    engine: SipEngine,
+    status: AccountRegistrationStatus,
+    local_sip_addr: SocketAddr,
+    pending_outbound: VecDeque<(Option<String>, String)>,
+}
+
+struct TrackedCall {
+    account_id: AccountId,
+    account_label: String,
+    call_id: String,
+    direction: CallDirectionRecord,
+    peer_display: Option<String>,
+    peer_target: String,
+    phase: CallLinePhase,
+    local_hold: bool,
+    remote_hold: bool,
+    started_at_epoch_ms: u64,
+    connected_at_epoch_ms: Option<u64>,
+    negotiated_codec: Option<String>,
+    srtp_active: bool,
+    locally_declined: bool,
+}
+
+/// Headless multi-account SIP softphone controller.
+pub struct PhoneController {
+    storage: StorageManager,
+    credentials: Arc<dyn CredentialStore>,
+    logs: Arc<AppLogBuffer>,
+    audio_hub: Arc<SingleFocusAudioHub>,
+    tray: Arc<dyn TrayBackend>,
+    notifications: Arc<dyn NotificationBackend>,
+    bind_ip: IpAddr,
+    accounts: Vec<AccountProfile>,
+    contacts: Vec<ContactEntry>,
+    recents: Vec<CallHistoryEntry>,
+    preferences: AppPreferences,
+    log_filter_level: LogLevel,
+    engines: HashMap<AccountId, RunningAccount>,
+    failed_accounts: HashMap<AccountId, AccountRegistrationStatus>,
+    calls: Vec<TrackedCall>,
+    focused_call: Option<(AccountId, String)>,
+    black_box_order: VecDeque<(AccountId, String)>,
+    black_boxes: HashMap<(AccountId, String), String>,
+    next_id_seq: u64,
+    should_quit: bool,
+}
+
+impl PhoneController {
+    /// Loads persisted state and starts `SipEngine` instances for all enabled accounts.
+    pub fn boot(deps: ControllerDeps) -> Result<Self, CoreError> {
+        let accounts = deps.storage.load_accounts()?;
+        let contacts = deps.storage.load_contacts()?;
+        let recents = deps.storage.load_recents()?;
+        let mut preferences = deps.storage.load_preferences()?;
+
+        if preferences.default_outbound_account.is_none() {
+            preferences.default_outbound_account = accounts
+                .iter()
+                .find(|a| a.enabled)
+                .or_else(|| accounts.first())
+                .map(|a| a.id.clone());
+        }
+
+        let mut controller = Self {
+            storage: deps.storage,
+            credentials: deps.credentials,
+            logs: deps.logs,
+            audio_hub: deps.audio_hub,
+            tray: deps.tray,
+            notifications: deps.notifications,
+            bind_ip: deps.bind_ip,
+            accounts,
+            contacts,
+            recents,
+            preferences,
+            log_filter_level: LogLevel::Info,
+            engines: HashMap::new(),
+            failed_accounts: HashMap::new(),
+            calls: Vec::new(),
+            focused_call: None,
+            black_box_order: VecDeque::new(),
+            black_boxes: HashMap::new(),
+            next_id_seq: 1,
+            should_quit: false,
+        };
+
+        let initial_accounts = controller.accounts.clone();
+        for profile in &initial_accounts {
+            if profile.enabled {
+                controller.start_account_engine(profile);
+            }
+        }
+        controller.sync_tray_state();
+        Ok(controller)
+    }
+
+    /// Convenience constructor binding to `0.0.0.0` for standard desktop networking.
+    pub fn default_bind_ip() -> IpAddr {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    }
+
+    pub fn should_quit(&self) -> bool {
+        self.should_quit
+    }
+
+    pub fn log_buffer(&self) -> &Arc<AppLogBuffer> {
+        &self.logs
+    }
+
+    pub fn audio_hub(&self) -> &Arc<SingleFocusAudioHub> {
+        &self.audio_hub
+    }
+
+    /// Returns the local bound SIP socket address for a running account (useful for P2P tests and diagnostics).
+    pub fn account_local_sip_addr(&self, account_id: &AccountId) -> Option<SocketAddr> {
+        self.engines.get(account_id).map(|r| r.local_sip_addr)
+    }
+
+    /// Non-blocking poll draining tray actions, notification actions, and all `SipEngine` event queues.
+    pub fn tick(&mut self) {
+        while let Some(action) = self.tray.poll_action() {
+            match action {
+                TrayAction::ShowWindow => {}
+                TrayAction::ToggleDoNotDisturb => {
+                    let next = !self.preferences.do_not_disturb;
+                    let _ = self.handle_command(UiCommand::SetDoNotDisturb { enabled: next });
+                }
+                TrayAction::SelectOutboundAccount(raw_id) => {
+                    if let Ok(id) = AccountId::new(raw_id) {
+                        let _ = self.handle_command(UiCommand::SetDefaultOutboundAccount {
+                            account_id: Some(id),
+                        });
+                    }
+                }
+                TrayAction::QuitApplication => {
+                    let _ = self.handle_command(UiCommand::Shutdown);
+                }
+            }
+        }
+
+        while let Some(n_act) = self.notifications.poll_action() {
+            match n_act {
+                NotificationAction::Answer {
+                    account_id,
+                    call_id,
+                } => {
+                    if let Ok(acc_id) = AccountId::new(account_id) {
+                        let _ = self.handle_command(UiCommand::Answer {
+                            account_id: acc_id,
+                            call_id,
+                        });
+                    }
+                }
+                NotificationAction::Decline {
+                    account_id,
+                    call_id,
+                } => {
+                    if let Ok(acc_id) = AccountId::new(account_id) {
+                        let _ = self.handle_command(UiCommand::Hangup {
+                            account_id: acc_id,
+                            call_id,
+                        });
+                    }
+                }
+                NotificationAction::FocusWindow => {}
+            }
+        }
+
+        let mut batch: Vec<(AccountId, EngineEvent)> = Vec::new();
+        for (acc_id, running) in &self.engines {
+            while let Some(ev) = running.engine.try_recv_event() {
+                batch.push((acc_id.clone(), ev));
+            }
+        }
+
+        let had_events = !batch.is_empty();
+        for (acc_id, event) in batch {
+            self.process_engine_event(&acc_id, event);
+        }
+
+        if had_events {
+            self.sync_tray_state();
+        }
+    }
+
+    /// Applies a typed [`UiCommand`] intent immediately without blocking UI rendering.
+    pub fn handle_command(&mut self, command: UiCommand) -> Result<Option<PathBuf>, CoreError> {
+        match command {
+            UiCommand::UpsertAccount { profile, password } => {
+                profile.validate()?;
+                if let Some(secret) = password {
+                    self.logs.register_secret_token(secret.expose_secret());
+                    self.credentials
+                        .set_sip_password(profile.id.as_str(), &secret)?;
+                }
+                self.accounts = self.storage.upsert_account(profile.clone())?;
+                if self.preferences.default_outbound_account.is_none() && profile.enabled {
+                    self.preferences.default_outbound_account = Some(profile.id.clone());
+                    self.storage.save_preferences(&self.preferences)?;
+                }
+                self.stop_account_engine(&profile.id);
+                self.failed_accounts.remove(&profile.id);
+                if profile.enabled {
+                    self.start_account_engine(&profile);
+                }
+                self.sync_tray_state();
+                Ok(None)
+            }
+            UiCommand::SetAccountEnabled {
+                account_id,
+                enabled,
+            } => {
+                let mut updated: Option<AccountProfile> = None;
+                for acc in &mut self.accounts {
+                    if acc.id == account_id {
+                        acc.enabled = enabled;
+                        updated = Some(acc.clone());
+                        break;
+                    }
+                }
+                let profile =
+                    updated.ok_or_else(|| CoreError::AccountNotFound(account_id.0.clone()))?;
+                self.storage.save_accounts(&self.accounts)?;
+                if enabled {
+                    self.stop_account_engine(&account_id);
+                    self.start_account_engine(&profile);
+                } else {
+                    self.hangup_all_on_account(&account_id);
+                    self.stop_account_engine(&account_id);
+                    self.failed_accounts.remove(&account_id);
+                }
+                self.sync_tray_state();
+                Ok(None)
+            }
+            UiCommand::RemoveAccount { account_id } => {
+                self.hangup_all_on_account(&account_id);
+                self.stop_account_engine(&account_id);
+                self.failed_accounts.remove(&account_id);
+                let _ = self.credentials.delete_sip_password(account_id.as_str());
+                self.accounts = self.storage.remove_account(&account_id)?;
+                if self.preferences.default_outbound_account.as_ref() == Some(&account_id) {
+                    self.preferences.default_outbound_account = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.enabled)
+                        .map(|a| a.id.clone());
+                    self.storage.save_preferences(&self.preferences)?;
+                }
+                self.sync_tray_state();
+                Ok(None)
+            }
+            UiCommand::SetDefaultOutboundAccount { account_id } => {
+                if let Some(ref id) = account_id {
+                    if !self.accounts.iter().any(|a| &a.id == id) {
+                        return Err(CoreError::AccountNotFound(id.0.clone()));
+                    }
+                }
+                self.preferences.default_outbound_account = account_id;
+                self.storage.save_preferences(&self.preferences)?;
+                self.sync_tray_state();
+                Ok(None)
+            }
+            UiCommand::UpsertContact { contact } => {
+                self.contacts = self.storage.upsert_contact(contact)?;
+                Ok(None)
+            }
+            UiCommand::DeleteContact { contact_id } => {
+                self.contacts = self.storage.delete_contact(&contact_id)?;
+                Ok(None)
+            }
+            UiCommand::SaveRecentToContacts {
+                recent_id,
+                display_name,
+            } => {
+                let recent = self
+                    .recents
+                    .iter()
+                    .find(|r| r.id == recent_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!("recent entry '{recent_id}' not found"))
+                    })?;
+                let contact_id = ContactId::new(format!("contact-{}", self.next_unique_token()))?;
+                let draft = recent.to_contact_draft(contact_id, display_name, now_epoch_ms());
+                self.contacts = self.storage.upsert_contact(draft)?;
+                Ok(None)
+            }
+            UiCommand::ClearRecents => {
+                self.storage.clear_recents()?;
+                self.recents.clear();
+                Ok(None)
+            }
+            UiCommand::Dial { account_id, target } => {
+                let chosen_id = account_id
+                    .or_else(|| self.preferences.default_outbound_account.clone())
+                    .or_else(|| {
+                        self.accounts
+                            .iter()
+                            .find(|a| a.enabled)
+                            .map(|a| a.id.clone())
+                    })
+                    .ok_or_else(|| {
+                        CoreError::Validation("no enabled SIP account available".to_string())
+                    })?;
+
+                let profile = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == chosen_id)
+                    .cloned()
+                    .ok_or_else(|| CoreError::AccountNotFound(chosen_id.0.clone()))?;
+
+                let (target_uri, canonical_target) = resolve_dial_target_uri(&target, &profile)?;
+                let matched_display = self
+                    .contacts
+                    .iter()
+                    .find(|c| {
+                        c.target.eq_ignore_ascii_case(&canonical_target)
+                            || c.target.eq_ignore_ascii_case(target.trim())
+                    })
+                    .map(|c| c.display_name.clone());
+
+                // Place any existing active call on Hold BEFORE starting the new outbound call.
+                self.hold_all_except(None);
+
+                let running = self
+                    .engines
+                    .get_mut(&chosen_id)
+                    .ok_or_else(|| CoreError::AccountNotFound(chosen_id.0.clone()))?;
+                running.engine.send_command(EngineCommand::Dial {
+                    target_uri: target_uri.clone(),
+                })?;
+                running
+                    .pending_outbound
+                    .push_back((matched_display, canonical_target.clone()));
+
+                self.logs.push(
+                    LogLevel::Info,
+                    "SIP",
+                    format!("Dialing {canonical_target} via '{}'", profile.label),
+                );
+                Ok(None)
+            }
+            UiCommand::Answer {
+                account_id,
+                call_id,
+            } => {
+                if !self
+                    .calls
+                    .iter()
+                    .any(|c| c.account_id == account_id && c.call_id == call_id)
+                {
+                    return Err(CoreError::CallNotFound(call_id));
+                }
+                self.hold_all_except(Some((&account_id, &call_id)));
+                if let Some(running) = self.engines.get(&account_id) {
+                    running.engine.send_command(EngineCommand::Answer {
+                        call_id: call_id.clone(),
+                    })?;
+                    let _ = running.engine.send_command(EngineCommand::SetActiveCall {
+                        call_id: call_id.clone(),
+                    });
+                }
+                self.notifications
+                    .dismiss_incoming_call(account_id.as_str(), &call_id);
+                self.grant_audio_focus(&account_id, &call_id);
+                Ok(None)
+            }
+            UiCommand::Hangup {
+                account_id,
+                call_id,
+            } => {
+                if let Some(call) = self
+                    .calls
+                    .iter_mut()
+                    .find(|c| c.account_id == account_id && c.call_id == call_id)
+                {
+                    if call.direction == CallDirectionRecord::Inbound
+                        && call.connected_at_epoch_ms.is_none()
+                    {
+                        call.locally_declined = true;
+                    }
+                }
+                self.notifications
+                    .dismiss_incoming_call(account_id.as_str(), &call_id);
+                if let Some(running) = self.engines.get(&account_id) {
+                    running.engine.send_command(EngineCommand::Hangup {
+                        call_id: call_id.clone(),
+                    })?;
+                }
+                Ok(None)
+            }
+            UiCommand::FocusCall {
+                account_id,
+                call_id,
+            } => {
+                let was_locally_held = self
+                    .calls
+                    .iter()
+                    .find(|c| c.account_id == account_id && c.call_id == call_id)
+                    .map(|c| c.local_hold)
+                    .ok_or_else(|| CoreError::CallNotFound(call_id.clone()))?;
+
+                self.hold_all_except(Some((&account_id, &call_id)));
+
+                if let Some(running) = self.engines.get(&account_id) {
+                    if was_locally_held {
+                        running.engine.send_command(EngineCommand::ResumeCall {
+                            call_id: call_id.clone(),
+                        })?;
+                    }
+                    let _ = running.engine.send_command(EngineCommand::SetActiveCall {
+                        call_id: call_id.clone(),
+                    });
+                }
+                if let Some(call) = self
+                    .calls
+                    .iter_mut()
+                    .find(|c| c.account_id == account_id && c.call_id == call_id)
+                {
+                    call.local_hold = false;
+                    call.phase = if call.remote_hold {
+                        CallLinePhase::OnHold {
+                            local_hold: false,
+                            remote_hold: true,
+                        }
+                    } else if call.connected_at_epoch_ms.is_some() {
+                        CallLinePhase::Active
+                    } else {
+                        call.phase.clone()
+                    };
+                }
+                self.grant_audio_focus(&account_id, &call_id);
+                Ok(None)
+            }
+            UiCommand::SetHold {
+                account_id,
+                call_id,
+                hold,
+            } => {
+                if hold {
+                    let running = self
+                        .engines
+                        .get(&account_id)
+                        .ok_or_else(|| CoreError::AccountNotFound(account_id.0.clone()))?;
+                    running.engine.send_command(EngineCommand::Hold {
+                        call_id: call_id.clone(),
+                    })?;
+                    if let Some(call) = self
+                        .calls
+                        .iter_mut()
+                        .find(|c| c.account_id == account_id && c.call_id == call_id)
+                    {
+                        call.local_hold = true;
+                        call.phase = CallLinePhase::OnHold {
+                            local_hold: true,
+                            remote_hold: call.remote_hold,
+                        };
+                    }
+                    self.audio_hub
+                        .release_focus_if_matches(account_id.as_str(), &call_id);
+                    if self
+                        .focused_call
+                        .as_ref()
+                        .is_some_and(|(a, c)| a == &account_id && c == &call_id)
+                    {
+                        self.focused_call = None;
+                    }
+                    Ok(None)
+                } else {
+                    self.handle_command(UiCommand::FocusCall {
+                        account_id,
+                        call_id,
+                    })
+                }
+            }
+            UiCommand::SetMuted { muted } => {
+                self.audio_hub.set_muted(muted);
+                Ok(None)
+            }
+            UiCommand::SendDtmf {
+                account_id,
+                call_id,
+                digit,
+            } => {
+                let parsed = DtmfDigit::from_char(digit)
+                    .map_err(|e| CoreError::Validation(e.to_string()))?;
+                let running = self
+                    .engines
+                    .get(&account_id)
+                    .ok_or_else(|| CoreError::AccountNotFound(account_id.0.clone()))?;
+                running.engine.send_command(EngineCommand::SendDtmf {
+                    call_id,
+                    digit: parsed,
+                })?;
+                Ok(None)
+            }
+            UiCommand::BlindTransfer {
+                account_id,
+                call_id,
+                target,
+            } => {
+                let profile = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == account_id)
+                    .ok_or_else(|| CoreError::AccountNotFound(account_id.0.clone()))?;
+                let (target_uri, _) = resolve_dial_target_uri(&target, profile)?;
+                let running = self
+                    .engines
+                    .get(&account_id)
+                    .ok_or_else(|| CoreError::AccountNotFound(account_id.0.clone()))?;
+                running.engine.send_command(EngineCommand::Transfer {
+                    call_id,
+                    target_uri,
+                })?;
+                Ok(None)
+            }
+            UiCommand::AttendedTransfer {
+                account_id,
+                call_id,
+                target_call_id,
+            } => {
+                let running = self
+                    .engines
+                    .get(&account_id)
+                    .ok_or_else(|| CoreError::AccountNotFound(account_id.0.clone()))?;
+                running
+                    .engine
+                    .send_command(EngineCommand::AttendedTransfer {
+                        call_id,
+                        target_call_id,
+                    })?;
+                Ok(None)
+            }
+            UiCommand::ExportCallBlackBox {
+                account_id,
+                call_id,
+            } => {
+                if let Some(json) = self
+                    .black_boxes
+                    .get(&(account_id.clone(), call_id.clone()))
+                    .cloned()
+                {
+                    let saved =
+                        self.storage
+                            .save_black_box_trace(&call_id, now_epoch_ms(), &json)?;
+                    self.logs.push(
+                        LogLevel::Info,
+                        "DIAG",
+                        format!("Saved Black-Box JSON to {}", saved.display()),
+                    );
+                    return Ok(Some(saved));
+                }
+                if let Some(running) = self.engines.get(&account_id) {
+                    running
+                        .engine
+                        .send_command(EngineCommand::ExportTelemetry {
+                            call_id: Some(call_id),
+                        })?;
+                }
+                Ok(None)
+            }
+            UiCommand::UpdatePreferences { preferences } => {
+                self.preferences = preferences;
+                self.storage.save_preferences(&self.preferences)?;
+                self.sync_tray_state();
+                Ok(None)
+            }
+            UiCommand::SetVisualizerStyle { style } => {
+                self.preferences.audio.visualizer.style = style;
+                self.storage.save_preferences(&self.preferences)?;
+                Ok(None)
+            }
+            UiCommand::SetDoNotDisturb { enabled } => {
+                self.preferences.do_not_disturb = enabled;
+                self.storage.save_preferences(&self.preferences)?;
+                self.sync_tray_state();
+                self.logs.push(
+                    LogLevel::Info,
+                    "APP",
+                    format!(
+                        "Do Not Disturb {}",
+                        if enabled { "enabled" } else { "disabled" }
+                    ),
+                );
+                Ok(None)
+            }
+            UiCommand::SetLogFilterLevel { level } => {
+                self.log_filter_level = level;
+                Ok(None)
+            }
+            UiCommand::ClearLogs => {
+                self.logs.clear();
+                Ok(None)
+            }
+            UiCommand::Shutdown => {
+                self.shutdown_all_engines();
+                self.should_quit = true;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Produces an immutable [`AppStateSnapshot`] for UI rendering or test inspection.
+    pub fn snapshot(&self) -> AppStateSnapshot {
+        let mut account_summaries = Vec::with_capacity(self.accounts.len());
+        let mut online_count = 0usize;
+
+        for profile in &self.accounts {
+            let (status, local_sip_addr) = if !profile.enabled {
+                (AccountRegistrationStatus::Disabled, None)
+            } else if let Some(running) = self.engines.get(&profile.id) {
+                (running.status.clone(), Some(running.local_sip_addr))
+            } else if let Some(failed) = self.failed_accounts.get(&profile.id) {
+                (failed.clone(), None)
+            } else {
+                (AccountRegistrationStatus::Disabled, None)
+            };
+
+            if status.is_online() {
+                online_count += 1;
+            }
+            let is_default_outbound =
+                self.preferences.default_outbound_account.as_ref() == Some(&profile.id);
+            account_summaries.push(AccountRuntimeSummary {
+                profile: profile.clone(),
+                status,
+                local_sip_addr,
+                is_default_outbound,
+            });
+        }
+
+        let active_calls = self
+            .calls
+            .iter()
+            .map(|c| {
+                let has_audio_focus = self
+                    .focused_call
+                    .as_ref()
+                    .is_some_and(|(acc, cid)| acc == &c.account_id && cid == &c.call_id);
+                ActiveCallLine {
+                    account_id: c.account_id.clone(),
+                    account_label: c.account_label.clone(),
+                    call_id: c.call_id.clone(),
+                    direction: c.direction,
+                    peer_display: c.peer_display.clone(),
+                    peer_target: c.peer_target.clone(),
+                    phase: c.phase.clone(),
+                    started_at_epoch_ms: c.started_at_epoch_ms,
+                    connected_at_epoch_ms: c.connected_at_epoch_ms,
+                    negotiated_codec: c.negotiated_codec.clone(),
+                    srtp_active: c.srtp_active,
+                    has_audio_focus,
+                }
+            })
+            .collect();
+
+        AppStateSnapshot {
+            accounts: account_summaries,
+            default_outbound_account: self.preferences.default_outbound_account.clone(),
+            online_account_count: online_count,
+            contacts: self.contacts.clone(),
+            recents: self.recents.clone(),
+            active_calls,
+            focused_call: self.focused_call.clone(),
+            muted: self.audio_hub.is_muted(),
+            preferences: self.preferences.clone(),
+            voice_vis: self.audio_hub.voice_telemetry(),
+            logs: self.logs.snapshot(self.log_filter_level),
+            tray_available: self.tray.is_available(),
+        }
+    }
+
+    fn start_account_engine(&mut self, profile: &AccountProfile) {
+        if let Err(err) = profile.validate() {
+            let reason = err.to_string();
+            self.logs.push(
+                LogLevel::Error,
+                "REG",
+                format!("Account '{}' invalid: {reason}", profile.label),
+            );
+            self.failed_accounts.insert(
+                profile.id.clone(),
+                AccountRegistrationStatus::Failed {
+                    status_code: None,
+                    reason,
+                },
+            );
+            return;
+        }
+
+        let password = match self.credentials.get_sip_password(profile.id.as_str()) {
+            Ok(Some(secret)) => {
+                self.logs.register_secret_token(secret.expose_secret());
+                secret.expose_secret().to_string()
+            }
+            Ok(None) => String::new(),
+            Err(err) => {
+                self.logs.push(
+                    LogLevel::Warn,
+                    "KEYRING",
+                    format!("Could not read password for '{}': {err}", profile.label),
+                );
+                String::new()
+            }
+        };
+
+        let registrar_addr = match resolve_registrar_addr(
+            &profile.registrar_host,
+            profile.registrar_port,
+            self.bind_ip,
+        ) {
+            Ok(addr) => addr,
+            Err(err) => {
+                let reason = err.to_string();
+                self.logs.push(
+                    LogLevel::Error,
+                    "NET",
+                    format!("Account '{}' DNS error: {reason}", profile.label),
+                );
+                self.failed_accounts.insert(
+                    profile.id.clone(),
+                    AccountRegistrationStatus::Failed {
+                        status_code: None,
+                        reason,
+                    },
+                );
+                return;
+            }
+        };
+
+        let registrar_uri = SipUri::new(profile.domain.clone()).with_port(profile.registrar_port);
+
+        let sip_transport = match profile.transport {
+            SipTransportKind::Udp => SipTransport::Udp,
+            SipTransportKind::Tcp => SipTransport::Tcp,
+            SipTransportKind::Tls => SipTransport::Tls,
+        };
+
+        let mut ua_config = UaConfig::new(
+            profile.username.clone(),
+            password,
+            profile.domain.clone(),
+            registrar_uri,
+            self.bind_ip.to_string(),
+            0,
+        )
+        .with_transport(sip_transport);
+        ua_config.display_name = profile.display_name.clone();
+        ua_config.expires_secs = profile.expires_secs;
+        ua_config.srtp_mode = match profile.srtp_policy {
+            SrtpPolicy::Disabled => SrtpMode::Disabled,
+            SrtpPolicy::SdesOptional => SrtpMode::SdesOptional,
+            SrtpPolicy::SdesRequired => SrtpMode::SdesRequired,
+        };
+        ua_config.allow_insecure_cleartext_sdes = profile.allow_lab_cleartext_sdes;
+        ua_config.supported_codecs = build_codec_list(&profile.preferred_codecs);
+
+        let mut tls_config = TlsConfig::new();
+        tls_config.accept_invalid_certs = profile.tls_accept_invalid_certs;
+        tls_config.server_name = profile.tls_server_name.clone();
+        tls_config.ca_cert_pem = profile.tls_ca_cert_pem.clone();
+
+        let engine_cfg = EngineConfig::new(ua_config, registrar_addr, self.bind_ip, 0)
+            .with_tls_config(tls_config);
+        let audio_bridge = self.audio_hub.create_engine_bridge(profile.id.as_str());
+
+        match SipEngine::spawn(engine_cfg, audio_bridge) {
+            Ok(engine) => {
+                let local_addr = engine.local_sip_addr();
+                let initial_status = if profile.expires_secs > 0 {
+                    let _ = engine.send_command(EngineCommand::Register);
+                    AccountRegistrationStatus::Registering
+                } else {
+                    AccountRegistrationStatus::Registered { expires_secs: 0 }
+                };
+                self.logs.push(
+                    LogLevel::Info,
+                    "SIP",
+                    format!(
+                        "Started '{}' ({}) bound at {local_addr}",
+                        profile.label,
+                        profile.transport.label()
+                    ),
+                );
+                self.failed_accounts.remove(&profile.id);
+                self.engines.insert(
+                    profile.id.clone(),
+                    RunningAccount {
+                        engine,
+                        status: initial_status,
+                        local_sip_addr: local_addr,
+                        pending_outbound: VecDeque::new(),
+                    },
+                );
+            }
+            Err(err) => {
+                let reason = err.to_string();
+                self.logs.push(
+                    LogLevel::Error,
+                    "SIP",
+                    format!("Failed to start '{}': {reason}", profile.label),
+                );
+                self.failed_accounts.insert(
+                    profile.id.clone(),
+                    AccountRegistrationStatus::Failed {
+                        status_code: None,
+                        reason,
+                    },
+                );
+            }
+        }
+    }
+
+    fn stop_account_engine(&mut self, account_id: &AccountId) {
+        if let Some(running) = self.engines.remove(account_id) {
+            let _ = running.engine.send_command(EngineCommand::Unregister);
+            let _ = running.engine.shutdown();
+        }
+    }
+
+    fn hangup_all_on_account(&mut self, account_id: &AccountId) {
+        let call_ids: Vec<String> = self
+            .calls
+            .iter()
+            .filter(|c| &c.account_id == account_id)
+            .map(|c| c.call_id.clone())
+            .collect();
+        if let Some(running) = self.engines.get(account_id) {
+            for cid in &call_ids {
+                let _ = running.engine.send_command(EngineCommand::Hangup {
+                    call_id: cid.clone(),
+                });
+            }
+        }
+        for cid in &call_ids {
+            self.notifications
+                .dismiss_incoming_call(account_id.as_str(), cid);
+            self.audio_hub
+                .release_focus_if_matches(account_id.as_str(), cid);
+        }
+        self.calls.retain(|c| &c.account_id != account_id);
+        if self
+            .focused_call
+            .as_ref()
+            .is_some_and(|(a, _)| a == account_id)
+        {
+            self.focused_call = None;
+        }
+    }
+
+    /// Places every non-held active/early-media call except `keep` onto SIP `Hold`.
+    fn hold_all_except(&mut self, keep: Option<(&AccountId, &str)>) {
+        let mut to_hold: Vec<(AccountId, String)> = Vec::new();
+        for call in &mut self.calls {
+            let is_keep = keep.is_some_and(|(ka, kc)| &call.account_id == ka && call.call_id == kc);
+            if is_keep || call.local_hold {
+                continue;
+            }
+            if matches!(
+                call.phase,
+                CallLinePhase::Active
+                    | CallLinePhase::EarlyMedia
+                    | CallLinePhase::OnHold {
+                        local_hold: false,
+                        ..
+                    }
+            ) {
+                call.local_hold = true;
+                call.phase = CallLinePhase::OnHold {
+                    local_hold: true,
+                    remote_hold: call.remote_hold,
+                };
+                to_hold.push((call.account_id.clone(), call.call_id.clone()));
+            }
+        }
+
+        for (acc_id, cid) in to_hold {
+            if let Some(running) = self.engines.get(&acc_id) {
+                let _ = running.engine.send_command(EngineCommand::Hold {
+                    call_id: cid.clone(),
+                });
+            }
+            self.audio_hub
+                .release_focus_if_matches(acc_id.as_str(), &cid);
+            self.logs.push(
+                LogLevel::Info,
+                "CALL",
+                format!("Auto-placed call {cid} on Hold for single-focus audio arbitration"),
+            );
+        }
+    }
+
+    fn grant_audio_focus(&mut self, account_id: &AccountId, call_id: &str) {
+        self.focused_call = Some((account_id.clone(), call_id.to_string()));
+        self.audio_hub.acquire_focus(account_id.as_str(), call_id);
+    }
+
+    fn process_engine_event(&mut self, account_id: &AccountId, event: EngineEvent) {
+        let account_label = self
+            .accounts
+            .iter()
+            .find(|a| &a.id == account_id)
+            .map(|a| a.label.clone())
+            .unwrap_or_else(|| account_id.0.clone());
+        let srtp_configured = self
+            .accounts
+            .iter()
+            .find(|a| &a.id == account_id)
+            .is_some_and(|a| a.srtp_policy != SrtpPolicy::Disabled);
+
+        match event {
+            EngineEvent::RegistrationChanged(reg) => {
+                let mapped = match reg {
+                    RegistrationState::Unregistered => AccountRegistrationStatus::Disabled,
+                    RegistrationState::Registering => AccountRegistrationStatus::Registering,
+                    RegistrationState::Registered { expires_secs, .. } => {
+                        self.logs.push(
+                            LogLevel::Info,
+                            "REG",
+                            format!("'{account_label}' registered ({expires_secs}s)"),
+                        );
+                        AccountRegistrationStatus::Registered { expires_secs }
+                    }
+                    RegistrationState::Unregistering => AccountRegistrationStatus::Unregistering,
+                    RegistrationState::Failed {
+                        status_code,
+                        reason,
+                    } => {
+                        self.logs.push(
+                            LogLevel::Warn,
+                            "REG",
+                            format!(
+                                "'{account_label}' registration failed ({:?}): {reason}",
+                                status_code
+                            ),
+                        );
+                        AccountRegistrationStatus::Failed {
+                            status_code,
+                            reason,
+                        }
+                    }
+                };
+                if let Some(running) = self.engines.get_mut(account_id) {
+                    running.status = mapped;
+                }
+            }
+            EngineEvent::OutboundCallStarted { call_id } => {
+                let (peer_display, peer_target) = self
+                    .engines
+                    .get_mut(account_id)
+                    .and_then(|r| r.pending_outbound.pop_front())
+                    .unwrap_or_else(|| (None, call_id.clone()));
+
+                self.calls.push(TrackedCall {
+                    account_id: account_id.clone(),
+                    account_label,
+                    call_id: call_id.clone(),
+                    direction: CallDirectionRecord::Outbound,
+                    peer_display,
+                    peer_target,
+                    phase: CallLinePhase::Dialing,
+                    local_hold: false,
+                    remote_hold: false,
+                    started_at_epoch_ms: now_epoch_ms(),
+                    connected_at_epoch_ms: None,
+                    negotiated_codec: None,
+                    srtp_active: srtp_configured,
+                    locally_declined: false,
+                });
+                self.grant_audio_focus(account_id, &call_id);
+            }
+            EngineEvent::IncomingCall {
+                call_id,
+                from,
+                to: _,
+            } => {
+                let (peer_display, peer_target) = extract_peer_identity(&from, &self.contacts);
+                let now_ms = now_epoch_ms();
+
+                if self.preferences.do_not_disturb {
+                    if let Some(running) = self.engines.get(account_id) {
+                        let _ = running.engine.send_command(EngineCommand::Hangup {
+                            call_id: call_id.clone(),
+                        });
+                    }
+                    let entry = CallHistoryEntry {
+                        id: format!("rec-{}", self.next_unique_token()),
+                        account_id: account_id.clone(),
+                        peer_display,
+                        peer_target: peer_target.clone(),
+                        direction: CallDirectionRecord::Inbound,
+                        outcome: CallOutcomeRecord::Declined,
+                        started_at_epoch_ms: now_ms,
+                        duration_secs: 0,
+                        negotiated_codec: None,
+                        srtp_active: false,
+                    };
+                    if let Ok(updated) = self.storage.record_recent(entry) {
+                        self.recents = updated;
+                    }
+                    self.logs.push(
+                        LogLevel::Info,
+                        "CALL",
+                        format!("DND active: declined incoming call from {peer_target}"),
+                    );
+                    return;
+                }
+
+                if let Some(running) = self.engines.get(account_id) {
+                    let _ = running.engine.send_command(EngineCommand::Ring {
+                        call_id: call_id.clone(),
+                    });
+                }
+
+                let caller_banner = peer_display.clone().unwrap_or_else(|| peer_target.clone());
+                self.notifications
+                    .show_incoming_call(&IncomingCallNotification {
+                        account_id: account_id.0.clone(),
+                        account_label: account_label.clone(),
+                        call_id: call_id.clone(),
+                        caller_display: caller_banner,
+                        caller_uri: peer_target.clone(),
+                    });
+
+                self.logs.push(
+                    LogLevel::Info,
+                    "CALL",
+                    format!("Incoming call from {peer_target} on '{account_label}'"),
+                );
+
+                self.calls.push(TrackedCall {
+                    account_id: account_id.clone(),
+                    account_label,
+                    call_id,
+                    direction: CallDirectionRecord::Inbound,
+                    peer_display,
+                    peer_target,
+                    phase: CallLinePhase::Incoming,
+                    local_hold: false,
+                    remote_hold: false,
+                    started_at_epoch_ms: now_ms,
+                    connected_at_epoch_ms: None,
+                    negotiated_codec: None,
+                    srtp_active: srtp_configured,
+                    locally_declined: false,
+                });
+            }
+            EngineEvent::CallRinging {
+                call_id,
+                status_code: _,
+            } => {
+                if let Some(call) = self
+                    .calls
+                    .iter_mut()
+                    .find(|c| &c.account_id == account_id && c.call_id == call_id)
+                {
+                    if call.phase == CallLinePhase::Dialing {
+                        call.phase = CallLinePhase::Ringing;
+                    }
+                }
+            }
+            EngineEvent::EarlyMediaStarted {
+                call_id,
+                codec,
+                remote_rtp: _,
+            } => {
+                if let Some(call) = self
+                    .calls
+                    .iter_mut()
+                    .find(|c| &c.account_id == account_id && c.call_id == call_id)
+                {
+                    call.phase = CallLinePhase::EarlyMedia;
+                    call.negotiated_codec = Some(codec);
+                }
+            }
+            EngineEvent::CallEstablished {
+                call_id,
+                codec,
+                remote_rtp,
+            } => {
+                self.notifications
+                    .dismiss_incoming_call(account_id.as_str(), &call_id);
+                let mut claim_focus = false;
+                if let Some(call) = self
+                    .calls
+                    .iter_mut()
+                    .find(|c| &c.account_id == account_id && c.call_id == call_id)
+                {
+                    call.connected_at_epoch_ms = Some(now_epoch_ms());
+                    call.negotiated_codec = Some(codec.clone());
+                    if !call.local_hold {
+                        call.phase = CallLinePhase::Active;
+                        claim_focus = self.focused_call.is_none()
+                            || self
+                                .focused_call
+                                .as_ref()
+                                .is_some_and(|(a, c)| a == account_id && c == &call_id);
+                    }
+                }
+                if claim_focus {
+                    self.grant_audio_focus(account_id, &call_id);
+                }
+                self.logs.push(
+                    LogLevel::Info,
+                    "RTP",
+                    format!("Call {call_id} established ({codec}, peer={remote_rtp})"),
+                );
+            }
+            EngineEvent::CallHoldChanged {
+                call_id,
+                local_hold,
+                remote_hold,
+            } => {
+                if let Some(call) = self
+                    .calls
+                    .iter_mut()
+                    .find(|c| &c.account_id == account_id && c.call_id == call_id)
+                {
+                    call.local_hold = local_hold;
+                    call.remote_hold = remote_hold;
+                    call.phase = if local_hold || remote_hold {
+                        CallLinePhase::OnHold {
+                            local_hold,
+                            remote_hold,
+                        }
+                    } else {
+                        CallLinePhase::Active
+                    };
+                }
+                if local_hold {
+                    self.audio_hub
+                        .release_focus_if_matches(account_id.as_str(), &call_id);
+                }
+            }
+            EngineEvent::CallTerminated {
+                call_id,
+                status_code,
+                reason,
+                black_box_json,
+            } => {
+                self.notifications
+                    .dismiss_incoming_call(account_id.as_str(), &call_id);
+                self.audio_hub
+                    .release_focus_if_matches(account_id.as_str(), &call_id);
+                if self
+                    .focused_call
+                    .as_ref()
+                    .is_some_and(|(a, c)| a == account_id && c == &call_id)
+                {
+                    self.focused_call = None;
+                }
+
+                if !black_box_json.is_empty() {
+                    self.cache_black_box(account_id.clone(), call_id.clone(), black_box_json);
+                }
+
+                if let Some(pos) = self
+                    .calls
+                    .iter()
+                    .position(|c| &c.account_id == account_id && c.call_id == call_id)
+                {
+                    let finished = self.calls.remove(pos);
+                    let now_ms = now_epoch_ms();
+                    let duration_secs = finished
+                        .connected_at_epoch_ms
+                        .map(|conn| (now_ms.saturating_sub(conn) / 1_000) as u32)
+                        .unwrap_or(0);
+
+                    let outcome = if finished.connected_at_epoch_ms.is_some() {
+                        CallOutcomeRecord::Answered
+                    } else if finished.direction == CallDirectionRecord::Inbound {
+                        if finished.locally_declined {
+                            CallOutcomeRecord::Declined
+                        } else {
+                            let caller = finished
+                                .peer_display
+                                .clone()
+                                .unwrap_or_else(|| finished.peer_target.clone());
+                            self.notifications
+                                .notify_missed_call(&caller, &finished.account_label);
+                            CallOutcomeRecord::Missed
+                        }
+                    } else {
+                        CallOutcomeRecord::Failed {
+                            status_code,
+                            reason: reason.clone(),
+                        }
+                    };
+
+                    let entry = CallHistoryEntry {
+                        id: format!("rec-{}", self.next_unique_token()),
+                        account_id: finished.account_id,
+                        peer_display: finished.peer_display,
+                        peer_target: finished.peer_target.clone(),
+                        direction: finished.direction,
+                        outcome,
+                        started_at_epoch_ms: finished.started_at_epoch_ms,
+                        duration_secs,
+                        negotiated_codec: finished.negotiated_codec,
+                        srtp_active: finished.srtp_active,
+                    };
+                    if let Ok(updated) = self.storage.record_recent(entry) {
+                        self.recents = updated;
+                    }
+                    self.logs.push(
+                        LogLevel::Info,
+                        "SIP",
+                        format!(
+                            "Call with {} ended ({reason}, {duration_secs}s)",
+                            finished.peer_target
+                        ),
+                    );
+                }
+            }
+            EngineEvent::TelemetryExported { call_id, json } => {
+                let cid = call_id.unwrap_or_else(|| "snapshot".to_string());
+                self.cache_black_box(account_id.clone(), cid.clone(), json.clone());
+                let _ = self
+                    .storage
+                    .save_black_box_trace(&cid, now_epoch_ms(), &json);
+            }
+            EngineEvent::NetworkUpdated { local_sip_addr }
+            | EngineEvent::Resumed { local_sip_addr } => {
+                if let Some(running) = self.engines.get_mut(account_id) {
+                    running.local_sip_addr = local_sip_addr;
+                }
+            }
+            EngineEvent::Warning(msg) => {
+                self.logs
+                    .push(LogLevel::Warn, "ENGINE", format!("[{account_label}] {msg}"));
+            }
+            EngineEvent::CallMediaUpdated { .. }
+            | EngineEvent::CallTransferRequested { .. }
+            | EngineEvent::TransferStatus { .. }
+            | EngineEvent::DtmfReceived { .. }
+            | EngineEvent::Suspended
+            | EngineEvent::Stopped => {}
+        }
+    }
+
+    fn cache_black_box(&mut self, account_id: AccountId, call_id: String, json: String) {
+        let key = (account_id, call_id);
+        if !self.black_boxes.contains_key(&key) {
+            if self.black_box_order.len() >= MAX_CACHED_BLACK_BOXES {
+                if let Some(oldest) = self.black_box_order.pop_front() {
+                    self.black_boxes.remove(&oldest);
+                }
+            }
+            self.black_box_order.push_back(key.clone());
+        }
+        self.black_boxes.insert(key, json);
+    }
+
+    fn sync_tray_state(&self) {
+        let total_enabled = self.accounts.iter().filter(|a| a.enabled).count();
+        let online_accounts = self
+            .engines
+            .values()
+            .filter(|r| r.status.is_online())
+            .count();
+        let has_error =
+            !self.failed_accounts.is_empty() || self.engines.values().any(|r| r.status.is_error());
+        let active_outbound_label = self
+            .preferences
+            .default_outbound_account
+            .as_ref()
+            .and_then(|id| self.accounts.iter().find(|a| &a.id == id))
+            .map(|a| format!("{} ({})", a.label, a.username))
+            .unwrap_or_else(|| "No Active Line".to_string());
+
+        self.tray.update_state(&TrayState {
+            active_outbound_label,
+            online_accounts,
+            total_enabled_accounts: total_enabled,
+            has_error,
+            do_not_disturb: self.preferences.do_not_disturb,
+            in_call: !self.calls.is_empty(),
+        });
+    }
+
+    fn next_unique_token(&mut self) -> String {
+        let seq = self.next_id_seq;
+        self.next_id_seq = self.next_id_seq.saturating_add(1);
+        format!("{}-{seq}", now_epoch_ms())
+    }
+
+    fn shutdown_all_engines(&mut self) {
+        let ids: Vec<AccountId> = self.engines.keys().cloned().collect();
+        for id in ids {
+            self.stop_account_engine(&id);
+        }
+        self.audio_hub.clear_focus();
+    }
+}
+
+impl Drop for PhoneController {
+    fn drop(&mut self) {
+        self.shutdown_all_engines();
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn resolve_registrar_addr(host: &str, port: u16, bind_ip: IpAddr) -> Result<SocketAddr, CoreError> {
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| CoreError::NetworkResolution(format!("{host}:{port}: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(CoreError::NetworkResolution(format!(
+            "no socket addresses resolved for {host}:{port}"
+        )));
+    }
+    let want_v4 = bind_ip.is_ipv4();
+    Ok(addrs
+        .iter()
+        .copied()
+        .find(|a| a.is_ipv4() == want_v4)
+        .unwrap_or(addrs[0]))
+}
+
+fn build_codec_list(choices: &[CodecChoice]) -> Vec<RtpCodec> {
+    let mut codecs = Vec::with_capacity(choices.len() + 3);
+    let mut has_opus = false;
+    for choice in choices {
+        match choice {
+            CodecChoice::Opus => {
+                has_opus = true;
+                codecs.push(RtpCodec::opus());
+            }
+            CodecChoice::G722 => codecs.push(RtpCodec::g722()),
+            CodecChoice::Pcmu => codecs.push(RtpCodec::pcmu()),
+            CodecChoice::Pcma => codecs.push(RtpCodec::pcma()),
+        }
+    }
+    if codecs.is_empty() {
+        codecs.push(RtpCodec::pcmu());
+    }
+    if has_opus {
+        codecs.push(RtpCodec::telephone_event_48k(102));
+    }
+    codecs.push(RtpCodec::cn());
+    codecs.push(RtpCodec::telephone_event(101));
+    codecs
+}

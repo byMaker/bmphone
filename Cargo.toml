@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bmphone-storage",
+    "crates/bmphone-platform",
+    "crates/bmphone-audio",
+    "crates/bmphone-core",
+    "crates/bmphone-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+bmsip-core = { git = "https://github.com/byMaker/bmsip.git", tag = "v0.16.0" }
+bmsip-media = { git = "https://github.com/byMaker/bmsip.git", tag = "v0.16.0" }
+bmsip-engine = { git = "https://github.com/byMaker/bmsip.git", tag = "v0.16.0" }
+
+bmphone-storage = { path = "crates/bmphone-storage" }
+bmphone-platform = { path = "crates/bmphone-platform" }
+bmphone-audio = { path = "crates/bmphone-audio" }
+bmphone-core = { path = "crates/bmphone-core" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+directories = "5.0"
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"] }
+rtrb = "0.3"

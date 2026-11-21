@@ -1,0 +1,403 @@
+//! MODULE_CONTRACT: Deterministic headless multi-account SIP integration tests verifying single-focus `SIP Hold` arbitration, Recents -> Contacts workflow, Black-Box export, and live Docker Asterisk PJSIP interoperability.
+//! INVARIANTS: Uses isolated temporary storage directories and `InMemoryCredentialStore` so parallel test runs never share global state or host keyrings.
+//! SAFETY_AND_RT: Headless integration harness; zero GUI or hardware audio dependencies.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bmphone_core::{
+    AccountId, AccountProfile, AccountRegistrationStatus, AppLogBuffer, CallLinePhase,
+    CallOutcomeRecord, ControllerDeps, InMemoryCredentialStore, NoopNotificationBackend,
+    NoopTrayBackend, PhoneController, RedactedSecret, SingleFocusAudioHub, SipTransportKind,
+    SrtpPolicy, StorageManager, UiCommand,
+};
+use bmsip_core::dialog::UaConfig;
+use bmsip_core::sip::SipUri;
+use bmsip_engine::{EngineCommand, EngineConfig, EngineEvent, NullAudioPort, SipEngine};
+
+fn temp_test_root(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("bmphone-core-it-{name}-{nanos}"))
+}
+
+fn spawn_p2p_peer(username: &str, outbound_target_addr: SocketAddr) -> (SipEngine, SocketAddr) {
+    let bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut ua = UaConfig::new(
+        username,
+        "",
+        "127.0.0.1",
+        SipUri::new("127.0.0.1"),
+        "127.0.0.1",
+        0,
+    );
+    ua.expires_secs = 0;
+    let cfg = EngineConfig::new(ua, outbound_target_addr, bind_ip, 0);
+    let engine = SipEngine::spawn(cfg, Box::new(NullAudioPort::default())).unwrap();
+    let addr = engine.local_sip_addr();
+    (engine, addr)
+}
+
+fn wait_until<F>(controller: &mut PhoneController, timeout: Duration, mut pred: F) -> bool
+where
+    F: FnMut(&PhoneController) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        controller.tick();
+        if pred(controller) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    controller.tick();
+    pred(controller)
+}
+
+#[test]
+fn multi_account_single_focus_auto_holds_previous_line_and_saves_recent_contact() {
+    let root = temp_test_root("p2p-arbitration");
+    let deps = ControllerDeps {
+        storage: StorageManager::single_root(&root),
+        credentials: Arc::new(InMemoryCredentialStore::new()),
+        logs: Arc::new(AppLogBuffer::new(256)),
+        audio_hub: Arc::new(SingleFocusAudioHub::new()),
+        tray: Arc::new(NoopTrayBackend),
+        notifications: Arc::new(NoopNotificationBackend),
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+    let mut controller = PhoneController::boot(deps).unwrap();
+
+    // Peer 1 accepts calls dialed from Work Line.
+    let placeholder_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5060);
+    let (peer1, peer1_addr) = spawn_p2p_peer("peer1", placeholder_addr);
+
+    // Configure two concurrent direct P2P accounts (expires_secs = 0).
+    let acc_work_id = AccountId::new("work").unwrap();
+    let mut acc_work = AccountProfile::new(
+        acc_work_id.clone(),
+        "Work Line",
+        "alice",
+        "127.0.0.1",
+        "127.0.0.1",
+    );
+    acc_work.registrar_port = peer1_addr.port();
+    acc_work.expires_secs = 0;
+
+    let acc_home_id = AccountId::new("home").unwrap();
+    let mut acc_home = AccountProfile::new(
+        acc_home_id.clone(),
+        "Home Line",
+        "bob",
+        "127.0.0.1",
+        "127.0.0.1",
+    );
+    acc_home.expires_secs = 0;
+
+    controller
+        .handle_command(UiCommand::UpsertAccount {
+            profile: acc_work,
+            password: None,
+        })
+        .unwrap();
+    controller
+        .handle_command(UiCommand::UpsertAccount {
+            profile: acc_home,
+            password: None,
+        })
+        .unwrap();
+
+    let home_addr = controller.account_local_sip_addr(&acc_home_id).unwrap();
+    // Peer 2 routes its outbound INVITEs directly to Home Line's bound socket.
+    let (peer2, _peer2_addr) = spawn_p2p_peer("peer2", home_addr);
+    assert_eq!(controller.snapshot().online_account_count, 2);
+
+    // 1. Dial Peer 1 from Work Line; Peer 1 auto-answers.
+    controller
+        .handle_command(UiCommand::Dial {
+            account_id: Some(acc_work_id.clone()),
+            target: format!("sip:peer1@{peer1_addr}"),
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        controller.tick();
+        while let Some(ev) = peer1.try_recv_event() {
+            if let EngineEvent::IncomingCall { call_id, .. } = ev {
+                peer1
+                    .send_command(EngineCommand::Answer { call_id })
+                    .unwrap();
+            }
+        }
+        if controller
+            .snapshot()
+            .active_calls
+            .iter()
+            .any(|c| c.account_id == acc_work_id && c.phase == CallLinePhase::Active)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let snap1 = controller.snapshot();
+    assert_eq!(snap1.active_calls.len(), 1);
+    let work_call_id = snap1.active_calls[0].call_id.clone();
+    assert!(snap1.active_calls[0].has_audio_focus);
+
+    // 2. Peer 2 places an inbound call to Home Line!
+    let home_target = SipUri::parse(&format!("sip:bob@{home_addr}")).unwrap();
+    peer2
+        .send_command(EngineCommand::Dial {
+            target_uri: home_target,
+        })
+        .unwrap();
+
+    assert!(wait_until(&mut controller, Duration::from_secs(4), |c| {
+        c.snapshot()
+            .active_calls
+            .iter()
+            .any(|line| line.account_id == acc_home_id && line.phase == CallLinePhase::Incoming)
+    }));
+
+    let home_call_id = controller
+        .snapshot()
+        .active_calls
+        .iter()
+        .find(|line| line.account_id == acc_home_id)
+        .unwrap()
+        .call_id
+        .clone();
+
+    // 3. Answer Home Line -> Work Line must automatically transition to OnHold!
+    controller
+        .handle_command(UiCommand::Answer {
+            account_id: acc_home_id.clone(),
+            call_id: home_call_id.clone(),
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        controller.tick();
+        let _ = peer1.try_recv_event();
+        let _ = peer2.try_recv_event();
+        let s = controller.snapshot();
+        let home_active = s
+            .active_calls
+            .iter()
+            .any(|l| l.call_id == home_call_id && l.phase == CallLinePhase::Active);
+        let work_held = s
+            .active_calls
+            .iter()
+            .any(|l| l.call_id == work_call_id && l.phase.is_locally_held());
+        if home_active && work_held {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let snap2 = controller.snapshot();
+    assert_eq!(
+        snap2.focused_call,
+        Some((acc_home_id.clone(), home_call_id.clone()))
+    );
+    assert!(snap2
+        .active_calls
+        .iter()
+        .any(|l| l.call_id == work_call_id && l.phase.is_locally_held() && !l.has_audio_focus));
+    assert!(snap2.active_calls.iter().any(|l| l.call_id == home_call_id
+        && l.phase == CallLinePhase::Active
+        && l.has_audio_focus));
+
+    // 4. Switch focus back to Work Line -> Home Line is auto-held and Work Line resumes!
+    controller
+        .handle_command(UiCommand::FocusCall {
+            account_id: acc_work_id.clone(),
+            call_id: work_call_id.clone(),
+        })
+        .unwrap();
+
+    assert!(wait_until(&mut controller, Duration::from_secs(4), |c| {
+        let _ = peer1.try_recv_event();
+        let _ = peer2.try_recv_event();
+        let s = c.snapshot();
+        s.active_calls
+            .iter()
+            .any(|l| l.call_id == work_call_id && l.phase == CallLinePhase::Active)
+            && s.active_calls
+                .iter()
+                .any(|l| l.call_id == home_call_id && l.phase.is_locally_held())
+    }));
+
+    // 5. Hang up both calls, export Black-Box JSON, and save caller from Recents to Contacts!
+    controller
+        .handle_command(UiCommand::Hangup {
+            account_id: acc_work_id.clone(),
+            call_id: work_call_id.clone(),
+        })
+        .unwrap();
+    controller
+        .handle_command(UiCommand::Hangup {
+            account_id: acc_home_id.clone(),
+            call_id: home_call_id.clone(),
+        })
+        .unwrap();
+
+    assert!(wait_until(&mut controller, Duration::from_secs(4), |c| {
+        let _ = peer1.try_recv_event();
+        let _ = peer2.try_recv_event();
+        c.snapshot().active_calls.is_empty() && c.snapshot().recents.len() == 2
+    }));
+
+    let trace_file = controller
+        .handle_command(UiCommand::ExportCallBlackBox {
+            account_id: acc_work_id,
+            call_id: work_call_id,
+        })
+        .unwrap()
+        .expect("expected saved black-box file path");
+    assert!(trace_file.exists());
+
+    let recent_id = controller.snapshot().recents[0].id.clone();
+    controller
+        .handle_command(UiCommand::SaveRecentToContacts {
+            recent_id,
+            display_name: Some("Saved Peer".to_string()),
+        })
+        .unwrap();
+    assert_eq!(controller.snapshot().contacts.len(), 1);
+    assert_eq!(controller.snapshot().contacts[0].display_name, "Saved Peer");
+
+    let _ = peer1.shutdown();
+    let _ = peer2.shutdown();
+    controller.handle_command(UiCommand::Shutdown).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn asterisk_multi_account_registration_and_tls_srtp_call_if_lab_available() {
+    if ("asterisk", 5060).to_socket_addrs().is_err() {
+        return;
+    }
+
+    let root = temp_test_root("asterisk-lab");
+    let deps = ControllerDeps {
+        storage: StorageManager::single_root(&root),
+        credentials: Arc::new(InMemoryCredentialStore::new()),
+        logs: Arc::new(AppLogBuffer::new(512)),
+        audio_hub: Arc::new(SingleFocusAudioHub::new()),
+        tray: Arc::new(NoopTrayBackend),
+        notifications: Arc::new(NoopNotificationBackend),
+        bind_ip: PhoneController::default_bind_ip(),
+    };
+    let mut controller = PhoneController::boot(deps).unwrap();
+
+    // Account 1: UDP 1001@asterisk
+    let acc1_id = AccountId::new("ast-1001").unwrap();
+    let acc1 = AccountProfile::new(
+        acc1_id.clone(),
+        "Asterisk UDP",
+        "1001",
+        "asterisk",
+        "asterisk",
+    );
+    controller
+        .handle_command(UiCommand::UpsertAccount {
+            profile: acc1,
+            password: Some(RedactedSecret::new("secret1001")),
+        })
+        .unwrap();
+
+    // Account 2: TLS + SDES-SRTP 1004@asterisk:5061
+    let acc4_id = AccountId::new("ast-1004").unwrap();
+    let mut acc4 = AccountProfile::new(
+        acc4_id.clone(),
+        "Asterisk TLS",
+        "1004",
+        "asterisk",
+        "asterisk",
+    );
+    acc4.transport = SipTransportKind::Tls;
+    acc4.registrar_port = 5061;
+    acc4.srtp_policy = SrtpPolicy::SdesRequired;
+    acc4.tls_accept_invalid_certs = true;
+    controller
+        .handle_command(UiCommand::UpsertAccount {
+            profile: acc4,
+            password: Some(RedactedSecret::new("secret1004")),
+        })
+        .unwrap();
+
+    assert!(
+        wait_until(&mut controller, Duration::from_secs(8), |c| {
+            c.snapshot().online_account_count == 2
+                && c.snapshot()
+                    .accounts
+                    .iter()
+                    .all(|a| matches!(a.status, AccountRegistrationStatus::Registered { .. }))
+        }),
+        "expected both UDP 1001 and TLS+SRTP 1004 accounts to register with Asterisk: {:?}",
+        controller.snapshot().accounts
+    );
+
+    // Place a TLS + SDES-SRTP call from 1004 to extension 601 (Echo test) for ~600ms, then hang up!
+    controller
+        .handle_command(UiCommand::Dial {
+            account_id: Some(acc4_id.clone()),
+            target: "601".to_string(),
+        })
+        .unwrap();
+
+    assert!(
+        wait_until(&mut controller, Duration::from_secs(6), |c| {
+            c.snapshot()
+                .active_calls
+                .iter()
+                .any(|line| line.account_id == acc4_id && line.phase == CallLinePhase::Active)
+        }),
+        "expected TLS+SRTP call to 601 to establish; logs:\n{}",
+        controller
+            .log_buffer()
+            .export_text(bmphone_core::LogLevel::Info)
+    );
+
+    let active_call_id = controller.snapshot().active_calls[0].call_id.clone();
+    thread::sleep(Duration::from_millis(300));
+    controller
+        .handle_command(UiCommand::Hangup {
+            account_id: acc4_id,
+            call_id: active_call_id,
+        })
+        .unwrap();
+
+    assert!(
+        wait_until(&mut controller, Duration::from_secs(6), |c| {
+            c.snapshot().active_calls.is_empty()
+                && c.snapshot()
+                    .recents
+                    .iter()
+                    .any(|r| r.outcome == CallOutcomeRecord::Answered && r.srtp_active)
+        }),
+        "expected TLS+SRTP call to terminate cleanly into Recents; logs:\n{}",
+        controller
+            .log_buffer()
+            .export_text(bmphone_core::LogLevel::Info)
+    );
+
+    // Ensure passwords never leaked into AppLogBuffer!
+    let exported_logs = controller
+        .log_buffer()
+        .export_text(bmphone_core::LogLevel::Info);
+    assert!(!exported_logs.contains("secret1001"));
+    assert!(!exported_logs.contains("secret1004"));
+
+    controller.handle_command(UiCommand::Shutdown).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

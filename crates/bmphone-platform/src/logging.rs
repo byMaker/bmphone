@@ -1,0 +1,203 @@
+//! MODULE_CONTRACT: Bounded in-memory application log ring buffer (`AppLogBuffer`) with automatic SIP/SRTP secret scrubbing.
+//! INVARIANTS: Never stores or exports known secret values, `Authorization` / `Proxy-Authorization` headers, or SDES `inline:` key material; bounded to a fixed capacity so memory never grows unboundedly.
+//! SAFETY_AND_RT: Lock-protected ring buffer for control-plane diagnostics (`Settings -> Logs`); never called from real-time `cpal` audio callbacks.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Severity level for structured application log entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+}
+
+/// Structured entry displayed in `Settings -> Logs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    pub epoch_ms: u64,
+    pub level: LogLevel,
+    pub category: String,
+    pub message: String,
+}
+
+impl LogEntry {
+    /// Formats a single compact line suitable for clipboard export.
+    pub fn format_line(&self) -> String {
+        let secs = (self.epoch_ms / 1_000) % 86_400;
+        let hh = secs / 3_600;
+        let mm = (secs % 3_600) / 60;
+        let ss = secs % 60;
+        format!(
+            "{hh:02}:{mm:02}:{ss:02} [{}] [{}] {}",
+            self.level.as_str(),
+            self.category,
+            self.message
+        )
+    }
+}
+
+struct LogBufferInner {
+    entries: VecDeque<LogEntry>,
+    capacity: usize,
+    sensitive_tokens: Vec<String>,
+}
+
+/// Thread-safe, secret-redacting bounded log buffer backing `Settings -> Logs`.
+pub struct AppLogBuffer {
+    inner: Mutex<LogBufferInner>,
+}
+
+impl Default for AppLogBuffer {
+    fn default() -> Self {
+        Self::new(1_000)
+    }
+}
+
+impl AppLogBuffer {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(16);
+        Self {
+            inner: Mutex::new(LogBufferInner {
+                entries: VecDeque::with_capacity(cap.min(256)),
+                capacity: cap,
+                sensitive_tokens: Vec::new(),
+            }),
+        }
+    }
+
+    /// Registers a secret string (e.g. a loaded SIP password) so any accidental occurrence is scrubbed before logging.
+    pub fn register_secret_token(&self, secret: &str) {
+        let trimmed = secret.trim();
+        if trimmed.len() < 3 {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.sensitive_tokens.iter().any(|s| s == trimmed) {
+            guard.sensitive_tokens.push(trimmed.to_string());
+        }
+    }
+
+    pub fn push(&self, level: LogLevel, category: impl Into<String>, message: impl AsRef<str>) {
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.push_at(epoch_ms, level, category, message);
+    }
+
+    pub fn push_at(
+        &self,
+        epoch_ms: u64,
+        level: LogLevel,
+        category: impl Into<String>,
+        message: impl AsRef<str>,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let scrubbed = redact_sensitive_text(message.as_ref(), &guard.sensitive_tokens);
+        if guard.entries.len() >= guard.capacity {
+            guard.entries.pop_front();
+        }
+        guard.entries.push_back(LogEntry {
+            epoch_ms,
+            level,
+            category: category.into(),
+            message: scrubbed,
+        });
+    }
+
+    /// Returns a snapshot of entries at or above `min_level`.
+    pub fn snapshot(&self, min_level: LogLevel) -> Vec<LogEntry> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entries
+            .iter()
+            .filter(|e| e.level >= min_level)
+            .cloned()
+            .collect()
+    }
+
+    /// Formats filtered entries as a newline-delimited string for `Copy Logs`.
+    pub fn export_text(&self, min_level: LogLevel) -> String {
+        self.snapshot(min_level)
+            .into_iter()
+            .map(|e| e.format_line())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries.clear();
+    }
+}
+
+/// Scrubs registered secret tokens, SIP `Authorization` / `Proxy-Authorization` headers, and SDES `inline:` keys.
+pub fn redact_sensitive_text(input: &str, known_secrets: &[String]) -> String {
+    let mut current = input.to_string();
+    for secret in known_secrets {
+        if !secret.is_empty() && current.contains(secret) {
+            current = current.replace(secret, "[REDACTED]");
+        }
+    }
+
+    let mut out_lines = Vec::new();
+    for line in current.split('\n') {
+        let lower = line.trim_start().to_ascii_lowercase();
+        if lower.starts_with("authorization:") || lower.starts_with("proxy-authorization:") {
+            let header_name = line.split(':').next().unwrap_or("Authorization");
+            out_lines.push(format!("{header_name}: [REDACTED]"));
+            continue;
+        }
+        out_lines.push(redact_inline_sdes(line));
+    }
+    out_lines.join("\n")
+}
+
+fn redact_inline_sdes(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let Some(idx) = lower.find("inline:") else {
+        return line.to_string();
+    };
+    let prefix = &line[..idx + "inline:".len()];
+    let rest = &line[idx + "inline:".len()..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == ';' || c == '"' || c == '\r')
+        .unwrap_or(rest.len());
+    format!("{prefix}[REDACTED]{}", &rest[end..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_passwords_auth_headers_and_sdes_keys() {
+        let buf = AppLogBuffer::new(32);
+        buf.register_secret_token("secret1001");
+        buf.push_at(
+            1_000,
+            LogLevel::Info,
+            "SIP",
+            "login using secret1001\nAuthorization: Digest username=\"1001\", response=\"abcd\"\na=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:d0RmdmcmVCspeEc3QGZiNWpVLFJhQX1cfHAwJSoj",
+        );
+
+        let exported = buf.export_text(LogLevel::Info);
+        assert!(!exported.contains("secret1001"));
+        assert!(!exported.contains("response=\"abcd\""));
+        assert!(!exported.contains("d0RmdmcmVCspeEc3QGZiNWpVLFJhQX1cfHAwJSoj"));
+        assert!(exported.contains("[REDACTED]"));
+    }
+}

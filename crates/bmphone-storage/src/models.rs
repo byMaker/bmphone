@@ -1,0 +1,407 @@
+//! MODULE_CONTRACT: Serializable, secret-free configuration and domain structs for multi-account SIP profiles, directory contacts, call history, audio/ringtone preferences, and the 4 dot-array voice visualizers.
+//! INVARIANTS: Zero password, private-key, or token fields exist on [`AccountProfile`] or [`AppPreferences`]; `SrtpPolicy::SdesRequired` requires `SipTransportKind::Tls` unless `allow_lab_cleartext_sdes` is explicitly enabled.
+//! SAFETY_AND_RT: Plain value types (`Clone + Send + Sync`); validation is pure and panic-free.
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::StorageError;
+
+/// Stable identifier for a configured SIP account profile.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AccountId(pub String);
+
+impl AccountId {
+    /// Creates an [`AccountId`] after trimming surrounding whitespace.
+    pub fn new(raw: impl Into<String>) -> Result<Self, StorageError> {
+        let trimmed = raw.into().trim().to_string();
+        if trimmed.is_empty() {
+            return Err(StorageError::Validation(
+                "account id must not be empty".to_string(),
+            ));
+        }
+        Ok(Self(trimmed))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Stable identifier for a saved directory contact.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ContactId(pub String);
+
+impl ContactId {
+    pub fn new(raw: impl Into<String>) -> Result<Self, StorageError> {
+        let trimmed = raw.into().trim().to_string();
+        if trimmed.is_empty() {
+            return Err(StorageError::Validation(
+                "contact id must not be empty".to_string(),
+            ));
+        }
+        Ok(Self(trimmed))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Signaling transport protocol configured for an [`AccountProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SipTransportKind {
+    #[default]
+    Udp,
+    Tcp,
+    Tls,
+}
+
+impl SipTransportKind {
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Udp | Self::Tcp => 5060,
+            Self::Tls => 5061,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Udp => "UDP",
+            Self::Tcp => "TCP",
+            Self::Tls => "TLS",
+        }
+    }
+}
+
+/// Media encryption policy configured for an [`AccountProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SrtpPolicy {
+    #[default]
+    Disabled,
+    SdesOptional,
+    SdesRequired,
+}
+
+/// Built-in audio codec selection order for an [`AccountProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodecChoice {
+    Opus,
+    G722,
+    Pcmu,
+    Pcma,
+}
+
+impl CodecChoice {
+    pub fn default_priority() -> Vec<Self> {
+        vec![Self::Opus, Self::G722, Self::Pcmu, Self::Pcma]
+    }
+}
+
+/// Secret-free SIP account profile stored on disk (`accounts.json`).
+///
+/// SIP passwords and client TLS private keys are stored exclusively in `CredentialStore` (OS keyring).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountProfile {
+    pub id: AccountId,
+    pub label: String,
+    pub enabled: bool,
+    pub username: String,
+    pub domain: String,
+    pub registrar_host: String,
+    pub registrar_port: u16,
+    pub display_name: Option<String>,
+    pub transport: SipTransportKind,
+    pub srtp_policy: SrtpPolicy,
+    pub allow_lab_cleartext_sdes: bool,
+    pub tls_accept_invalid_certs: bool,
+    pub tls_server_name: Option<String>,
+    pub tls_ca_cert_pem: Option<String>,
+    pub expires_secs: u32,
+    pub preferred_codecs: Vec<CodecChoice>,
+}
+
+impl AccountProfile {
+    /// Creates a standard UDP SIP account profile with `Opus > G.722 > PCMU > PCMA` codec priority.
+    pub fn new(
+        id: AccountId,
+        label: impl Into<String>,
+        username: impl Into<String>,
+        domain: impl Into<String>,
+        registrar_host: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            enabled: true,
+            username: username.into(),
+            domain: domain.into(),
+            registrar_host: registrar_host.into(),
+            registrar_port: SipTransportKind::Udp.default_port(),
+            display_name: None,
+            transport: SipTransportKind::Udp,
+            srtp_policy: SrtpPolicy::Disabled,
+            allow_lab_cleartext_sdes: false,
+            tls_accept_invalid_certs: false,
+            tls_server_name: None,
+            tls_ca_cert_pem: None,
+            expires_secs: 300,
+            preferred_codecs: CodecChoice::default_priority(),
+        }
+    }
+
+    /// Validates transport/security invariants before persisting or spawning a `SipEngine`.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.label.trim().is_empty() {
+            return Err(StorageError::Validation(
+                "account label must not be empty".to_string(),
+            ));
+        }
+        if self.username.trim().is_empty() {
+            return Err(StorageError::Validation(
+                "SIP username must not be empty".to_string(),
+            ));
+        }
+        if self.domain.trim().is_empty() {
+            return Err(StorageError::Validation(
+                "SIP domain must not be empty".to_string(),
+            ));
+        }
+        if self.registrar_host.trim().is_empty() || self.registrar_port == 0 {
+            return Err(StorageError::Validation(
+                "registrar host and non-zero port are required".to_string(),
+            ));
+        }
+        if self.srtp_policy == SrtpPolicy::SdesRequired
+            && self.transport != SipTransportKind::Tls
+            && !self.allow_lab_cleartext_sdes
+        {
+            return Err(StorageError::Validation(
+                "SDES-SRTP Required mandates TLS signaling transport".to_string(),
+            ));
+        }
+        if self.preferred_codecs.is_empty() {
+            return Err(StorageError::Validation(
+                "at least one audio codec must be enabled".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Concise `user@domain` identity string for HeaderBar pills and logs.
+    pub fn aor_display(&self) -> String {
+        format!("{}@{}", self.username, self.domain)
+    }
+}
+
+/// Entry in the Contacts directory (`contacts.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactEntry {
+    pub id: ContactId,
+    pub display_name: String,
+    pub target: String,
+    pub preferred_account: Option<AccountId>,
+    pub notes: Option<String>,
+    pub created_at_epoch_ms: u64,
+}
+
+impl ContactEntry {
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.display_name.trim().is_empty() {
+            return Err(StorageError::Validation(
+                "contact display name must not be empty".to_string(),
+            ));
+        }
+        if self.target.trim().is_empty() {
+            return Err(StorageError::Validation(
+                "contact number or SIP URI must not be empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Direction of a historical call in `recents.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallDirectionRecord {
+    Inbound,
+    Outbound,
+}
+
+/// Final disposition of a historical call in `recents.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CallOutcomeRecord {
+    Answered,
+    Missed,
+    Declined,
+    Failed {
+        status_code: Option<u16>,
+        reason: String,
+    },
+}
+
+impl CallOutcomeRecord {
+    pub fn is_missed(&self) -> bool {
+        matches!(self, Self::Missed)
+    }
+}
+
+/// Filter applied to the Recents call history view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RecentsFilter {
+    #[default]
+    All,
+    Missed,
+}
+
+/// Persisted call log record (`recents.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallHistoryEntry {
+    pub id: String,
+    pub account_id: AccountId,
+    pub peer_display: Option<String>,
+    pub peer_target: String,
+    pub direction: CallDirectionRecord,
+    pub outcome: CallOutcomeRecord,
+    pub started_at_epoch_ms: u64,
+    pub duration_secs: u32,
+    pub negotiated_codec: Option<String>,
+    pub srtp_active: bool,
+}
+
+impl CallHistoryEntry {
+    /// Builds a pre-populated [`ContactEntry`] draft so users can save unknown callers from Recents.
+    pub fn to_contact_draft(
+        &self,
+        new_id: ContactId,
+        override_name: Option<String>,
+        now_epoch_ms: u64,
+    ) -> ContactEntry {
+        let fallback_name = self
+            .peer_display
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.peer_target.clone());
+        let display_name = override_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_name);
+        ContactEntry {
+            id: new_id,
+            display_name,
+            target: self.peer_target.clone(),
+            preferred_account: Some(self.account_id.clone()),
+            notes: None,
+            created_at_epoch_ms: now_epoch_ms,
+        }
+    }
+}
+
+/// User-selectable pure-dot bidirectional voice visualizer styles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualizerStyle {
+    /// Structured uniform micro-dot grid with counter-propagating size/color waves.
+    #[default]
+    DotMatrixWave,
+    /// Continuous fluid stream of micro-dots pouring Left <-> Right.
+    SilkParticleFlow,
+    /// Two breathing dot clouds exchanging smooth particle droplets.
+    CloudTransfer,
+    /// Minimalist stacked dot columns rippling along a central horizon.
+    MirrorHorizon,
+}
+
+impl VisualizerStyle {
+    pub const ALL: [Self; 4] = [
+        Self::DotMatrixWave,
+        Self::SilkParticleFlow,
+        Self::CloudTransfer,
+        Self::MirrorHorizon,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DotMatrixWave => "Dot Matrix Wave",
+            Self::SilkParticleFlow => "Silk Particle Flow",
+            Self::CloudTransfer => "Cloud Transfer",
+            Self::MirrorHorizon => "Mirror Horizon",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::DotMatrixWave => Self::SilkParticleFlow,
+            Self::SilkParticleFlow => Self::CloudTransfer,
+            Self::CloudTransfer => Self::MirrorHorizon,
+            Self::MirrorHorizon => Self::DotMatrixWave,
+        }
+    }
+}
+
+/// Configuration for the In-Call bidirectional dot-array visualizer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisualizerConfig {
+    pub enabled: bool,
+    pub style: VisualizerStyle,
+    /// Motion & amplitude sensitivity multiplier (`0.25..=2.5`, default `1.0`).
+    pub sensitivity: f32,
+}
+
+impl Default for VisualizerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            style: VisualizerStyle::DotMatrixWave,
+            sensitivity: 1.0,
+        }
+    }
+}
+
+/// Persisted audio device, `AEC3`, ringtone, and visualizer settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioPreferences {
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub ringtone_id: String,
+    pub aec3_enabled: bool,
+    pub mic_gain_db: f32,
+    pub visualizer: VisualizerConfig,
+}
+
+impl Default for AudioPreferences {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            output_device: None,
+            ringtone_id: "yaru_soft_pulse".to_string(),
+            aec3_enabled: true,
+            mic_gain_db: 0.0,
+            visualizer: VisualizerConfig::default(),
+        }
+    }
+}
+
+/// Top-level application preferences stored in `preferences.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppPreferences {
+    pub default_outbound_account: Option<AccountId>,
+    pub close_to_tray: bool,
+    pub do_not_disturb: bool,
+    pub audio: AudioPreferences,
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        Self {
+            default_outbound_account: None,
+            close_to_tray: true,
+            do_not_disturb: false,
+            audio: AudioPreferences::default(),
+        }
+    }
+}

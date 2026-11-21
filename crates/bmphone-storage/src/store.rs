@@ -1,0 +1,326 @@
+//! MODULE_CONTRACT: High-level repository (`StorageManager`) managing `accounts.json`, `contacts.json`, `recents.json`, `preferences.json`, and exported Black-Box JSON call traces.
+//! INVARIANTS: Bounded call history (`MAX_RECENTS_ENTRIES = 500`); atomic writes on every mutation; validates account and contact constraints prior to persistence.
+//! SAFETY_AND_RT: Synchronous disk operations intended for controller initialization and background persistence commands.
+
+use std::path::{Path, PathBuf};
+
+use crate::atomic::{read_json_or_default, write_atomic_bytes, write_json_atomic};
+use crate::error::StorageError;
+use crate::models::{
+    AccountId, AccountProfile, AppPreferences, CallHistoryEntry, ContactEntry, ContactId,
+    RecentsFilter,
+};
+
+/// Maximum number of call history items retained in `recents.json`.
+pub const MAX_RECENTS_ENTRIES: usize = 500;
+
+/// Persistent storage coordinator rooted at a configurable configuration/data directory.
+#[derive(Debug, Clone)]
+pub struct StorageManager {
+    config_dir: PathBuf,
+    data_dir: PathBuf,
+}
+
+impl StorageManager {
+    /// Creates a [`StorageManager`] using explicit `config_dir` and `data_dir` directories.
+    pub fn new(config_dir: impl Into<PathBuf>, data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            config_dir: config_dir.into(),
+            data_dir: data_dir.into(),
+        }
+    }
+
+    /// Creates a [`StorageManager`] placing both config and data files under a single root (convenient for tests).
+    pub fn single_root(root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        Self {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+        }
+    }
+
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn accounts_path(&self) -> PathBuf {
+        self.config_dir.join("accounts.json")
+    }
+
+    pub fn preferences_path(&self) -> PathBuf {
+        self.config_dir.join("preferences.json")
+    }
+
+    pub fn contacts_path(&self) -> PathBuf {
+        self.data_dir.join("contacts.json")
+    }
+
+    pub fn recents_path(&self) -> PathBuf {
+        self.data_dir.join("recents.json")
+    }
+
+    pub fn diagnostics_dir(&self) -> PathBuf {
+        self.data_dir.join("diagnostics")
+    }
+
+    pub fn load_accounts(&self) -> Result<Vec<AccountProfile>, StorageError> {
+        let accounts: Vec<AccountProfile> = read_json_or_default(&self.accounts_path())?;
+        for acc in &accounts {
+            acc.validate()?;
+        }
+        Ok(accounts)
+    }
+
+    pub fn save_accounts(&self, accounts: &[AccountProfile]) -> Result<(), StorageError> {
+        for acc in accounts {
+            acc.validate()?;
+        }
+        write_json_atomic(&self.accounts_path(), &accounts)
+    }
+
+    pub fn upsert_account(
+        &self,
+        profile: AccountProfile,
+    ) -> Result<Vec<AccountProfile>, StorageError> {
+        profile.validate()?;
+        let mut accounts = self.load_accounts()?;
+        if let Some(existing) = accounts.iter_mut().find(|a| a.id == profile.id) {
+            *existing = profile;
+        } else {
+            accounts.push(profile);
+        }
+        self.save_accounts(&accounts)?;
+        Ok(accounts)
+    }
+
+    pub fn remove_account(&self, id: &AccountId) -> Result<Vec<AccountProfile>, StorageError> {
+        let mut accounts = self.load_accounts()?;
+        accounts.retain(|a| &a.id != id);
+        self.save_accounts(&accounts)?;
+        Ok(accounts)
+    }
+
+    pub fn load_preferences(&self) -> Result<AppPreferences, StorageError> {
+        let mut prefs: AppPreferences = read_json_or_default(&self.preferences_path())?;
+        prefs.audio.visualizer.sensitivity = prefs.audio.visualizer.sensitivity.clamp(0.25, 2.5);
+        Ok(prefs)
+    }
+
+    pub fn save_preferences(&self, prefs: &AppPreferences) -> Result<(), StorageError> {
+        write_json_atomic(&self.preferences_path(), prefs)
+    }
+
+    pub fn load_contacts(&self) -> Result<Vec<ContactEntry>, StorageError> {
+        let mut contacts: Vec<ContactEntry> = read_json_or_default(&self.contacts_path())?;
+        contacts.sort_by(|a, b| {
+            a.display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(contacts)
+    }
+
+    pub fn save_contacts(&self, contacts: &[ContactEntry]) -> Result<(), StorageError> {
+        for contact in contacts {
+            contact.validate()?;
+        }
+        write_json_atomic(&self.contacts_path(), &contacts)
+    }
+
+    pub fn upsert_contact(&self, entry: ContactEntry) -> Result<Vec<ContactEntry>, StorageError> {
+        entry.validate()?;
+        let mut contacts = self.load_contacts()?;
+        if let Some(existing) = contacts.iter_mut().find(|c| c.id == entry.id) {
+            *existing = entry;
+        } else {
+            contacts.push(entry);
+        }
+        contacts.sort_by(|a, b| {
+            a.display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        self.save_contacts(&contacts)?;
+        Ok(contacts)
+    }
+
+    pub fn delete_contact(&self, id: &ContactId) -> Result<Vec<ContactEntry>, StorageError> {
+        let mut contacts = self.load_contacts()?;
+        contacts.retain(|c| &c.id != id);
+        self.save_contacts(&contacts)?;
+        Ok(contacts)
+    }
+
+    /// Case-insensitive search across contact display names and SIP URIs/numbers.
+    pub fn search_contacts(contacts: &[ContactEntry], query: &str) -> Vec<ContactEntry> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return contacts.to_vec();
+        }
+        contacts
+            .iter()
+            .filter(|c| {
+                c.display_name.to_ascii_lowercase().contains(&q)
+                    || c.target.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn load_recents(&self) -> Result<Vec<CallHistoryEntry>, StorageError> {
+        read_json_or_default(&self.recents_path())
+    }
+
+    pub fn record_recent(
+        &self,
+        entry: CallHistoryEntry,
+    ) -> Result<Vec<CallHistoryEntry>, StorageError> {
+        let mut recents = self.load_recents()?;
+        recents.insert(0, entry);
+        if recents.len() > MAX_RECENTS_ENTRIES {
+            recents.truncate(MAX_RECENTS_ENTRIES);
+        }
+        write_json_atomic(&self.recents_path(), &recents)?;
+        Ok(recents)
+    }
+
+    pub fn clear_recents(&self) -> Result<(), StorageError> {
+        let empty: Vec<CallHistoryEntry> = Vec::new();
+        write_json_atomic(&self.recents_path(), &empty)
+    }
+
+    pub fn filter_recents(
+        recents: &[CallHistoryEntry],
+        filter: RecentsFilter,
+    ) -> Vec<CallHistoryEntry> {
+        match filter {
+            RecentsFilter::All => recents.to_vec(),
+            RecentsFilter::Missed => recents
+                .iter()
+                .filter(|r| r.outcome.is_missed())
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Atomically writes a `bmsip` Flight Recorder Black-Box JSON trace under `<data_dir>/diagnostics/`.
+    pub fn save_black_box_trace(
+        &self,
+        call_id: &str,
+        epoch_ms: u64,
+        json_payload: &str,
+    ) -> Result<PathBuf, StorageError> {
+        let sanitized: String = call_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(48)
+            .collect();
+        let file_name = format!("call-{epoch_ms}-{sanitized}.json");
+        let target = self.diagnostics_dir().join(file_name);
+        write_atomic_bytes(&target, json_payload.as_bytes())?;
+        Ok(target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{
+        CallDirectionRecord, CallOutcomeRecord, SipTransportKind, SrtpPolicy, VisualizerStyle,
+    };
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("bmphone-storage-{tag}-{nanos}"))
+    }
+
+    #[test]
+    fn account_validation_enforces_tls_for_sdes_required() {
+        let mut acc = AccountProfile::new(
+            AccountId::new("work").unwrap(),
+            "Work PBX",
+            "1001",
+            "pbx.company",
+            "pbx.company",
+        );
+        acc.srtp_policy = SrtpPolicy::SdesRequired;
+        acc.transport = SipTransportKind::Udp;
+        assert!(acc.validate().is_err());
+
+        acc.transport = SipTransportKind::Tls;
+        acc.registrar_port = 5061;
+        assert!(acc.validate().is_ok());
+    }
+
+    #[test]
+    fn contacts_recents_and_blackbox_roundtrip_atomically() {
+        let root = unique_temp_dir("roundtrip");
+        let store = StorageManager::single_root(&root);
+
+        let acc_id = AccountId::new("work").unwrap();
+        let acc = AccountProfile::new(acc_id.clone(), "Work", "1001", "asterisk", "asterisk");
+        store.upsert_account(acc).unwrap();
+        assert_eq!(store.load_accounts().unwrap().len(), 1);
+
+        let missed = CallHistoryEntry {
+            id: "call-1".to_string(),
+            account_id: acc_id.clone(),
+            peer_display: None,
+            peer_target: "1015@asterisk".to_string(),
+            direction: CallDirectionRecord::Inbound,
+            outcome: CallOutcomeRecord::Missed,
+            started_at_epoch_ms: 1_700_000_000_000,
+            duration_secs: 0,
+            negotiated_codec: None,
+            srtp_active: false,
+        };
+        let recents = store.record_recent(missed.clone()).unwrap();
+        assert_eq!(recents.len(), 1);
+        assert_eq!(
+            StorageManager::filter_recents(&recents, RecentsFilter::Missed).len(),
+            1
+        );
+
+        let draft = missed.to_contact_draft(
+            ContactId::new("c-1015").unwrap(),
+            Some("New Colleague".to_string()),
+            1_700_000_005_000,
+        );
+        let contacts = store.upsert_contact(draft).unwrap();
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(
+            StorageManager::search_contacts(&contacts, "colleague").len(),
+            1
+        );
+
+        let mut prefs = store.load_preferences().unwrap();
+        prefs.audio.visualizer.style = VisualizerStyle::SilkParticleFlow;
+        store.save_preferences(&prefs).unwrap();
+        assert_eq!(
+            store.load_preferences().unwrap().audio.visualizer.style,
+            VisualizerStyle::SilkParticleFlow
+        );
+
+        let trace_path = store
+            .save_black_box_trace("call-1@host", 1_700_000_010_000, r#"{"events":[]}"#)
+            .unwrap();
+        assert!(trace_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

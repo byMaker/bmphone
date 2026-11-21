@@ -1,0 +1,10 @@
+[package]
+name = "bmphone-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bmsip-engine.workspace = true
+bmsip-media.workspace = true
+rtrb.workspace = true

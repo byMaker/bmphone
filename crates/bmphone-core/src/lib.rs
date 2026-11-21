@@ -1,0 +1,30 @@
+//! MODULE_CONTRACT: Headless multi-account SIP softphone controller (`PhoneController`), single-focus audio auto-Hold state machine, URI resolution, and immutable UI snapshots (`AppStateSnapshot`).
+//! INVARIANTS: `#![forbid(unsafe_code)]`; zero GUI (`egui`/`eframe`) dependencies; spawns one isolated `bmsip_engine::SipEngine` per enabled `AccountId`; enforces at most one active call owning audio focus across all accounts.
+//! SAFETY_AND_RT: Non-blocking `tick` event drainage; never invokes external traits or I/O while holding internal locks; zero `.unwrap()`/`.expect()` in production paths.
+
+#![forbid(unsafe_code)]
+
+pub mod controller;
+pub mod error;
+pub mod state;
+pub mod uri_util;
+
+pub use bmphone_audio::{SingleFocusAudioHub, VoiceVisSnapshot};
+pub use bmphone_platform::{
+    AppLogBuffer, AppPaths, CredentialError, CredentialStore, InMemoryCredentialStore,
+    IncomingCallNotification, LogEntry, LogLevel, NoopNotificationBackend, NoopTrayBackend,
+    NotificationAction, NotificationBackend, OsKeyringCredentialStore, RedactedSecret,
+    StaticThemeDetector, ThemeDetector, ThemeMode, TrayAction, TrayBackend, TrayState,
+};
+pub use bmphone_storage::{
+    AccountId, AccountProfile, AppPreferences, AudioPreferences, CallDirectionRecord,
+    CallHistoryEntry, CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, RecentsFilter,
+    SipTransportKind, SrtpPolicy, StorageError, StorageManager, VisualizerConfig, VisualizerStyle,
+};
+pub use controller::{ControllerDeps, PhoneController};
+pub use error::CoreError;
+pub use state::{
+    AccountRegistrationStatus, AccountRuntimeSummary, ActiveCallLine, AppStateSnapshot,
+    CallLinePhase, UiCommand,
+};
+pub use uri_util::{extract_peer_identity, resolve_dial_target_uri};

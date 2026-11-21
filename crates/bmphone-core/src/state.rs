@@ -1,0 +1,200 @@
+//! MODULE_CONTRACT: Immutable UI-facing state snapshots (`AppStateSnapshot`, `AccountRuntimeSummary`, `ActiveCallLine`) and typed user intents (`UiCommand`).
+//! INVARIANTS: Zero GUI crate (`egui`/`eframe`) imports; `UiCommand::UpsertAccount` carries `Option<RedactedSecret>` so secrets never appear in debug logs or persisted JSON.
+//! SAFETY_AND_RT: Cheaply cloneable state snapshots allowing immediate-mode UI rendering without holding controller or engine locks.
+
+use std::net::SocketAddr;
+
+use bmphone_audio::VoiceVisSnapshot;
+use bmphone_platform::{LogEntry, LogLevel, RedactedSecret};
+use bmphone_storage::{
+    AccountId, AccountProfile, AppPreferences, CallDirectionRecord, CallHistoryEntry, ContactEntry,
+    ContactId, VisualizerStyle,
+};
+
+/// Live SIP registration state of a configured [`AccountProfile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountRegistrationStatus {
+    Disabled,
+    Registering,
+    Registered {
+        expires_secs: u32,
+    },
+    Unregistering,
+    Failed {
+        status_code: Option<u16>,
+        reason: String,
+    },
+}
+
+impl AccountRegistrationStatus {
+    pub fn is_online(&self) -> bool {
+        matches!(self, Self::Registered { .. })
+    }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled",
+            Self::Registering => "Registering…",
+            Self::Registered { .. } => "Online",
+            Self::Unregistering => "Stopping…",
+            Self::Failed { .. } => "Error",
+        }
+    }
+}
+
+/// Combined profile + runtime status for one SIP account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRuntimeSummary {
+    pub profile: AccountProfile,
+    pub status: AccountRegistrationStatus,
+    pub local_sip_addr: Option<SocketAddr>,
+    pub is_default_outbound: bool,
+}
+
+/// Lifecycle phase of an active or ringing call line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallLinePhase {
+    Dialing,
+    Incoming,
+    Ringing,
+    EarlyMedia,
+    Active,
+    OnHold { local_hold: bool, remote_hold: bool },
+}
+
+impl CallLinePhase {
+    pub fn is_locally_held(&self) -> bool {
+        matches!(
+            self,
+            Self::OnHold {
+                local_hold: true,
+                ..
+            }
+        )
+    }
+}
+
+/// Runtime view of one concurrent call line across any enabled account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveCallLine {
+    pub account_id: AccountId,
+    pub account_label: String,
+    pub call_id: String,
+    pub direction: CallDirectionRecord,
+    pub peer_display: Option<String>,
+    pub peer_target: String,
+    pub phase: CallLinePhase,
+    pub started_at_epoch_ms: u64,
+    pub connected_at_epoch_ms: Option<u64>,
+    pub negotiated_codec: Option<String>,
+    pub srtp_active: bool,
+    pub has_audio_focus: bool,
+}
+
+/// Complete immutable snapshot rendered by `bmphone-app`.
+#[derive(Debug, Clone)]
+pub struct AppStateSnapshot {
+    pub accounts: Vec<AccountRuntimeSummary>,
+    pub default_outbound_account: Option<AccountId>,
+    pub online_account_count: usize,
+    pub contacts: Vec<ContactEntry>,
+    pub recents: Vec<CallHistoryEntry>,
+    pub active_calls: Vec<ActiveCallLine>,
+    pub focused_call: Option<(AccountId, String)>,
+    pub muted: bool,
+    pub preferences: AppPreferences,
+    pub voice_vis: VoiceVisSnapshot,
+    pub logs: Vec<LogEntry>,
+    pub tray_available: bool,
+}
+
+/// Typed commands dispatched from UI, CLI, or desktop tray/notifications into [`crate::PhoneController`].
+#[derive(Debug, Clone)]
+pub enum UiCommand {
+    UpsertAccount {
+        profile: AccountProfile,
+        password: Option<RedactedSecret>,
+    },
+    SetAccountEnabled {
+        account_id: AccountId,
+        enabled: bool,
+    },
+    RemoveAccount {
+        account_id: AccountId,
+    },
+    SetDefaultOutboundAccount {
+        account_id: Option<AccountId>,
+    },
+    UpsertContact {
+        contact: ContactEntry,
+    },
+    DeleteContact {
+        contact_id: ContactId,
+    },
+    SaveRecentToContacts {
+        recent_id: String,
+        display_name: Option<String>,
+    },
+    ClearRecents,
+    Dial {
+        account_id: Option<AccountId>,
+        target: String,
+    },
+    Answer {
+        account_id: AccountId,
+        call_id: String,
+    },
+    Hangup {
+        account_id: AccountId,
+        call_id: String,
+    },
+    FocusCall {
+        account_id: AccountId,
+        call_id: String,
+    },
+    SetHold {
+        account_id: AccountId,
+        call_id: String,
+        hold: bool,
+    },
+    SetMuted {
+        muted: bool,
+    },
+    SendDtmf {
+        account_id: AccountId,
+        call_id: String,
+        digit: char,
+    },
+    BlindTransfer {
+        account_id: AccountId,
+        call_id: String,
+        target: String,
+    },
+    AttendedTransfer {
+        account_id: AccountId,
+        call_id: String,
+        target_call_id: String,
+    },
+    ExportCallBlackBox {
+        account_id: AccountId,
+        call_id: String,
+    },
+    UpdatePreferences {
+        preferences: AppPreferences,
+    },
+    SetVisualizerStyle {
+        style: VisualizerStyle,
+    },
+    SetDoNotDisturb {
+        enabled: bool,
+    },
+    SetLogFilterLevel {
+        level: LogLevel,
+    },
+    ClearLogs,
+    Shutdown,
+}

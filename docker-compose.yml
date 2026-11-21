@@ -1,0 +1,49 @@
+services:
+  dev:
+    build:
+      context: .
+      dockerfile: .devcontainer/Dockerfile
+    user: "1000:1000"
+    volumes:
+      - .:/workspace
+      - bmphone-cargo-cache:/cargo
+      - /run/user/1000/pulse:/run/user/1000/pulse
+    environment:
+      PULSE_SERVER: unix:/run/user/1000/pulse/native
+    devices:
+      - /dev/snd:/dev/snd
+    working_dir: /workspace
+    command: sleep infinity
+    networks:
+      - bmphone-net
+
+  asterisk:
+    build:
+      context: .devcontainer/asterisk
+      dockerfile: Dockerfile
+    hostname: asterisk
+    networks:
+      - bmphone-net
+
+  freeswitch:
+    build:
+      context: .devcontainer/freeswitch
+      dockerfile: Dockerfile
+    hostname: freeswitch
+    networks:
+      - bmphone-net
+
+  kamailio:
+    build:
+      context: .devcontainer/kamailio
+      dockerfile: Dockerfile
+    hostname: kamailio
+    networks:
+      - bmphone-net
+
+volumes:
+  bmphone-cargo-cache:
+
+networks:
+  bmphone-net:
+    driver: bridge
