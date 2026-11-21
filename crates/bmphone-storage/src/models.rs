@@ -344,52 +344,51 @@ impl CallHistoryEntry {
     }
 }
 
-/// User-selectable pure-dot bidirectional voice visualizer styles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// User-selectable pure-dot background voice visualizer styles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VisualizerStyle {
     /// Structured uniform micro-dot grid with counter-propagating size/color waves.
     #[default]
     DotMatrixWave,
-    /// Continuous fluid stream of micro-dots pouring Left <-> Right.
-    SilkParticleFlow,
-    /// Two breathing dot clouds exchanging smooth particle droplets.
-    CloudTransfer,
     /// Minimalist stacked dot columns rippling along a central horizon.
     MirrorHorizon,
 }
 
+impl<'de> serde::Deserialize<'de> for VisualizerStyle {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "mirror_horizon" => Self::MirrorHorizon,
+            // Fallback cleanly for legacy removed styles (`silk_particle_flow`, `cloud_transfer`).
+            _ => Self::DotMatrixWave,
+        })
+    }
+}
+
 impl VisualizerStyle {
-    pub const ALL: [Self; 4] = [
-        Self::DotMatrixWave,
-        Self::SilkParticleFlow,
-        Self::CloudTransfer,
-        Self::MirrorHorizon,
-    ];
+    pub const ALL: [Self; 2] = [Self::DotMatrixWave, Self::MirrorHorizon];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::DotMatrixWave => "Dot Matrix Wave",
-            Self::SilkParticleFlow => "Silk Particle Flow",
-            Self::CloudTransfer => "Cloud Transfer",
+            Self::DotMatrixWave => "Dot Matrix",
             Self::MirrorHorizon => "Mirror Horizon",
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
-            Self::DotMatrixWave => "Dot Matrix",
-            Self::SilkParticleFlow => "Silk Flow",
-            Self::CloudTransfer => "Cloud Xfer",
-            Self::MirrorHorizon => "Horizon",
+            Self::DotMatrixWave => "Dots",
+            Self::MirrorHorizon => "Mirror",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
-            Self::DotMatrixWave => Self::SilkParticleFlow,
-            Self::SilkParticleFlow => Self::CloudTransfer,
-            Self::CloudTransfer => Self::MirrorHorizon,
+            Self::DotMatrixWave => Self::MirrorHorizon,
             Self::MirrorHorizon => Self::DotMatrixWave,
         }
     }
@@ -441,12 +440,22 @@ impl Default for AudioPreferences {
     }
 }
 
+/// Bounds for the global UI zoom factor (`80%..160%`).
+pub const MIN_UI_SCALE: f32 = 0.80;
+pub const MAX_UI_SCALE: f32 = 1.60;
+
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
 /// Top-level application preferences stored in `preferences.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppPreferences {
     pub default_outbound_account: Option<AccountId>,
     pub close_to_tray: bool,
     pub do_not_disturb: bool,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
     pub audio: AudioPreferences,
 }
 
@@ -456,6 +465,7 @@ impl Default for AppPreferences {
             default_outbound_account: None,
             close_to_tray: true,
             do_not_disturb: false,
+            ui_scale: 1.0,
             audio: AudioPreferences::default(),
         }
     }

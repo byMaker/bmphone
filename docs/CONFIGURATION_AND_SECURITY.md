@@ -6,7 +6,7 @@
 
 - **Configuration (`~/.config/bmphone/`):**
   - `accounts.json` — Secret-free multi-account SIP profiles (`AccountProfile`) including per-account `preferred_codecs` order (`Opus`, `G.722`, `PCMU`, `PCMA`), `dtmf_mode` (`rfc4733`, `sip_info`, `dual`), TLS options (`tls_server_name`, `tls_accept_invalid_certs`), and SRTP policy.
-  - `preferences.json` — Default outbound line, close-to-tray policy, DND flag, audio/ringtone devices, `mic_gain_db` / `speaker_gain_db`, `AEC3` toggle, and selected `VisualizerStyle`.
+  - `preferences.json` — Default outbound line, close-to-tray policy, DND flag, persisted `ui_scale` (`0.80..=1.60`), audio/ringtone devices, `mic_gain_db` / `speaker_gain_db`, `AEC3` toggle, and selected `VisualizerStyle`.
 - **Application Data (`~/.local/share/bmphone/`):**
   - `contacts.json` — Directory entries (`ContactEntry`) with optional per-contact preferred outbound account.
   - `recents.json` — Bounded call history (`MAX_RECENTS_ENTRIES = 500`).

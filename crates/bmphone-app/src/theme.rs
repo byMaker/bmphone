@@ -13,6 +13,7 @@ use egui::{
 /// Semantic color palette matching Ubuntu GNOME (Libadwaita + Yaru).
 #[derive(Debug, Clone, Copy)]
 pub struct GnomeYaruPalette {
+    pub is_dark: bool,
     pub bg_window: Color32,
     pub bg_card: Color32,
     pub bg_subtle: Color32,
@@ -25,12 +26,14 @@ pub struct GnomeYaruPalette {
     pub blue_peer: Color32,
     pub amber_warn: Color32,
     pub red_danger: Color32,
+    pub shadow_soft: Color32,
 }
 
 impl GnomeYaruPalette {
     pub fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Dark => Self {
+                is_dark: true,
                 bg_window: Color32::from_rgb(34, 34, 34),
                 bg_card: Color32::from_rgb(46, 46, 46),
                 bg_subtle: Color32::from_rgb(56, 56, 56),
@@ -43,8 +46,10 @@ impl GnomeYaruPalette {
                 blue_peer: Color32::from_rgb(98, 160, 234),
                 amber_warn: Color32::from_rgb(245, 194, 17),
                 red_danger: Color32::from_rgb(198, 46, 36),
+                shadow_soft: Color32::from_black_alpha(52),
             },
             ThemeMode::Light => Self {
+                is_dark: false,
                 bg_window: Color32::from_rgb(245, 245, 244),
                 bg_card: Color32::from_rgb(255, 255, 255),
                 bg_subtle: Color32::from_rgb(239, 239, 238),
@@ -57,6 +62,7 @@ impl GnomeYaruPalette {
                 blue_peer: Color32::from_rgb(43, 125, 233),
                 amber_warn: Color32::from_rgb(217, 130, 11),
                 red_danger: Color32::from_rgb(179, 38, 30),
+                shadow_soft: Color32::from_black_alpha(16),
             },
         }
     }
@@ -83,6 +89,7 @@ pub fn install_ui_fonts(ctx: &Context, fonts: SystemUiFonts) {
             family.insert(0, "system-mono".to_owned());
         }
     }
+    egui_phosphor::add_to_fonts(&mut defs, egui_phosphor::Variant::Regular);
     ctx.set_fonts(defs);
 }
 
@@ -104,6 +111,7 @@ pub fn apply_gnome_yaru_theme(ctx: &Context, mode: ThemeMode) -> GnomeYaruPalett
     visuals.window_corner_radius = CornerRadius::same(14);
     visuals.menu_corner_radius = CornerRadius::same(12);
     visuals.window_stroke = Stroke::new(1.0_f32, pal.border);
+    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
 
     let rounding = CornerRadius::same(10);
     visuals.widgets.noninteractive.bg_fill = pal.bg_card;
@@ -118,23 +126,30 @@ pub fn apply_gnome_yaru_theme(ctx: &Context, mode: ThemeMode) -> GnomeYaruPalett
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.fg_primary);
     visuals.widgets.inactive.corner_radius = rounding;
 
-    visuals.widgets.hovered.bg_fill = pal.bg_subtle;
-    visuals.widgets.hovered.weak_bg_fill = pal.bg_subtle;
+    visuals.widgets.hovered.bg_fill = pal.bg_card;
+    visuals.widgets.hovered.weak_bg_fill = pal.bg_card;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent_yaru);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.fg_primary);
     visuals.widgets.hovered.corner_radius = rounding;
 
+    let active_tint = if pal.is_dark {
+        Color32::from_rgb(76, 54, 46)
+    } else {
+        Color32::from_rgb(252, 236, 229)
+    };
     // `Visuals::strong_text_color()` reads `widgets.active.fg_stroke`, so keep it `pal.fg_primary`!
-    visuals.widgets.active.bg_fill = pal.bg_subtle;
-    visuals.widgets.active.weak_bg_fill = pal.bg_subtle;
+    visuals.widgets.active.bg_fill = active_tint;
+    visuals.widgets.active.weak_bg_fill = active_tint;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent_yaru);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.fg_primary);
     visuals.widgets.active.corner_radius = rounding;
+    visuals.widgets.open = visuals.widgets.active;
 
     let mut style = Style {
         visuals,
         ..Style::default()
     };
+    style.interaction.selectable_labels = false;
     style.spacing.item_spacing = egui::vec2(8.0, 9.0);
     style.spacing.button_padding = egui::vec2(12.0, 8.0);
     style.spacing.window_margin = Margin::same(0);

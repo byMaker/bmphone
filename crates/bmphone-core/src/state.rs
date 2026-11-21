@@ -97,6 +97,43 @@ pub struct ActiveCallLine {
     pub last_transfer_status: Option<String>,
 }
 
+/// Semantic terminal classification of a recently finished call for post-call UI activity screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalCallState {
+    /// Connected call ended normally (`BYE` / `200 OK`).
+    Ended,
+    /// Outbound call hung up locally before remote answer.
+    Cancelled,
+    /// Unanswered inbound call ended by the remote caller.
+    Missed,
+    /// Remote line is busy (`486 Busy Here` / `600 Busy Everywhere`).
+    Busy,
+    /// Remote party did not answer before timeout (`408 Request Timeout`).
+    NoAnswer,
+    /// Remote party explicitly rejected the call (`603 Decline`).
+    Declined,
+    /// Subscriber not found, temporarily unavailable, or unreachable (`404`, `410`, `480`, `484`, `502`, `503`, `604`).
+    Unavailable,
+    /// Any other SIP/transport/media error.
+    Failed,
+}
+
+/// Ephemeral summary of the most recently ended call for post-call status UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastCallOutcome {
+    pub seq: u64,
+    pub account_id: AccountId,
+    pub account_label: String,
+    pub peer_display: Option<String>,
+    pub peer_target: String,
+    pub direction: CallDirectionRecord,
+    pub state: TerminalCallState,
+    pub status_code: Option<u16>,
+    pub reason: String,
+    pub duration_secs: u32,
+    pub ended_at_epoch_ms: u64,
+}
+
 /// Complete immutable snapshot rendered by `bmphone-app`.
 #[derive(Debug, Clone)]
 pub struct AppStateSnapshot {
@@ -107,6 +144,7 @@ pub struct AppStateSnapshot {
     pub recents: Vec<CallHistoryEntry>,
     pub active_calls: Vec<ActiveCallLine>,
     pub focused_call: Option<(AccountId, String)>,
+    pub last_call_outcome: Option<LastCallOutcome>,
     pub last_black_box_call: Option<(AccountId, String)>,
     pub muted: bool,
     pub preferences: AppPreferences,
@@ -197,6 +235,9 @@ pub enum UiCommand {
     SetVisualizerStyle {
         style: VisualizerStyle,
     },
+    SetUiScale {
+        scale: f32,
+    },
     SetAecEnabled {
         enabled: bool,
     },
@@ -219,6 +260,7 @@ pub enum UiCommand {
     PlayDtmfFeedback {
         digit: char,
     },
+    DismissLastCallOutcome,
     ReconnectNetwork,
     Shutdown,
 }

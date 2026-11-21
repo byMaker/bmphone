@@ -30,7 +30,7 @@ use bmsip_media::DtmfDigit;
 use crate::error::CoreError;
 use crate::state::{
     AccountRegistrationStatus, AccountRuntimeSummary, ActiveCallLine, AppStateSnapshot,
-    CallLinePhase, UiCommand,
+    CallLinePhase, LastCallOutcome, TerminalCallState, UiCommand,
 };
 use crate::uri_util::{extract_peer_identity, resolve_dial_target_uri};
 
@@ -71,6 +71,7 @@ struct TrackedCall {
     negotiated_codec: Option<String>,
     srtp_active: bool,
     locally_declined: bool,
+    locally_cancelled: bool,
     tx_dtmf: String,
     rx_dtmf: String,
     last_transfer_status: Option<String>,
@@ -95,6 +96,8 @@ pub struct PhoneController {
     failed_accounts: HashMap<AccountId, AccountRegistrationStatus>,
     calls: Vec<TrackedCall>,
     focused_call: Option<(AccountId, String)>,
+    last_call_outcome: Option<LastCallOutcome>,
+    outcome_seq: u64,
     black_box_order: VecDeque<(AccountId, String)>,
     black_boxes: HashMap<(AccountId, String), String>,
     next_id_seq: u64,
@@ -139,6 +142,8 @@ impl PhoneController {
             failed_accounts: HashMap::new(),
             calls: Vec::new(),
             focused_call: None,
+            last_call_outcome: None,
+            outcome_seq: 0,
             black_box_order: VecDeque::new(),
             black_boxes: HashMap::new(),
             next_id_seq: 1,
@@ -420,6 +425,7 @@ impl PhoneController {
                 running
                     .pending_outbound
                     .push_back((matched_display, canonical_target.clone()));
+                self.last_call_outcome = None;
 
                 self.logs.push(
                     LogLevel::Info,
@@ -439,6 +445,7 @@ impl PhoneController {
                 {
                     return Err(CoreError::CallNotFound(call_id));
                 }
+                self.last_call_outcome = None;
                 self.hold_all_except(Some((&account_id, &call_id)));
                 if let Some(running) = self.engines.get(&account_id) {
                     running.engine.send_command(EngineCommand::Answer {
@@ -462,10 +469,15 @@ impl PhoneController {
                     .iter_mut()
                     .find(|c| c.account_id == account_id && c.call_id == call_id)
                 {
-                    if call.direction == CallDirectionRecord::Inbound
-                        && call.connected_at_epoch_ms.is_none()
-                    {
-                        call.locally_declined = true;
+                    if call.connected_at_epoch_ms.is_none() {
+                        match call.direction {
+                            CallDirectionRecord::Inbound => {
+                                call.locally_declined = true;
+                            }
+                            CallDirectionRecord::Outbound => {
+                                call.locally_cancelled = true;
+                            }
+                        }
                     }
                 }
                 self.notifications
@@ -714,6 +726,19 @@ impl PhoneController {
                 self.storage.save_preferences(&self.preferences)?;
                 Ok(None)
             }
+            UiCommand::SetUiScale { scale } => {
+                let clamped = if scale.is_finite() {
+                    ((scale.clamp(bmphone_storage::MIN_UI_SCALE, bmphone_storage::MAX_UI_SCALE))
+                        * 100.0)
+                        .round()
+                        / 100.0
+                } else {
+                    1.0
+                };
+                self.preferences.ui_scale = clamped;
+                self.storage.save_preferences(&self.preferences)?;
+                Ok(None)
+            }
             UiCommand::SetAecEnabled { enabled } => {
                 self.preferences.audio.aec3_enabled = enabled;
                 self.storage.save_preferences(&self.preferences)?;
@@ -785,6 +810,10 @@ impl PhoneController {
                 if let Some(rt) = &self.audio_runtime {
                     rt.play_dtmf_tone(digit);
                 }
+                Ok(None)
+            }
+            UiCommand::DismissLastCallOutcome => {
+                self.last_call_outcome = None;
                 Ok(None)
             }
             UiCommand::ReconnectNetwork => {
@@ -888,6 +917,7 @@ impl PhoneController {
             recents: self.recents.clone(),
             active_calls,
             focused_call: self.focused_call.clone(),
+            last_call_outcome: self.last_call_outcome.clone(),
             last_black_box_call,
             muted: self.audio_hub.is_muted(),
             preferences: self.preferences.clone(),
@@ -1199,6 +1229,7 @@ impl PhoneController {
                     negotiated_codec: None,
                     srtp_active: srtp_configured,
                     locally_declined: false,
+                    locally_cancelled: false,
                     tx_dtmf: String::new(),
                     rx_dtmf: String::new(),
                     last_transfer_status: None,
@@ -1242,6 +1273,8 @@ impl PhoneController {
                     return;
                 }
 
+                self.last_call_outcome = None;
+
                 if let Some(running) = self.engines.get(account_id) {
                     let _ = running.engine.send_command(EngineCommand::Ring {
                         call_id: call_id.clone(),
@@ -1280,6 +1313,7 @@ impl PhoneController {
                     negotiated_codec: None,
                     srtp_active: srtp_configured,
                     locally_declined: false,
+                    locally_cancelled: false,
                     tx_dtmf: String::new(),
                     rx_dtmf: String::new(),
                     last_transfer_status: None,
@@ -1401,12 +1435,39 @@ impl PhoneController {
                 {
                     let finished = self.calls.remove(pos);
                     let now_ms = now_epoch_ms();
+                    let was_connected = finished.connected_at_epoch_ms.is_some();
                     let duration_secs = finished
                         .connected_at_epoch_ms
                         .map(|conn| (now_ms.saturating_sub(conn) / 1_000) as u32)
                         .unwrap_or(0);
 
-                    let outcome = if finished.connected_at_epoch_ms.is_some() {
+                    if self.calls.is_empty() {
+                        if let Some(term_state) = classify_terminal_call_state(
+                            was_connected,
+                            finished.direction,
+                            finished.locally_declined,
+                            finished.locally_cancelled,
+                            status_code,
+                            &reason,
+                        ) {
+                            self.outcome_seq = self.outcome_seq.saturating_add(1);
+                            self.last_call_outcome = Some(LastCallOutcome {
+                                seq: self.outcome_seq,
+                                account_id: finished.account_id.clone(),
+                                account_label: finished.account_label.clone(),
+                                peer_display: finished.peer_display.clone(),
+                                peer_target: finished.peer_target.clone(),
+                                direction: finished.direction,
+                                state: term_state,
+                                status_code,
+                                reason: reason.clone(),
+                                duration_secs,
+                                ended_at_epoch_ms: now_ms,
+                            });
+                        }
+                    }
+
+                    let outcome = if was_connected {
                         CallOutcomeRecord::Answered
                     } else if finished.direction == CallDirectionRecord::Inbound {
                         if finished.locally_declined {
@@ -1800,4 +1861,167 @@ fn build_codec_list(choices: &[CodecChoice]) -> Vec<RtpCodec> {
     codecs.push(RtpCodec::cn());
     codecs.push(RtpCodec::telephone_event(101));
     codecs
+}
+
+pub(crate) fn classify_terminal_call_state(
+    was_connected: bool,
+    direction: CallDirectionRecord,
+    locally_declined: bool,
+    locally_cancelled: bool,
+    status_code: Option<u16>,
+    reason: &str,
+) -> Option<TerminalCallState> {
+    if was_connected {
+        return Some(TerminalCallState::Ended);
+    }
+    if direction == CallDirectionRecord::Inbound {
+        return if locally_declined {
+            None
+        } else {
+            Some(TerminalCallState::Missed)
+        };
+    }
+    if locally_cancelled || status_code == Some(487) {
+        return Some(TerminalCallState::Cancelled);
+    }
+    match status_code {
+        Some(486 | 600) => Some(TerminalCallState::Busy),
+        Some(603) => Some(TerminalCallState::Declined),
+        Some(408) => Some(TerminalCallState::NoAnswer),
+        Some(404 | 410 | 480 | 484 | 502 | 503 | 604) => Some(TerminalCallState::Unavailable),
+        _ if reason.to_ascii_lowercase().contains("no answer") => Some(TerminalCallState::NoAnswer),
+        _ => Some(TerminalCallState::Failed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_state_classification_covers_post_call_outcomes() {
+        assert_eq!(
+            classify_terminal_call_state(
+                true,
+                CallDirectionRecord::Outbound,
+                false,
+                false,
+                Some(200),
+                "BYE"
+            ),
+            Some(TerminalCallState::Ended)
+        );
+        assert_eq!(
+            classify_terminal_call_state(
+                false,
+                CallDirectionRecord::Outbound,
+                false,
+                true,
+                Some(487),
+                "Cancelled"
+            ),
+            Some(TerminalCallState::Cancelled)
+        );
+        assert_eq!(
+            classify_terminal_call_state(
+                false,
+                CallDirectionRecord::Inbound,
+                true,
+                false,
+                Some(603),
+                "Decline"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_terminal_call_state(
+                false,
+                CallDirectionRecord::Inbound,
+                false,
+                false,
+                Some(487),
+                "Cancelled"
+            ),
+            Some(TerminalCallState::Missed)
+        );
+        assert_eq!(
+            classify_terminal_call_state(
+                false,
+                CallDirectionRecord::Outbound,
+                false,
+                false,
+                Some(486),
+                "Busy Here"
+            ),
+            Some(TerminalCallState::Busy)
+        );
+        assert_eq!(
+            classify_terminal_call_state(
+                false,
+                CallDirectionRecord::Outbound,
+                false,
+                false,
+                Some(600),
+                "Busy Everywhere"
+            ),
+            Some(TerminalCallState::Busy)
+        );
+        assert_eq!(
+            classify_terminal_call_state(
+                false,
+                CallDirectionRecord::Outbound,
+                false,
+                false,
+                Some(408),
+                "Request Timeout"
+            ),
+            Some(TerminalCallState::NoAnswer)
+        );
+        assert_eq!(
+            classify_terminal_call_state(
+                false,
+                CallDirectionRecord::Outbound,
+                false,
+                false,
+                Some(603),
+                "Decline"
+            ),
+            Some(TerminalCallState::Declined)
+        );
+        for code in [404, 480, 503] {
+            assert_eq!(
+                classify_terminal_call_state(
+                    false,
+                    CallDirectionRecord::Outbound,
+                    false,
+                    false,
+                    Some(code),
+                    "Unavailable"
+                ),
+                Some(TerminalCallState::Unavailable)
+            );
+        }
+        assert_eq!(
+            classify_terminal_call_state(
+                false,
+                CallDirectionRecord::Outbound,
+                false,
+                false,
+                Some(500),
+                "Server Internal Error"
+            ),
+            Some(TerminalCallState::Failed)
+        );
+        assert_eq!(
+            classify_terminal_call_state(
+                false,
+                CallDirectionRecord::Outbound,
+                false,
+                false,
+                None,
+                "Transport timeout"
+            ),
+            Some(TerminalCallState::Failed)
+        );
+    }
 }

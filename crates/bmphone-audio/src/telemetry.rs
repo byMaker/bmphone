@@ -46,7 +46,7 @@ impl SharedVoiceTelemetry {
         self.tx_b0.store(to_q10000(bands[0]), Ordering::Relaxed);
         self.tx_b1.store(to_q10000(bands[1]), Ordering::Relaxed);
         self.tx_b2.store(to_q10000(bands[2]), Ordering::Relaxed);
-        if rms > 0.0 {
+        if rms > 0.05 {
             self.tx_seq.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -139,20 +139,25 @@ pub fn compute_frame_vis_metrics(samples: &[i16]) -> (f32, [f32; 3]) {
     let rms_mid = (mid_sq * inv_n).sqrt() as f32;
     let rms_high = (high_sq * inv_n).sqrt() as f32;
 
-    let norm_rms = rms_to_perceptual(rms, -56.0, -8.0);
-    let b0 = rms_to_perceptual(rms_low, -58.0, -10.0);
-    let b1 = rms_to_perceptual(rms_mid, -58.0, -10.0);
-    let b2 = rms_to_perceptual(rms_high, -60.0, -12.0);
+    let norm_rms = rms_to_perceptual(rms, -51.0, -8.0);
+    let b0 = rms_to_perceptual(rms_low, -53.0, -10.0);
+    let b1 = rms_to_perceptual(rms_mid, -53.0, -10.0);
+    let b2 = rms_to_perceptual(rms_high, -55.0, -12.0);
     (norm_rms, [b0, b1, b2])
 }
 
-/// Maps linear `0.0..=1.0` RMS amplitude onto perceptual logarithmic `dBFS` motion.
+/// Maps linear `0.0..=1.0` RMS amplitude onto perceptual logarithmic `dBFS` motion with a soft noise-floor knee.
 fn rms_to_perceptual(rms: f32, floor_db: f32, ceil_db: f32) -> f32 {
     if !rms.is_finite() || rms <= 1e-6 {
         return 0.0;
     }
     let db = 20.0 * rms.log10();
-    ((db - floor_db) / (ceil_db - floor_db)).clamp(0.0, 1.0)
+    let u = ((db - floor_db) / (ceil_db - floor_db)).clamp(0.0, 1.0);
+    if u < 0.15 {
+        u * (u / 0.15)
+    } else {
+        u
+    }
 }
 
 #[cfg(test)]

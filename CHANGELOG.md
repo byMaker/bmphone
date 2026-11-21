@@ -5,6 +5,16 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-11-22
+
+### Added
+- `bmphone-core`: added terminal call state classification (`TerminalCallState`, `LastCallOutcome`, `UiCommand::DismissLastCallOutcome`) and persisted `UiCommand::SetUiScale` (`0.80..=1.60`).
+- `bmphone-app`: added resizable window bounds (`384x560`..`840x1280 px`), UI scaling (`80%..160%`), Phosphor icon integration (`egui-phosphor`), floating account switcher, post-call & call-setup status screens, and a centered delete confirmation modal.
+
+### Changed
+- `bmphone-app`: unified button/input geometry, pointer cursors, and section fade transitions, and restricted the ambient voice visualizer to the active call screen.
+- `bmphone-storage`, `bmphone-audio`, & `bmphone-app::visualizer`: added `AppPreferences::ui_scale`, streamlined visualizers to `Dot Matrix` and `Mirror Horizon` (with legacy JSON deserialization fallback), raised the `dBFS` soft noise-floor knee (`-51..-8 dBFS`), and smoothed envelope/wavefront motion to eliminate micro-spikes.
+
 ## [0.5.2] - 2026-11-21
 
 ### Fixed

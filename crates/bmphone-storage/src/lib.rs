@@ -13,6 +13,7 @@ pub use error::StorageError;
 pub use models::{
     AccountId, AccountProfile, AppPreferences, AudioPreferences, CallDirectionRecord,
     CallHistoryEntry, CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, DtmfMode,
-    RecentsFilter, SipTransportKind, SrtpPolicy, VisualizerConfig, VisualizerStyle,
+    RecentsFilter, SipTransportKind, SrtpPolicy, VisualizerConfig, VisualizerStyle, MAX_UI_SCALE,
+    MIN_UI_SCALE,
 };
 pub use store::StorageManager;

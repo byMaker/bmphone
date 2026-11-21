@@ -11,4 +11,5 @@ path = "src/main.rs"
 [dependencies]
 bmphone-core.workspace = true
 egui.workspace = true
+egui-phosphor.workspace = true
 eframe.workspace = true

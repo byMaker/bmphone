@@ -83,6 +83,12 @@ fn main() -> ExitCode {
         }
     };
 
+    let boot_scale = controller
+        .snapshot()
+        .preferences
+        .ui_scale
+        .clamp(bmphone_core::MIN_UI_SCALE, bmphone_core::MAX_UI_SCALE);
+
     let theme_detector = Arc::new(LinuxThemeDetector::new());
     let system_fonts = load_linux_ui_fonts();
 
@@ -91,8 +97,10 @@ fn main() -> ExitCode {
         .with_app_id("bmphone")
         .with_decorations(false)
         .with_transparent(true)
-        .with_inner_size([420.0, 640.0])
-        .with_min_inner_size([384.0, 560.0])
+        .with_resizable(true)
+        .with_inner_size([420.0 * boot_scale, 640.0 * boot_scale])
+        .with_min_inner_size([384.0 * boot_scale, 560.0 * boot_scale])
+        .with_max_inner_size([840.0 * boot_scale, 1280.0 * boot_scale])
         .with_icon(Arc::new(theme::build_window_icon()));
 
     let native_options = eframe::NativeOptions {
@@ -108,6 +116,7 @@ fn main() -> ExitCode {
         native_options,
         Box::new(move |cc| {
             theme::install_ui_fonts(&cc.egui_ctx, system_fonts);
+            cc.egui_ctx.set_zoom_factor(boot_scale);
 
             let egui_ctx = cc.egui_ctx.clone();
             let _ = thread::Builder::new()

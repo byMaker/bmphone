@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.2"
+version = "0.6.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -33,4 +33,5 @@ rtrb = "0.3"
 cpal = "0.15"
 ab_glyph = "0.2"
 egui = "0.31"
+egui-phosphor = { version = "0.9", default-features = false, features = ["regular"] }
 eframe = { version = "0.31", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }

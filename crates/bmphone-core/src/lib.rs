@@ -26,12 +26,12 @@ pub use bmphone_storage::{
     AccountId, AccountProfile, AppPreferences, AudioPreferences, CallDirectionRecord,
     CallHistoryEntry, CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, DtmfMode,
     RecentsFilter, SipTransportKind, SrtpPolicy, StorageError, StorageManager, VisualizerConfig,
-    VisualizerStyle,
+    VisualizerStyle, MAX_UI_SCALE, MIN_UI_SCALE,
 };
 pub use controller::{ControllerDeps, PhoneController};
 pub use error::CoreError;
 pub use state::{
     AccountRegistrationStatus, AccountRuntimeSummary, ActiveCallLine, AppStateSnapshot,
-    CallLinePhase, UiCommand,
+    CallLinePhase, LastCallOutcome, TerminalCallState, UiCommand,
 };
 pub use uri_util::{extract_peer_identity, resolve_dial_target_uri};
