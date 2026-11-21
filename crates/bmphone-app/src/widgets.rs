@@ -166,16 +166,16 @@ pub fn paint_call_arrow(painter: &Painter, center: Pos2, size: f32, inbound: boo
     }
 }
 
-/// Standard Libadwaita rounded white/dark card container (`14px` corner radius).
+/// Standard Libadwaita rounded white/dark card container (`16px` corner radius).
 pub fn card_frame(pal: &GnomeYaruPalette) -> Frame {
     Frame::new()
         .fill(pal.bg_card)
         .stroke(Stroke::new(1.0_f32, pal.border))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(12))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::same(14))
 }
 
-/// Libadwaita-style segmented tab track (`36px` tall) with an elevated active card pill.
+/// Libadwaita-style segmented tab track (`42px` tall) with an elevated active card pill.
 pub fn segmented_tabs<T: Copy + PartialEq>(
     ui: &mut Ui,
     pal: &GnomeYaruPalette,
@@ -184,8 +184,8 @@ pub fn segmented_tabs<T: Copy + PartialEq>(
     current: &mut T,
 ) -> bool {
     let total_w = ui.available_width();
-    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 36.0), Sense::hover());
-    paint_segmented_track(ui, pal, id_salt, track_rect, 11, 8, 13.0, items, current)
+    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 42.0), Sense::hover());
+    paint_segmented_track(ui, pal, id_salt, track_rect, 12, 9, 14.5, items, current)
 }
 
 /// Compact horizontal setting row with a left muted label and right-aligned pill switcher.
@@ -199,12 +199,12 @@ pub fn inline_pill_selector<T: Copy + PartialEq>(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.5).color(pal.fg_muted));
+        ui.label(RichText::new(label).size(14.0).color(pal.fg_muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let group_w = (items.len() as f32 * 58.0).min(ui.available_width().max(110.0));
-            let (track_rect, _) = ui.allocate_exact_size(Vec2::new(group_w, 28.0), Sense::hover());
+            let group_w = (items.len() as f32 * 68.0).min(ui.available_width().max(140.0));
+            let (track_rect, _) = ui.allocate_exact_size(Vec2::new(group_w, 34.0), Sense::hover());
             changed =
-                paint_segmented_track(ui, pal, id_salt, track_rect, 9, 6, 12.0, items, current);
+                paint_segmented_track(ui, pal, id_salt, track_rect, 10, 7, 13.5, items, current);
         });
     });
     changed
@@ -283,7 +283,7 @@ fn paint_segmented_track<T: Copy + PartialEq>(
     changed
 }
 
-/// Clean rounded input field (`36px` tall) with focus-reactive Yaru border and optional trailing Keyring lock icon.
+/// Clean rounded input field (`42px` tall) with focus-reactive Yaru border and optional trailing Keyring lock icon.
 pub fn styled_input(
     ui: &mut Ui,
     pal: &GnomeYaruPalette,
@@ -324,10 +324,10 @@ pub fn styled_input_with(
         pal.border
     };
 
-    let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(width.max(48.0), 36.0), Sense::hover());
+    let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(width.max(48.0), 42.0), Sense::hover());
     ui.painter().rect(
         outer_rect,
-        CornerRadius::same(10),
+        CornerRadius::same(11),
         pal.bg_input,
         Stroke::new(1.0_f32, border_col),
         StrokeKind::Inside,
@@ -338,12 +338,12 @@ pub fn styled_input_with(
         ui.memory_mut(|m| m.request_focus(edit_id));
     }
 
-    let lock_pad = if trailing_lock { 24.0 } else { 0.0 };
+    let lock_pad = if trailing_lock { 28.0 } else { 0.0 };
     let text_rect = Rect::from_min_max(
-        Pos2::new(outer_rect.left() + 10.0, outer_rect.top() + 5.0),
+        Pos2::new(outer_rect.left() + 12.0, outer_rect.top() + 6.0),
         Pos2::new(
-            outer_rect.right() - 10.0 - lock_pad,
-            outer_rect.bottom() - 5.0,
+            outer_rect.right() - 12.0 - lock_pad,
+            outer_rect.bottom() - 6.0,
         ),
     );
 
@@ -371,14 +371,14 @@ pub fn styled_input_with(
         .inner;
 
     if trailing_lock {
-        let lock_center = Pos2::new(outer_rect.right() - 16.0, outer_rect.center().y);
-        paint_lock_badge(ui.painter(), lock_center, 15.0, pal.fg_muted);
+        let lock_center = Pos2::new(outer_rect.right() - 18.0, outer_rect.center().y);
+        paint_lock_badge(ui.painter(), lock_center, 17.0, pal.fg_muted);
     }
 
     text_resp
 }
 
-/// Full-width solid rounded CTA button (`11px` radius) with explicit white text.
+/// Full-width solid rounded CTA button (`12px` radius) with explicit white text.
 pub fn solid_button(ui: &mut Ui, label: &str, fill: Color32, height: f32) -> Response {
     solid_button_sized(ui, label, fill, Vec2::new(ui.available_width(), height))
 }
@@ -394,12 +394,12 @@ pub fn solid_button_sized(ui: &mut Ui, label: &str, fill: Color32, size: Vec2) -
         fill
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(11), bg);
+    painter.rect_filled(rect, CornerRadius::same(12), bg);
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(13.5),
+        FontId::proportional(15.0),
         Color32::WHITE,
     );
     resp
@@ -419,7 +419,7 @@ pub fn outline_pill_button(
         label,
         active,
         Vec2::new(ui.available_width(), height),
-        13.0,
+        14.5,
     )
 }
 
@@ -491,7 +491,7 @@ pub fn circle_icon_button(
     resp
 }
 
-/// Divided Libadwaita bottom navigation bar (`42px` tall) with subtle top accent line.
+/// Divided Libadwaita bottom navigation bar (`50px` tall) with subtle top accent line.
 pub fn bottom_nav_bar<T: Copy + PartialEq>(
     ui: &mut Ui,
     pal: &GnomeYaruPalette,
@@ -502,7 +502,7 @@ pub fn bottom_nav_bar<T: Copy + PartialEq>(
         return None;
     }
 
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::hover());
     ui.painter().rect_filled(
         rect,
         CornerRadius {
@@ -562,7 +562,7 @@ pub fn bottom_nav_bar<T: Copy + PartialEq>(
             col_rect.center(),
             Align2::CENTER_CENTER,
             *label,
-            FontId::proportional(13.0),
+            FontId::proportional(14.5),
             label_col,
         );
 

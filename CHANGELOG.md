@@ -5,6 +5,12 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-11-21
+
+### Changed
+- `bmphone-app`: enlarged default window geometry (`420x640 px`, min `384x560 px`), proportional/monospace font scale (`15.0 px` body, `19.0 px` headings), HeaderBar controls, segmented tabs, input boxes, and call action pills for improved readability on desktop displays.
+- `README.md`: trimmed visualizer feature pitch to keep project documentation focused on core SIP telephony, security, and desktop integration.
+
 ## [0.2.1] - 2026-11-21
 
 ### Fixed

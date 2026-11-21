@@ -210,24 +210,24 @@ impl BmphoneApp {
             let pill_resp = Frame::new()
                 .fill(pal.bg_subtle)
                 .stroke(Stroke::new(1.0_f32, pal.border))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::symmetric(10, 5))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::symmetric(12, 7))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = 7.0;
                         let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(9.0, 16.0), Sense::hover());
                         ui.painter()
-                            .circle_filled(dot_rect.center(), 4.0, dot_color);
+                            .circle_filled(dot_rect.center(), 4.5, dot_color);
                         ui.label(
                             RichText::new(pill_text)
-                                .size(12.5)
+                                .size(14.0)
                                 .color(pal.fg_primary)
                                 .strong(),
                         );
                         let (chev_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
-                        paint_chevron_down(ui.painter(), chev_rect.center(), 10.0, pal.fg_muted);
+                            ui.allocate_exact_size(Vec2::new(12.0, 16.0), Sense::hover());
+                        paint_chevron_down(ui.painter(), chev_rect.center(), 11.5, pal.fg_muted);
                     });
                 })
                 .response
@@ -238,18 +238,18 @@ impl BmphoneApp {
             }
 
             let show_return_call = !snap.active_calls.is_empty() && self.dismiss_call_overlay;
-            let right_reserve = if show_return_call { 126.0 } else { 66.0 };
+            let right_reserve = if show_return_call { 144.0 } else { 78.0 };
             let drag_w = (ui.available_width() - right_reserve).max(8.0);
             let (_, drag_resp) =
-                ui.allocate_exact_size(Vec2::new(drag_w, 28.0), Sense::click_and_drag());
+                ui.allocate_exact_size(Vec2::new(drag_w, 34.0), Sense::click_and_drag());
             if drag_resp.drag_started() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if circle_icon_button(ui, &pal, 28.0, false, |p, c, col| {
-                    paint_close_x(p, c, 12.0, col);
+                ui.spacing_mut().item_spacing.x = 7.0;
+                if circle_icon_button(ui, &pal, 34.0, false, |p, c, col| {
+                    paint_close_x(p, c, 13.5, col);
                 })
                 .on_hover_text(if snap.preferences.close_to_tray && snap.tray_available {
                     "Hide to tray"
@@ -263,8 +263,8 @@ impl BmphoneApp {
 
                 let pad_active = self.tab == PrimaryTab::Dialpad
                     && (snap.active_calls.is_empty() || self.dismiss_call_overlay);
-                if circle_icon_button(ui, &pal, 28.0, pad_active, |p, c, col| {
-                    paint_hash_icon(p, c, 12.5, col);
+                if circle_icon_button(ui, &pal, 34.0, pad_active, |p, c, col| {
+                    paint_hash_icon(p, c, 14.5, col);
                 })
                 .on_hover_text("Dialpad")
                 .clicked()
@@ -282,7 +282,7 @@ impl BmphoneApp {
                         ui,
                         &format!("Call ({})", snap.active_calls.len()),
                         pal.green_online,
-                        Vec2::new(56.0, 28.0),
+                        Vec2::new(66.0, 32.0),
                     )
                     .clicked()
                 {
@@ -471,7 +471,7 @@ impl BmphoneApp {
                     .unwrap_or(&selected.peer_target);
                 ui.label(
                     RichText::new(name)
-                        .size(16.5)
+                        .size(18.5)
                         .color(pal.fg_primary)
                         .strong(),
                 );
@@ -487,7 +487,7 @@ impl BmphoneApp {
                         selected.account_label
                     ))
                     .monospace()
-                    .size(11.5)
+                    .size(13.0)
                     .color(pal.fg_muted),
                 );
             });
@@ -498,8 +498,8 @@ impl BmphoneApp {
                     &pal,
                     snap.preferences.audio.visualizer.style.label(),
                     false,
-                    Vec2::new(112.0, 26.0),
-                    11.0,
+                    Vec2::new(128.0, 30.0),
+                    12.5,
                 )
                 .on_hover_text("Click to cycle visualizer style")
                 .clicked()
@@ -590,7 +590,7 @@ impl BmphoneApp {
                 &pal,
                 if snap.muted { "Unmute" } else { "Mute" },
                 snap.muted,
-                34.0,
+                38.0,
             )
             .clicked()
             {
@@ -602,7 +602,7 @@ impl BmphoneApp {
                 &pal,
                 if is_held { "Resume" } else { "Hold" },
                 is_held,
-                34.0,
+                38.0,
             )
             .clicked()
             {
@@ -613,13 +613,13 @@ impl BmphoneApp {
                 });
             }
 
-            if outline_pill_button(&mut cols[2], &pal, "DTMF", self.show_incall_dtmf, 34.0)
+            if outline_pill_button(&mut cols[2], &pal, "DTMF", self.show_incall_dtmf, 38.0)
                 .clicked()
             {
                 self.show_incall_dtmf = !self.show_incall_dtmf;
             }
 
-            if outline_pill_button(&mut cols[3], &pal, "Xfer", self.show_incall_transfer, 34.0)
+            if outline_pill_button(&mut cols[3], &pal, "Xfer", self.show_incall_transfer, 38.0)
                 .clicked()
             {
                 self.show_incall_transfer = !self.show_incall_transfer;
@@ -627,7 +627,7 @@ impl BmphoneApp {
         });
 
         ui.add_space(6.0);
-        if solid_button(ui, "End Active Call", pal.red_danger, 40.0).clicked() {
+        if solid_button(ui, "End Active Call", pal.red_danger, 44.0).clicked() {
             self.dispatch(UiCommand::Hangup {
                 account_id: selected.account_id.clone(),
                 call_id: selected.call_id.clone(),
@@ -692,7 +692,7 @@ impl BmphoneApp {
     fn render_contacts_tab(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
         let pal = self.palette;
         ui.horizontal(|ui| {
-            let search_w = (ui.available_width() - 74.0).max(120.0);
+            let search_w = (ui.available_width() - 82.0).max(140.0);
             let search_resp = styled_input_with(
                 ui,
                 &pal,
@@ -715,7 +715,7 @@ impl BmphoneApp {
                 });
             }
 
-            if solid_button_sized(ui, "+ Add", pal.accent_yaru, Vec2::new(66.0, 36.0)).clicked() {
+            if solid_button_sized(ui, "+ Add", pal.accent_yaru, Vec2::new(74.0, 42.0)).clicked() {
                 self.contact_form_open = !self.contact_form_open;
                 if self.contact_form_open {
                     self.contact_draft = ContactDraft {
@@ -816,7 +816,7 @@ impl BmphoneApp {
                                 ui.label(
                                     RichText::new(&contact.target)
                                         .monospace()
-                                        .size(11.5)
+                                        .size(13.0)
                                         .color(pal.fg_muted),
                                 );
                             });
@@ -826,7 +826,7 @@ impl BmphoneApp {
                                     ui,
                                     "Call",
                                     pal.green_online,
-                                    Vec2::new(56.0, 28.0),
+                                    Vec2::new(64.0, 34.0),
                                 )
                                 .clicked()
                                 {
@@ -836,8 +836,8 @@ impl BmphoneApp {
                                         target: contact.target.clone(),
                                     });
                                 }
-                                if circle_icon_button(ui, &pal, 24.0, false, |p, c, col| {
-                                    paint_close_x(p, c, 9.5, col);
+                                if circle_icon_button(ui, &pal, 28.0, false, |p, c, col| {
+                                    paint_close_x(p, c, 11.0, col);
                                 })
                                 .on_hover_text("Delete contact")
                                 .clicked()
@@ -851,8 +851,8 @@ impl BmphoneApp {
                                     &pal,
                                     "Edit",
                                     false,
-                                    Vec2::new(46.0, 26.0),
-                                    11.5,
+                                    Vec2::new(54.0, 30.0),
+                                    13.0,
                                 )
                                 .clicked()
                                 {
@@ -951,7 +951,7 @@ impl BmphoneApp {
     fn render_dialpad_tab(&mut self, ui: &mut Ui) {
         let pal = self.palette;
         ui.horizontal(|ui| {
-            let inp_w = (ui.available_width() - 42.0).max(120.0);
+            let inp_w = (ui.available_width() - 48.0).max(140.0);
             styled_input_with(
                 ui,
                 &pal,
@@ -962,8 +962,8 @@ impl BmphoneApp {
                 false,
                 inp_w,
             );
-            if circle_icon_button(ui, &pal, 34.0, false, |p, c, col| {
-                paint_backspace_icon(p, c, 15.0, col);
+            if circle_icon_button(ui, &pal, 40.0, false, |p, c, col| {
+                paint_backspace_icon(p, c, 17.0, col);
             })
             .on_hover_text("Backspace")
             .clicked()
@@ -972,7 +972,7 @@ impl BmphoneApp {
             }
         });
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         let rows = [
             ['1', '2', '3'],
             ['4', '5', '6'],
@@ -982,18 +982,18 @@ impl BmphoneApp {
         for row in rows {
             ui.columns(3, |cols| {
                 for (i, ch) in row.into_iter().enumerate() {
-                    if outline_pill_button(&mut cols[i], &pal, &ch.to_string(), false, 44.0)
+                    if outline_pill_button(&mut cols[i], &pal, &ch.to_string(), false, 50.0)
                         .clicked()
                     {
                         self.dialpad_input.push(ch);
                     }
                 }
             });
-            ui.add_space(2.0);
+            ui.add_space(3.0);
         }
 
-        ui.add_space(6.0);
-        if solid_button(ui, "Call", pal.green_online, 40.0).clicked()
+        ui.add_space(8.0);
+        if solid_button(ui, "Call", pal.green_online, 44.0).clicked()
             && !self.dialpad_input.trim().is_empty()
         {
             let target = self.dialpad_input.trim().to_string();
@@ -1008,8 +1008,8 @@ impl BmphoneApp {
     fn render_recents_tab(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
         let pal = self.palette;
         ui.horizontal(|ui| {
-            let seg_w = (ui.available_width() - 68.0).max(120.0);
-            ui.allocate_ui(Vec2::new(seg_w, 36.0), |ui| {
+            let seg_w = (ui.available_width() - 78.0).max(140.0);
+            ui.allocate_ui(Vec2::new(seg_w, 42.0), |ui| {
                 segmented_tabs(
                     ui,
                     &pal,
@@ -1023,7 +1023,7 @@ impl BmphoneApp {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !snap.recents.is_empty()
-                    && outline_pill_sized(ui, &pal, "Clear", false, Vec2::new(56.0, 28.0), 12.0)
+                    && outline_pill_sized(ui, &pal, "Clear", false, Vec2::new(66.0, 34.0), 13.0)
                         .clicked()
                 {
                     self.dispatch(UiCommand::ClearRecents);
@@ -1099,7 +1099,7 @@ impl BmphoneApp {
                                         format!("Failed ({reason})")
                                     }
                                 };
-                                ui.label(RichText::new(subtitle).size(11.5).color(pal.fg_muted));
+                                ui.label(RichText::new(subtitle).size(12.5).color(pal.fg_muted));
                             });
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1108,7 +1108,7 @@ impl BmphoneApp {
                                     ui,
                                     "Call",
                                     pal.accent_yaru,
-                                    Vec2::new(54.0, 28.0),
+                                    Vec2::new(62.0, 32.0),
                                 )
                                 .clicked()
                                 {
@@ -1124,8 +1124,8 @@ impl BmphoneApp {
                                         &pal,
                                         "+ Save",
                                         false,
-                                        Vec2::new(56.0, 26.0),
-                                        11.5,
+                                        Vec2::new(64.0, 30.0),
+                                        12.5,
                                     )
                                     .clicked()
                                 {
@@ -1171,12 +1171,12 @@ impl BmphoneApp {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("SIP Accounts")
-                    .size(14.5)
+                    .size(16.0)
                     .color(pal.fg_primary)
                     .strong(),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if solid_button_sized(ui, "+ Add Line", pal.accent_yaru, Vec2::new(88.0, 30.0))
+                if solid_button_sized(ui, "+ Add Line", pal.accent_yaru, Vec2::new(102.0, 34.0))
                     .clicked()
                 {
                     self.account_draft = AccountDraft::default();
@@ -1229,15 +1229,15 @@ impl BmphoneApp {
                                             acc.status.short_label()
                                         ))
                                         .monospace()
-                                        .size(11.5)
+                                        .size(12.5)
                                         .color(pal.fg_muted),
                                     );
                                 });
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    if circle_icon_button(ui, &pal, 24.0, false, |p, c, col| {
-                                        paint_close_x(p, c, 9.5, col);
+                                    if circle_icon_button(ui, &pal, 28.0, false, |p, c, col| {
+                                        paint_close_x(p, c, 11.0, col);
                                     })
                                     .on_hover_text("Remove account")
                                     .clicked()
@@ -1256,7 +1256,7 @@ impl BmphoneApp {
                                         ui,
                                         if acc.profile.enabled { "ON" } else { "OFF" },
                                         on_fill,
-                                        Vec2::new(42.0, 26.0),
+                                        Vec2::new(48.0, 30.0),
                                     )
                                     .clicked()
                                     {
@@ -1271,8 +1271,8 @@ impl BmphoneApp {
                                         &pal,
                                         "Edit",
                                         false,
-                                        Vec2::new(46.0, 26.0),
-                                        11.5,
+                                        Vec2::new(54.0, 30.0),
+                                        13.0,
                                     )
                                     .clicked()
                                     {
@@ -1413,7 +1413,7 @@ impl BmphoneApp {
 
             ui.add_space(2.0);
             ui.columns(2, |cols| {
-                if solid_button(&mut cols[0], "Save Line", pal.accent_yaru, 36.0).clicked() {
+                if solid_button(&mut cols[0], "Save Line", pal.accent_yaru, 42.0).clicked() {
                     let id = self
                         .account_draft
                         .editing_id
@@ -1458,7 +1458,7 @@ impl BmphoneApp {
                         password: pw,
                     });
                 }
-                if outline_pill_button(&mut cols[1], &pal, "Cancel", false, 36.0).clicked() {
+                if outline_pill_button(&mut cols[1], &pal, "Cancel", false, 42.0).clicked() {
                     self.account_draft.password.clear();
                     self.account_form_open = false;
                 }
@@ -1602,8 +1602,8 @@ impl BmphoneApp {
         let pal = self.palette;
         let prev_level = self.log_level_filter;
         ui.horizontal(|ui| {
-            let seg_w = (ui.available_width() - 122.0).max(140.0);
-            ui.allocate_ui(Vec2::new(seg_w, 36.0), |ui| {
+            let seg_w = (ui.available_width() - 140.0).max(160.0);
+            ui.allocate_ui(Vec2::new(seg_w, 42.0), |ui| {
                 segmented_tabs(
                     ui,
                     &pal,
@@ -1619,12 +1619,12 @@ impl BmphoneApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if outline_pill_sized(ui, &pal, "Clear", false, Vec2::new(54.0, 28.0), 12.0)
+                if outline_pill_sized(ui, &pal, "Clear", false, Vec2::new(64.0, 34.0), 13.0)
                     .clicked()
                 {
                     self.dispatch(UiCommand::ClearLogs);
                 }
-                if outline_pill_sized(ui, &pal, "Copy", false, Vec2::new(54.0, 28.0), 12.0)
+                if outline_pill_sized(ui, &pal, "Copy", false, Vec2::new(64.0, 34.0), 13.0)
                     .clicked()
                 {
                     let txt = self
@@ -1648,14 +1648,14 @@ impl BmphoneApp {
         card_frame(&pal).show(ui, |ui| {
             ScrollArea::vertical()
                 .id_salt("logs-scroll")
-                .max_height(240.0)
+                .max_height(280.0)
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     if snap.logs.is_empty() {
                         ui.label(
                             RichText::new("No log entries at selected level.")
                                 .monospace()
-                                .size(11.5)
+                                .size(13.0)
                                 .color(pal.fg_muted),
                         );
                     } else {
@@ -1668,7 +1668,7 @@ impl BmphoneApp {
                             ui.label(
                                 RichText::new(entry.format_line())
                                     .monospace()
-                                    .size(11.5)
+                                    .size(13.0)
                                     .color(col),
                             );
                         }
@@ -1677,7 +1677,7 @@ impl BmphoneApp {
         });
 
         ui.add_space(6.0);
-        if solid_button(ui, "Quit bmphone", pal.red_danger, 38.0).clicked() {
+        if solid_button(ui, "Quit bmphone", pal.red_danger, 42.0).clicked() {
             self.allow_close_now = true;
             self.dispatch(UiCommand::Shutdown);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1756,7 +1756,7 @@ impl eframe::App for BmphoneApp {
                         sw: 0,
                         se: 0,
                     })
-                    .inner_margin(Margin::symmetric(12, 10)),
+                    .inner_margin(Margin::symmetric(14, 12)),
             )
             .show(ctx, |ui| {
                 self.render_header_bar(ui, ctx, &snap);

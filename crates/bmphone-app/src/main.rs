@@ -87,8 +87,8 @@ fn main() -> ExitCode {
         .with_app_id("bmphone")
         .with_decorations(false)
         .with_transparent(true)
-        .with_inner_size([356.0, 544.0])
-        .with_min_inner_size([328.0, 480.0])
+        .with_inner_size([420.0, 640.0])
+        .with_min_inner_size([384.0, 560.0])
         .with_icon(Arc::new(theme::build_window_icon()));
 
     let native_options = eframe::NativeOptions {

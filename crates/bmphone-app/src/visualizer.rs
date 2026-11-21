@@ -15,7 +15,7 @@ pub fn draw_voice_visualizer(
     cfg: &VisualizerConfig,
     pal: &GnomeYaruPalette,
 ) -> bool {
-    let desired = egui::vec2(ui.available_width(), 98.0);
+    let desired = egui::vec2(ui.available_width(), 112.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     let painter = ui.painter_at(rect);
 
@@ -58,24 +58,24 @@ pub fn draw_voice_visualizer(
 
     // Subtle TX / RX corner labels
     painter.text(
-        Pos2::new(rect.left() + 10.0, rect.bottom() - 10.0),
+        Pos2::new(rect.left() + 12.0, rect.bottom() - 11.0),
         egui::Align2::LEFT_CENTER,
         "You ->",
-        egui::FontId::proportional(11.0),
+        egui::FontId::proportional(12.5),
         pal.accent_yaru.gamma_multiply(0.8),
     );
     painter.text(
-        Pos2::new(rect.center().x, rect.bottom() - 10.0),
+        Pos2::new(rect.center().x, rect.bottom() - 11.0),
         egui::Align2::CENTER_CENTER,
         cfg.style.label(),
-        egui::FontId::proportional(11.0),
+        egui::FontId::proportional(12.5),
         pal.fg_muted,
     );
     painter.text(
-        Pos2::new(rect.right() - 10.0, rect.bottom() - 10.0),
+        Pos2::new(rect.right() - 12.0, rect.bottom() - 11.0),
         egui::Align2::RIGHT_CENTER,
         "<- Peer",
-        egui::FontId::proportional(11.0),
+        egui::FontId::proportional(12.5),
         pal.blue_peer.gamma_multiply(0.85),
     );
 

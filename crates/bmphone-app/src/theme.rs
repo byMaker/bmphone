@@ -135,24 +135,24 @@ pub fn apply_gnome_yaru_theme(ctx: &Context, mode: ThemeMode) -> GnomeYaruPalett
         visuals,
         ..Style::default()
     };
-    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = egui::vec2(10.0, 6.0);
+    style.spacing.item_spacing = egui::vec2(8.0, 9.0);
+    style.spacing.button_padding = egui::vec2(12.0, 8.0);
     style.spacing.window_margin = Margin::same(0);
     style
         .text_styles
-        .insert(TextStyle::Small, FontId::proportional(11.5));
+        .insert(TextStyle::Small, FontId::proportional(13.0));
     style
         .text_styles
-        .insert(TextStyle::Body, FontId::proportional(13.5));
+        .insert(TextStyle::Body, FontId::proportional(15.0));
     style
         .text_styles
-        .insert(TextStyle::Button, FontId::proportional(13.0));
+        .insert(TextStyle::Button, FontId::proportional(14.5));
     style
         .text_styles
-        .insert(TextStyle::Heading, FontId::proportional(16.5));
+        .insert(TextStyle::Heading, FontId::proportional(19.0));
     style
         .text_styles
-        .insert(TextStyle::Monospace, FontId::monospace(12.0));
+        .insert(TextStyle::Monospace, FontId::monospace(13.0));
 
     ctx.set_style(style);
     pal
