@@ -1,0 +1,1302 @@
+//! MODULE_CONTRACT: On-demand `48 000 Hz` `cpal` audio I/O runtime (`AudioRuntime`), filtered Linux PipeWire/ALSA device discovery (`AudioDeviceList`), isolated ringtone/test mixing, pure-Rust `AEC3` wiring, clock-drift compensation, and 3-second microphone self-test loop.
+//! INVARIANTS: `#![forbid(unsafe_code)]`; hardware `cpal` streams open strictly on demand (`voice_active`, `monitor_active`, `mic_test`, or `alert_tone`); `cpal` RT callbacks touch ONLY stack slices, wait-free `rtrb` endpoints, and atomics (zero mutexes, zero heap allocations, zero logging, zero panics).
+//! SAFETY_AND_RT: Ringtones and ringback tones travel through a dedicated alert queue isolated from `Aec3Pipeline` and outbound RTP capture; device unplugs trigger atomic recovery backoff on the `10 ms` DSP thread.
+
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{
+    Device, Host, SampleFormat, Stream, StreamConfig, SupportedStreamConfig,
+    SupportedStreamConfigRange,
+};
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::aec3::{Aec3Metrics, Aec3Pipeline};
+use crate::resample::{DriftCompensator, LinearResampler};
+use crate::router::{RealtimeAudioEndpoints, SingleFocusAudioHub, SPSC_RING_CAPACITY_SAMPLES};
+use crate::tones::{ActiveToneKind, TonePlayer, RINGTONE_PRESETS};
+use crate::{AEC3_SUBBLOCK_SAMPLES_10MS, CANONICAL_SAMPLE_RATE_HZ};
+
+const DSP_TICK: Duration = Duration::from_millis(10);
+const HW_IN_RING_CAPACITY: usize = 16_384;
+const CAPTURE_STAGE_MAX_SAMPLES: usize = 3_840; // 80 ms cap before trimming latency
+const CAPTURE_STAGE_TRIM_TO: usize = 960; // 20 ms
+const IDLE_CLOSE_HYSTERESIS_TICKS: u16 = 60; // 600 ms
+const REOPEN_BACKOFF_TICKS: u16 = 50; // 500 ms on broken/unplugged device
+const MIC_TEST_DURATION_SAMPLES: usize = CANONICAL_SAMPLE_RATE_HZ as usize * 3; // 3.0s @ 48 kHz
+
+/// Available Linux audio capture and playback device names (virtual ALSA noise plugins filtered).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AudioDeviceList {
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+}
+
+/// Interactive 3-second microphone record/playback test state shown in `Settings -> Audio`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MicTestPhase {
+    #[default]
+    Idle,
+    Recording {
+        remaining_ms: u16,
+    },
+    PlayingBack {
+        remaining_ms: u16,
+    },
+}
+
+/// Call alert tone requested by `PhoneController` (synthesized independently of `AEC3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlertToneMode {
+    #[default]
+    None,
+    IncomingRingtone,
+    OutboundRingback,
+}
+
+/// Runtime settings synchronized from `AudioPreferences` in `bmphone-storage`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioEngineSettings {
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub ringtone_id: String,
+    pub aec3_enabled: bool,
+    pub mic_gain_db: f32,
+}
+
+impl Default for AudioEngineSettings {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            output_device: None,
+            ringtone_id: RINGTONE_PRESETS[0].id.to_string(),
+            aec3_enabled: true,
+            mic_gain_db: 0.0,
+        }
+    }
+}
+
+/// Call-audio state pushed every tick from `PhoneController`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AudioCallState {
+    pub voice_active: bool,
+    pub alert_tone: AlertToneMode,
+}
+
+enum RuntimeCommand {
+    ApplySettings(AudioEngineSettings),
+    SetCallState(AudioCallState),
+    SetMonitorActive(bool),
+    RefreshDevices,
+    StartMicEchoTest,
+    PlaySpeakerTest,
+    PreviewRingtone(String),
+    Shutdown,
+}
+
+#[derive(Default)]
+struct SharedAudioState {
+    mic_vu_q10000: AtomicU16,
+    mic_test_phase_tag: AtomicU8,
+    mic_test_remaining_ms: AtomicU16,
+    aec_delay_ms: AtomicU16,
+    aec_erle_db_x10: AtomicU16,
+    aec_drift_adjustments: AtomicU32,
+    devices: Mutex<AudioDeviceList>,
+}
+
+impl SharedAudioState {
+    fn set_mic_vu(&self, level: f32) {
+        let clamped = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.mic_vu_q10000
+            .store((clamped * 10_000.0).round() as u16, Ordering::Relaxed);
+    }
+
+    fn mic_vu(&self) -> f32 {
+        (self.mic_vu_q10000.load(Ordering::Relaxed).min(10_000) as f32) / 10_000.0
+    }
+
+    fn set_mic_test_phase(&self, phase: MicTestPhase) {
+        match phase {
+            MicTestPhase::Idle => {
+                self.mic_test_phase_tag.store(0, Ordering::Relaxed);
+                self.mic_test_remaining_ms.store(0, Ordering::Relaxed);
+            }
+            MicTestPhase::Recording { remaining_ms } => {
+                self.mic_test_phase_tag.store(1, Ordering::Relaxed);
+                self.mic_test_remaining_ms
+                    .store(remaining_ms, Ordering::Relaxed);
+            }
+            MicTestPhase::PlayingBack { remaining_ms } => {
+                self.mic_test_phase_tag.store(2, Ordering::Relaxed);
+                self.mic_test_remaining_ms
+                    .store(remaining_ms, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn mic_test_phase(&self) -> MicTestPhase {
+        let rem = self.mic_test_remaining_ms.load(Ordering::Relaxed);
+        match self.mic_test_phase_tag.load(Ordering::Relaxed) {
+            1 => MicTestPhase::Recording { remaining_ms: rem },
+            2 => MicTestPhase::PlayingBack { remaining_ms: rem },
+            _ => MicTestPhase::Idle,
+        }
+    }
+
+    fn set_aec_metrics(&self, metrics: Aec3Metrics) {
+        self.aec_delay_ms.store(metrics.delay_ms, Ordering::Relaxed);
+        self.aec_erle_db_x10
+            .store(metrics.erle_db_x10, Ordering::Relaxed);
+        self.aec_drift_adjustments
+            .store(metrics.drift_adjustments, Ordering::Relaxed);
+    }
+
+    fn aec_metrics(&self) -> Aec3Metrics {
+        Aec3Metrics {
+            delay_ms: self.aec_delay_ms.load(Ordering::Relaxed),
+            erle_db_x10: self.aec_erle_db_x10.load(Ordering::Relaxed),
+            drift_adjustments: self.aec_drift_adjustments.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Real-time `cpal` + `AEC3` desktop audio engine attached to [`SingleFocusAudioHub`].
+pub struct AudioRuntime {
+    cmd_tx: Sender<RuntimeCommand>,
+    shared: Arc<SharedAudioState>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for AudioRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioRuntime")
+            .field("mic_vu_level", &self.mic_vu_level())
+            .field("mic_test_phase", &self.mic_test_phase())
+            .field("aec_metrics", &self.aec_metrics())
+            .finish()
+    }
+}
+
+impl AudioRuntime {
+    /// Spawns the `10 ms` DSP & on-demand `cpal` worker consuming endpoints from `hub`.
+    pub fn spawn(
+        hub: Arc<SingleFocusAudioHub>,
+        initial_settings: AudioEngineSettings,
+    ) -> Arc<Self> {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let shared = Arc::new(SharedAudioState::default());
+        let shared_worker = Arc::clone(&shared);
+        let endpoints = hub.take_realtime_endpoints();
+
+        let handle = thread::Builder::new()
+            .name("bmphone-audio-dsp".to_string())
+            .spawn(move || {
+                run_dsp_worker(endpoints, initial_settings, cmd_rx, shared_worker);
+            })
+            .ok();
+
+        Arc::new(Self {
+            cmd_tx,
+            shared,
+            worker: Mutex::new(handle),
+        })
+    }
+
+    pub fn apply_settings(&self, settings: AudioEngineSettings) {
+        let _ = self.cmd_tx.send(RuntimeCommand::ApplySettings(settings));
+    }
+
+    pub fn set_call_state(&self, state: AudioCallState) {
+        let _ = self.cmd_tx.send(RuntimeCommand::SetCallState(state));
+    }
+
+    pub fn set_monitor_active(&self, active: bool) {
+        let _ = self.cmd_tx.send(RuntimeCommand::SetMonitorActive(active));
+    }
+
+    pub fn refresh_devices(&self) {
+        let _ = self.cmd_tx.send(RuntimeCommand::RefreshDevices);
+    }
+
+    pub fn start_mic_echo_test(&self) {
+        let _ = self.cmd_tx.send(RuntimeCommand::StartMicEchoTest);
+    }
+
+    pub fn play_speaker_test(&self) {
+        let _ = self.cmd_tx.send(RuntimeCommand::PlaySpeakerTest);
+    }
+
+    pub fn preview_ringtone(&self, ringtone_id: impl Into<String>) {
+        let _ = self
+            .cmd_tx
+            .send(RuntimeCommand::PreviewRingtone(ringtone_id.into()));
+    }
+
+    pub fn devices(&self) -> AudioDeviceList {
+        self.shared
+            .devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn mic_vu_level(&self) -> f32 {
+        self.shared.mic_vu()
+    }
+
+    pub fn mic_test_phase(&self) -> MicTestPhase {
+        self.shared.mic_test_phase()
+    }
+
+    pub fn aec_metrics(&self) -> Aec3Metrics {
+        self.shared.aec_metrics()
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.cmd_tx.send(RuntimeCommand::Shutdown);
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AudioRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Filters noisy ALSA virtual plugins (`null`, `lavrate`, `dmix`, `surround51`, etc.) while keeping real hardware & PipeWire/Pulse endpoints.
+pub fn is_usable_linux_device_name(raw_name: &str) -> bool {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
+    let plugin_token = first_line
+        .split([':', ',', ' '])
+        .next()
+        .unwrap_or(first_line)
+        .to_ascii_lowercase();
+
+    !matches!(
+        plugin_token.as_str(),
+        "null"
+            | "lavrate"
+            | "samplerate"
+            | "speexrate"
+            | "speex"
+            | "upmix"
+            | "vdownmix"
+            | "oss"
+            | "jack"
+            | "dmix"
+            | "dsnoop"
+            | "surround21"
+            | "surround40"
+            | "surround41"
+            | "surround50"
+            | "surround51"
+            | "surround71"
+    )
+}
+
+fn enumerate_devices(host: &Host) -> AudioDeviceList {
+    let mut inputs = collect_filtered_names(host.input_devices().ok());
+    let mut outputs = collect_filtered_names(host.output_devices().ok());
+    sort_device_names(&mut inputs);
+    sort_device_names(&mut outputs);
+    AudioDeviceList { inputs, outputs }
+}
+
+fn collect_filtered_names<I>(iter_opt: Option<I>) -> Vec<String>
+where
+    I: Iterator<Item = Device>,
+{
+    let mut names = Vec::new();
+    let Some(iter) = iter_opt else {
+        return names;
+    };
+    for dev in iter {
+        if let Ok(name) = dev.name() {
+            if is_usable_linux_device_name(&name) && !names.iter().any(|n| n == &name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn sort_device_names(names: &mut [String]) {
+    names.sort_by_key(|name| {
+        let lower = name.to_ascii_lowercase();
+        let rank = if lower == "pipewire" || lower.starts_with("pipewire") {
+            0
+        } else if lower == "pulse" || lower.starts_with("pulse") {
+            1
+        } else if lower == "default" {
+            2
+        } else {
+            3
+        };
+        (rank, lower)
+    });
+}
+
+struct ActiveInputStream {
+    _stream: Stream,
+    sample_rate_hz: u32,
+    broken: Arc<AtomicBool>,
+    hw_in_rx: Consumer<i16>,
+}
+
+struct ActiveOutputStream {
+    _stream: Stream,
+    broken: Arc<AtomicBool>,
+    voice_tx: Producer<i16>,
+    alert_tx: Producer<i16>,
+}
+
+enum MicTestWorkerState {
+    Idle,
+    Recording { cursor: usize },
+    PlayingBack { cursor: usize },
+}
+
+fn run_dsp_worker(
+    mut endpoints: Option<RealtimeAudioEndpoints>,
+    mut settings: AudioEngineSettings,
+    cmd_rx: Receiver<RuntimeCommand>,
+    shared: Arc<SharedAudioState>,
+) {
+    let host = cpal::default_host();
+    {
+        let initial_devs = enumerate_devices(&host);
+        *shared.devices.lock().unwrap_or_else(|e| e.into_inner()) = initial_devs;
+    }
+
+    let mut call_state = AudioCallState::default();
+    let mut prev_voice_active = false;
+    let mut monitor_active = false;
+    let mut aec3 = Aec3Pipeline::new();
+    let mut tone_player = TonePlayer::new();
+    let mut in_resampler = LinearResampler::new(CANONICAL_SAMPLE_RATE_HZ, CANONICAL_SAMPLE_RATE_HZ);
+    let mut in_drift = DriftCompensator::with_bounds(480, 4_800);
+    let mut out_drift = DriftCompensator::with_bounds(480, 4_800);
+
+    // Pre-allocated worker buffers (zero allocation inside steady-state 10 ms ticks).
+    let mut capture_stage = vec![0i16; CAPTURE_STAGE_MAX_SAMPLES + 2_048];
+    let mut capture_stage_len = 0usize;
+    let mut hw_raw_scratch = [0i16; 2_048];
+    let mut resampled_scratch = [0i16; 2_048];
+    let mut mic_test_buf = vec![0i16; MIC_TEST_DURATION_SAMPLES];
+    let mut mic_test_state = MicTestWorkerState::Idle;
+
+    let mut active_input: Option<ActiveInputStream> = None;
+    let mut active_output: Option<ActiveOutputStream> = None;
+    let mut input_idle_ticks = 0u16;
+    let mut output_idle_ticks = 0u16;
+    let mut input_retry_backoff = 0u16;
+    let mut output_retry_backoff = 0u16;
+    let mut aec_publish_ticks = 0u8;
+
+    let mut next_tick = Instant::now();
+
+    loop {
+        let mut shutdown = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                RuntimeCommand::ApplySettings(next) => {
+                    if next.input_device != settings.input_device {
+                        active_input = None;
+                        capture_stage_len = 0;
+                        input_retry_backoff = 0;
+                    }
+                    if next.output_device != settings.output_device {
+                        active_output = None;
+                        output_retry_backoff = 0;
+                    }
+                    if next.aec3_enabled != settings.aec3_enabled {
+                        aec3.reset();
+                    }
+                    if next.ringtone_id != settings.ringtone_id
+                        && tone_player.active_kind() == ActiveToneKind::IncomingRingtone
+                    {
+                        tone_player.start_incoming_ringtone(&next.ringtone_id);
+                    }
+                    settings = next;
+                }
+                RuntimeCommand::SetCallState(next_call) => {
+                    call_state = next_call;
+                    match call_state.alert_tone {
+                        AlertToneMode::IncomingRingtone => {
+                            tone_player.start_incoming_ringtone(&settings.ringtone_id);
+                        }
+                        AlertToneMode::OutboundRingback => {
+                            tone_player.start_outbound_ringback();
+                        }
+                        AlertToneMode::None => {
+                            if matches!(
+                                tone_player.active_kind(),
+                                ActiveToneKind::IncomingRingtone | ActiveToneKind::OutboundRingback
+                            ) {
+                                tone_player.stop();
+                            }
+                        }
+                    }
+                }
+                RuntimeCommand::SetMonitorActive(active) => {
+                    monitor_active = active;
+                }
+                RuntimeCommand::RefreshDevices => {
+                    let list = enumerate_devices(&host);
+                    *shared.devices.lock().unwrap_or_else(|e| e.into_inner()) = list;
+                }
+                RuntimeCommand::StartMicEchoTest => {
+                    mic_test_buf.fill(0);
+                    mic_test_state = MicTestWorkerState::Recording { cursor: 0 };
+                    shared.set_mic_test_phase(MicTestPhase::Recording {
+                        remaining_ms: 3_000,
+                    });
+                }
+                RuntimeCommand::PlaySpeakerTest => {
+                    tone_player.start_speaker_test();
+                }
+                RuntimeCommand::PreviewRingtone(id) => {
+                    tone_player.start_ringtone_preview(&id);
+                }
+                RuntimeCommand::Shutdown => {
+                    shutdown = true;
+                }
+            }
+        }
+
+        if shutdown {
+            break;
+        }
+
+        // Transition edge handling for active call voice session.
+        if call_state.voice_active && !prev_voice_active {
+            aec3.reset();
+            capture_stage_len = 0;
+            if let Some(ep) = endpoints.as_mut() {
+                drain_consumer(&mut ep.speaker_rx);
+            }
+        } else if !call_state.voice_active && prev_voice_active {
+            aec3.reset();
+            shared.set_aec_metrics(Aec3Metrics::default());
+        }
+        prev_voice_active = call_state.voice_active;
+
+        let is_mic_recording = matches!(mic_test_state, MicTestWorkerState::Recording { .. });
+        let is_mic_playing = matches!(mic_test_state, MicTestWorkerState::PlayingBack { .. });
+
+        let want_input = call_state.voice_active || monitor_active || is_mic_recording;
+        let want_output = call_state.voice_active || is_mic_playing || tone_player.is_active();
+
+        // Check stream error flags (USB/Bluetooth unplug recovery).
+        if active_input
+            .as_ref()
+            .is_some_and(|s| s.broken.load(Ordering::Acquire))
+        {
+            active_input = None;
+            capture_stage_len = 0;
+            input_retry_backoff = REOPEN_BACKOFF_TICKS;
+        }
+        if active_output
+            .as_ref()
+            .is_some_and(|s| s.broken.load(Ordering::Acquire))
+        {
+            active_output = None;
+            output_retry_backoff = REOPEN_BACKOFF_TICKS;
+        }
+
+        // On-demand cpal input stream lifecycle.
+        if want_input {
+            input_idle_ticks = 0;
+            if active_input.is_none() {
+                if input_retry_backoff > 0 {
+                    input_retry_backoff -= 1;
+                } else if let Some(stream) =
+                    open_input_stream(&host, settings.input_device.as_deref())
+                {
+                    in_resampler.set_rates(stream.sample_rate_hz, CANONICAL_SAMPLE_RATE_HZ);
+                    capture_stage_len = 0;
+                    active_input = Some(stream);
+                } else {
+                    input_retry_backoff = REOPEN_BACKOFF_TICKS;
+                }
+            }
+        } else if active_input.is_some() {
+            input_idle_ticks = input_idle_ticks.saturating_add(1);
+            if input_idle_ticks >= IDLE_CLOSE_HYSTERESIS_TICKS {
+                active_input = None;
+                capture_stage_len = 0;
+                shared.set_mic_vu(0.0);
+            }
+        } else {
+            shared.set_mic_vu(0.0);
+        }
+
+        // On-demand cpal output stream lifecycle.
+        if want_output {
+            output_idle_ticks = 0;
+            if active_output.is_none() {
+                if output_retry_backoff > 0 {
+                    output_retry_backoff -= 1;
+                } else if let Some(mut stream) =
+                    open_output_stream(&host, settings.output_device.as_deref())
+                {
+                    // Pre-seed 20 ms of silence into voice ring to cushion first callback wakeup.
+                    let silence = [0i16; 960];
+                    push_producer(&mut stream.voice_tx, &silence);
+                    active_output = Some(stream);
+                } else {
+                    output_retry_backoff = REOPEN_BACKOFF_TICKS;
+                }
+            }
+        } else if active_output.is_some() {
+            output_idle_ticks = output_idle_ticks.saturating_add(1);
+            if output_idle_ticks >= IDLE_CLOSE_HYSTERESIS_TICKS {
+                active_output = None;
+            }
+        }
+
+        // 1. Pull far-end voice playback (`speaker_rx` -> `AEC3 render ref` -> `cpal voice_tx`).
+        if let Some(ep) = endpoints.as_mut() {
+            if call_state.voice_active {
+                let mut popped_any = false;
+                for _ in 0..2 {
+                    if ep.speaker_rx.slots() < AEC3_SUBBLOCK_SAMPLES_10MS {
+                        break;
+                    }
+                    let mut far_block = [0i16; AEC3_SUBBLOCK_SAMPLES_10MS];
+                    let got = ep.pop_speaker_samples_rt(&mut far_block);
+                    if got == 0 {
+                        break;
+                    }
+                    popped_any = true;
+                    let out_fill_samples = active_output
+                        .as_ref()
+                        .map(|o| SPSC_RING_CAPACITY_SAMPLES.saturating_sub(o.voice_tx.slots()))
+                        .unwrap_or(960);
+                    let delay_ms = (((out_fill_samples as u32) * 1_000) / CANONICAL_SAMPLE_RATE_HZ)
+                        .saturating_add(20)
+                        .clamp(10, 280) as u16;
+                    if settings.aec3_enabled {
+                        aec3.analyze_render_10ms(&far_block, delay_ms);
+                    }
+                    if let Some(out) = active_output.as_mut() {
+                        let mut adapted = [0i16; AEC3_SUBBLOCK_SAMPLES_10MS + 1];
+                        let n =
+                            out_drift.adapt_block_10ms(&far_block, out_fill_samples, &mut adapted);
+                        push_producer(&mut out.voice_tx, &adapted[..n]);
+                    }
+                }
+                let _ = popped_any;
+            } else if ep.speaker_rx.slots() > 0 {
+                drain_consumer(&mut ep.speaker_rx);
+            }
+        }
+
+        // 2. Drive 3s mic-test playback when recording phase finished.
+        if let MicTestWorkerState::PlayingBack { ref mut cursor } = mic_test_state {
+            let mut pb_block = [0i16; AEC3_SUBBLOCK_SAMPLES_10MS];
+            let end = (*cursor + AEC3_SUBBLOCK_SAMPLES_10MS).min(mic_test_buf.len());
+            let slice = &mic_test_buf[*cursor..end];
+            pb_block[..slice.len()].copy_from_slice(slice);
+            *cursor = end;
+            if let Some(out) = active_output.as_mut() {
+                push_producer(&mut out.voice_tx, &pb_block);
+            }
+            if *cursor >= mic_test_buf.len() {
+                mic_test_state = MicTestWorkerState::Idle;
+                shared.set_mic_test_phase(MicTestPhase::Idle);
+            } else {
+                let rem_ms = ((mic_test_buf.len() - *cursor) / 48) as u16;
+                shared.set_mic_test_phase(MicTestPhase::PlayingBack {
+                    remaining_ms: rem_ms,
+                });
+            }
+        }
+
+        // 3. Drive isolated procedural alert tones (`TonePlayer` -> `cpal alert_tx`, never entering AEC3).
+        if tone_player.is_active() {
+            let mut alert_block = [0i16; AEC3_SUBBLOCK_SAMPLES_10MS];
+            if tone_player.next_block_10ms(&mut alert_block) {
+                if let Some(out) = active_output.as_mut() {
+                    push_producer(&mut out.alert_tx, &alert_block);
+                }
+            }
+        }
+
+        // 4. Drain `cpal` raw input, resample to 48 kHz, run `AEC3`, apply Mic Gain, compute VU & feed `mic_tx` / Mic Test.
+        if let Some(inp) = active_input.as_mut() {
+            let raw_read = pop_consumer(&mut inp.hw_in_rx, &mut hw_raw_scratch);
+            if raw_read > 0 {
+                let mut offset = 0usize;
+                while offset < raw_read {
+                    let (consumed, produced) = in_resampler
+                        .process(&hw_raw_scratch[offset..raw_read], &mut resampled_scratch);
+                    if produced > 0 {
+                        let space = capture_stage.len().saturating_sub(capture_stage_len);
+                        let copy_n = produced.min(space);
+                        capture_stage[capture_stage_len..capture_stage_len + copy_n]
+                            .copy_from_slice(&resampled_scratch[..copy_n]);
+                        capture_stage_len += copy_n;
+                    }
+                    if consumed == 0 {
+                        break;
+                    }
+                    offset += consumed;
+                }
+            }
+
+            if capture_stage_len > CAPTURE_STAGE_MAX_SAMPLES {
+                let drop_n = capture_stage_len - CAPTURE_STAGE_TRIM_TO;
+                capture_stage.copy_within(drop_n..capture_stage_len, 0);
+                capture_stage_len = CAPTURE_STAGE_TRIM_TO;
+            }
+
+            let gain_linear = db_to_linear_gain(settings.mic_gain_db);
+            let mut processed_blocks = 0u8;
+            while capture_stage_len >= AEC3_SUBBLOCK_SAMPLES_10MS && processed_blocks < 4 {
+                let mut block = [0i16; AEC3_SUBBLOCK_SAMPLES_10MS];
+                block.copy_from_slice(&capture_stage[..AEC3_SUBBLOCK_SAMPLES_10MS]);
+                capture_stage.copy_within(AEC3_SUBBLOCK_SAMPLES_10MS..capture_stage_len, 0);
+                capture_stage_len -= AEC3_SUBBLOCK_SAMPLES_10MS;
+                processed_blocks += 1;
+
+                if call_state.voice_active && settings.aec3_enabled {
+                    aec3.process_capture_10ms(&mut block);
+                }
+
+                if (gain_linear - 1.0).abs() > 0.01 {
+                    apply_soft_gain(&mut block, gain_linear);
+                }
+
+                let block_vu = compute_vu_rms(&block);
+                let prev_vu = shared.mic_vu();
+                shared.set_mic_vu(prev_vu * 0.65 + block_vu * 0.35);
+
+                if let MicTestWorkerState::Recording { ref mut cursor } = mic_test_state {
+                    let rem = mic_test_buf.len().saturating_sub(*cursor);
+                    let take = rem.min(AEC3_SUBBLOCK_SAMPLES_10MS);
+                    mic_test_buf[*cursor..*cursor + take].copy_from_slice(&block[..take]);
+                    *cursor += take;
+                    if *cursor >= mic_test_buf.len() {
+                        mic_test_state = MicTestWorkerState::PlayingBack { cursor: 0 };
+                        shared.set_mic_test_phase(MicTestPhase::PlayingBack {
+                            remaining_ms: 3_000,
+                        });
+                    } else {
+                        let rem_ms = ((mic_test_buf.len() - *cursor) / 48) as u16;
+                        shared.set_mic_test_phase(MicTestPhase::Recording {
+                            remaining_ms: rem_ms,
+                        });
+                    }
+                }
+
+                if call_state.voice_active {
+                    if let Some(ep) = endpoints.as_mut() {
+                        let fill = SPSC_RING_CAPACITY_SAMPLES.saturating_sub(ep.mic_tx.slots());
+                        let mut adapted = [0i16; AEC3_SUBBLOCK_SAMPLES_10MS + 1];
+                        let n = in_drift.adapt_block_10ms(&block, fill, &mut adapted);
+                        let _ = ep.push_captured_samples_rt(&adapted[..n]);
+                    }
+                }
+            }
+        }
+
+        aec_publish_ticks = aec_publish_ticks.wrapping_add(1);
+        if call_state.voice_active && aec_publish_ticks.is_multiple_of(5) {
+            let total_drifts = in_drift.adjustments_count() + out_drift.adjustments_count();
+            shared.set_aec_metrics(aec3.metrics(total_drifts));
+        }
+
+        next_tick += DSP_TICK;
+        let now = Instant::now();
+        if next_tick > now {
+            thread::sleep(next_tick - now);
+        } else if now.duration_since(next_tick) > Duration::from_millis(80) {
+            next_tick = now;
+        }
+    }
+}
+
+fn find_input_device(host: &Host, preferred: Option<&str>) -> Option<Device> {
+    if let Some(target_name) = preferred {
+        if let Ok(mut devs) = host.input_devices() {
+            if let Some(found) = devs.find(|d| d.name().ok().as_deref() == Some(target_name)) {
+                return Some(found);
+            }
+        }
+    }
+    host.default_input_device()
+}
+
+fn find_output_device(host: &Host, preferred: Option<&str>) -> Option<Device> {
+    if let Some(target_name) = preferred {
+        if let Ok(mut devs) = host.output_devices() {
+            if let Some(found) = devs.find(|d| d.name().ok().as_deref() == Some(target_name)) {
+                return Some(found);
+            }
+        }
+    }
+    host.default_output_device()
+}
+
+fn select_preferred_config(
+    default_cfg: Option<SupportedStreamConfig>,
+    supported: Vec<SupportedStreamConfigRange>,
+) -> Option<(StreamConfig, SampleFormat)> {
+    if let Some(def) = &default_cfg {
+        let fmt = def.sample_format();
+        if def.sample_rate().0 == CANONICAL_SAMPLE_RATE_HZ
+            && matches!(
+                fmt,
+                SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+            )
+        {
+            return Some((def.clone().into(), fmt));
+        }
+    }
+
+    for range in &supported {
+        let fmt = range.sample_format();
+        if !matches!(
+            fmt,
+            SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+        ) {
+            continue;
+        }
+        if range.channels() <= 2
+            && range.min_sample_rate().0 <= CANONICAL_SAMPLE_RATE_HZ
+            && range.max_sample_rate().0 >= CANONICAL_SAMPLE_RATE_HZ
+        {
+            let chosen = range.with_sample_rate(cpal::SampleRate(CANONICAL_SAMPLE_RATE_HZ));
+            return Some((chosen.into(), fmt));
+        }
+    }
+
+    default_cfg.map(|d| {
+        let fmt = d.sample_format();
+        (d.into(), fmt)
+    })
+}
+
+fn open_input_stream(host: &Host, preferred: Option<&str>) -> Option<ActiveInputStream> {
+    let device = find_input_device(host, preferred)?;
+    let default_cfg = device.default_input_config().ok();
+    let supported: Vec<SupportedStreamConfigRange> = device
+        .supported_input_configs()
+        .ok()
+        .map(|ranges| ranges.collect())
+        .unwrap_or_default();
+    let (stream_cfg, sample_format) = select_preferred_config(default_cfg, supported)?;
+    let channels = (stream_cfg.channels as usize).max(1);
+    let sample_rate_hz = stream_cfg.sample_rate.0;
+
+    let (mut hw_in_tx, hw_in_rx) = RingBuffer::new(HW_IN_RING_CAPACITY);
+    let broken = Arc::new(AtomicBool::new(false));
+    let broken_err = Arc::clone(&broken);
+    let err_fn = move |_err| {
+        broken_err.store(true, Ordering::Release);
+    };
+
+    let stream = match sample_format {
+        SampleFormat::F32 => device.build_input_stream(
+            &stream_cfg,
+            move |data: &[f32], _| {
+                push_mono_f32(&mut hw_in_tx, data, channels);
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I16 => device.build_input_stream(
+            &stream_cfg,
+            move |data: &[i16], _| {
+                push_mono_i16(&mut hw_in_tx, data, channels);
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::U16 => device.build_input_stream(
+            &stream_cfg,
+            move |data: &[u16], _| {
+                push_mono_u16(&mut hw_in_tx, data, channels);
+            },
+            err_fn,
+            None,
+        ),
+        _ => return None,
+    }
+    .ok()?;
+
+    if stream.play().is_err() {
+        return None;
+    }
+
+    Some(ActiveInputStream {
+        _stream: stream,
+        sample_rate_hz,
+        broken,
+        hw_in_rx,
+    })
+}
+
+fn open_output_stream(host: &Host, preferred: Option<&str>) -> Option<ActiveOutputStream> {
+    let device = find_output_device(host, preferred)?;
+    let default_cfg = device.default_output_config().ok();
+    let supported: Vec<SupportedStreamConfigRange> = device
+        .supported_output_configs()
+        .ok()
+        .map(|ranges| ranges.collect())
+        .unwrap_or_default();
+    let (stream_cfg, sample_format) = select_preferred_config(default_cfg, supported)?;
+    let channels = (stream_cfg.channels as usize).max(1);
+    let out_rate_hz = stream_cfg.sample_rate.0;
+
+    let (voice_tx, mut voice_rx) = RingBuffer::new(SPSC_RING_CAPACITY_SAMPLES);
+    let (alert_tx, mut alert_rx) = RingBuffer::new(SPSC_RING_CAPACITY_SAMPLES);
+    let broken = Arc::new(AtomicBool::new(false));
+    let broken_err = Arc::clone(&broken);
+    let err_fn = move |_err| {
+        broken_err.store(true, Ordering::Release);
+    };
+
+    let mut resampler = LinearResampler::new(CANONICAL_SAMPLE_RATE_HZ, out_rate_hz);
+    let mut stage_48k = [0i16; 512];
+    let mut stage_len = 0usize;
+
+    let stream = match sample_format {
+        SampleFormat::F32 => device.build_output_stream(
+            &stream_cfg,
+            move |out: &mut [f32], _| {
+                fill_output_slice_f32(
+                    out,
+                    channels,
+                    out_rate_hz,
+                    &mut voice_rx,
+                    &mut alert_rx,
+                    &mut resampler,
+                    &mut stage_48k,
+                    &mut stage_len,
+                );
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I16 => device.build_output_stream(
+            &stream_cfg,
+            move |out: &mut [i16], _| {
+                fill_output_slice_i16(
+                    out,
+                    channels,
+                    out_rate_hz,
+                    &mut voice_rx,
+                    &mut alert_rx,
+                    &mut resampler,
+                    &mut stage_48k,
+                    &mut stage_len,
+                );
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::U16 => device.build_output_stream(
+            &stream_cfg,
+            move |out: &mut [u16], _| {
+                fill_output_slice_u16(
+                    out,
+                    channels,
+                    out_rate_hz,
+                    &mut voice_rx,
+                    &mut alert_rx,
+                    &mut resampler,
+                    &mut stage_48k,
+                    &mut stage_len,
+                );
+            },
+            err_fn,
+            None,
+        ),
+        _ => return None,
+    }
+    .ok()?;
+
+    if stream.play().is_err() {
+        return None;
+    }
+
+    Some(ActiveOutputStream {
+        _stream: stream,
+        broken,
+        voice_tx,
+        alert_tx,
+    })
+}
+
+fn push_mono_f32(tx: &mut Producer<i16>, data: &[f32], channels: usize) {
+    let mut buf = [0i16; 256];
+    let mut count = 0usize;
+    let ch_f = channels as f32;
+    for frame in data.chunks_exact(channels) {
+        let mut sum = 0.0_f32;
+        for &s in frame {
+            sum += s;
+        }
+        let mono = ((sum / ch_f).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        buf[count] = mono;
+        count += 1;
+        if count == buf.len() {
+            push_producer(tx, &buf[..count]);
+            count = 0;
+        }
+    }
+    if count > 0 {
+        push_producer(tx, &buf[..count]);
+    }
+}
+
+fn push_mono_i16(tx: &mut Producer<i16>, data: &[i16], channels: usize) {
+    let mut buf = [0i16; 256];
+    let mut count = 0usize;
+    let ch_i = channels as i32;
+    for frame in data.chunks_exact(channels) {
+        let mut sum = 0i32;
+        for &s in frame {
+            sum += s as i32;
+        }
+        buf[count] = (sum / ch_i) as i16;
+        count += 1;
+        if count == buf.len() {
+            push_producer(tx, &buf[..count]);
+            count = 0;
+        }
+    }
+    if count > 0 {
+        push_producer(tx, &buf[..count]);
+    }
+}
+
+fn push_mono_u16(tx: &mut Producer<i16>, data: &[u16], channels: usize) {
+    let mut buf = [0i16; 256];
+    let mut count = 0usize;
+    let ch_i = channels as i32;
+    for frame in data.chunks_exact(channels) {
+        let mut sum = 0i32;
+        for &s in frame {
+            sum += (s as i32) - 32_768;
+        }
+        buf[count] = (sum / ch_i).clamp(-32768, 32767) as i16;
+        count += 1;
+        if count == buf.len() {
+            push_producer(tx, &buf[..count]);
+            count = 0;
+        }
+    }
+    if count > 0 {
+        push_producer(tx, &buf[..count]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pull_mixed_mono_frames(
+    out_frames: &mut [i16],
+    out_rate_hz: u32,
+    voice_rx: &mut Consumer<i16>,
+    alert_rx: &mut Consumer<i16>,
+    resampler: &mut LinearResampler,
+    stage_48k: &mut [i16; 512],
+    stage_len: &mut usize,
+) {
+    if out_rate_hz == CANONICAL_SAMPLE_RATE_HZ {
+        let mut v_buf = [0i16; 256];
+        let mut a_buf = [0i16; 256];
+        let mut written = 0usize;
+        while written < out_frames.len() {
+            let chunk = (out_frames.len() - written).min(256);
+            let v_slice = &mut v_buf[..chunk];
+            let a_slice = &mut a_buf[..chunk];
+            let v_got = pop_consumer_zero_tail(voice_rx, v_slice);
+            let a_got = pop_consumer_zero_tail(alert_rx, a_slice);
+            if v_got == 0 && a_got == 0 {
+                out_frames[written..].fill(0);
+                break;
+            }
+            for i in 0..chunk {
+                out_frames[written + i] = v_slice[i].saturating_add(a_slice[i]);
+            }
+            written += chunk;
+        }
+        return;
+    }
+
+    let mut written = 0usize;
+    let mut v_tmp = [0i16; 512];
+    let mut a_tmp = [0i16; 512];
+    while written < out_frames.len() {
+        let space = stage_48k.len().saturating_sub(*stage_len);
+        if space > 0 {
+            let avail_max = voice_rx.slots().max(alert_rx.slots()).min(space);
+            if avail_max > 0 {
+                let _ = pop_consumer_zero_tail(voice_rx, &mut v_tmp[..avail_max]);
+                let _ = pop_consumer_zero_tail(alert_rx, &mut a_tmp[..avail_max]);
+                for i in 0..avail_max {
+                    stage_48k[*stage_len + i] = v_tmp[i].saturating_add(a_tmp[i]);
+                }
+                *stage_len += avail_max;
+            }
+        }
+
+        if *stage_len == 0 {
+            out_frames[written..].fill(0);
+            break;
+        }
+
+        let (consumed, produced) =
+            resampler.process(&stage_48k[..*stage_len], &mut out_frames[written..]);
+        if consumed > 0 && consumed <= *stage_len {
+            stage_48k.copy_within(consumed..*stage_len, 0);
+            *stage_len -= consumed;
+        }
+        written += produced;
+        if consumed == 0 && produced == 0 {
+            out_frames[written..].fill(0);
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_output_slice_f32(
+    out: &mut [f32],
+    channels: usize,
+    out_rate_hz: u32,
+    voice_rx: &mut Consumer<i16>,
+    alert_rx: &mut Consumer<i16>,
+    resampler: &mut LinearResampler,
+    stage_48k: &mut [i16; 512],
+    stage_len: &mut usize,
+) {
+    let mut mono = [0i16; 256];
+    let mut frame_off = 0usize;
+    let total_frames = out.len() / channels;
+    while frame_off < total_frames {
+        let n = (total_frames - frame_off).min(mono.len());
+        pull_mixed_mono_frames(
+            &mut mono[..n],
+            out_rate_hz,
+            voice_rx,
+            alert_rx,
+            resampler,
+            stage_48k,
+            stage_len,
+        );
+        for (i, &sample) in mono.iter().enumerate().take(n) {
+            let sample_f = (sample as f32) / 32768.0;
+            let base = (frame_off + i) * channels;
+            out[base..base + channels].fill(sample_f);
+        }
+        frame_off += n;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_output_slice_i16(
+    out: &mut [i16],
+    channels: usize,
+    out_rate_hz: u32,
+    voice_rx: &mut Consumer<i16>,
+    alert_rx: &mut Consumer<i16>,
+    resampler: &mut LinearResampler,
+    stage_48k: &mut [i16; 512],
+    stage_len: &mut usize,
+) {
+    let mut mono = [0i16; 256];
+    let mut frame_off = 0usize;
+    let total_frames = out.len() / channels;
+    while frame_off < total_frames {
+        let n = (total_frames - frame_off).min(mono.len());
+        pull_mixed_mono_frames(
+            &mut mono[..n],
+            out_rate_hz,
+            voice_rx,
+            alert_rx,
+            resampler,
+            stage_48k,
+            stage_len,
+        );
+        for (i, &s) in mono.iter().enumerate().take(n) {
+            let base = (frame_off + i) * channels;
+            out[base..base + channels].fill(s);
+        }
+        frame_off += n;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_output_slice_u16(
+    out: &mut [u16],
+    channels: usize,
+    out_rate_hz: u32,
+    voice_rx: &mut Consumer<i16>,
+    alert_rx: &mut Consumer<i16>,
+    resampler: &mut LinearResampler,
+    stage_48k: &mut [i16; 512],
+    stage_len: &mut usize,
+) {
+    let mut mono = [0i16; 256];
+    let mut frame_off = 0usize;
+    let total_frames = out.len() / channels;
+    while frame_off < total_frames {
+        let n = (total_frames - frame_off).min(mono.len());
+        pull_mixed_mono_frames(
+            &mut mono[..n],
+            out_rate_hz,
+            voice_rx,
+            alert_rx,
+            resampler,
+            stage_48k,
+            stage_len,
+        );
+        for (i, &sample) in mono.iter().enumerate().take(n) {
+            let u = ((sample as i32) + 32_768).clamp(0, 65_535) as u16;
+            let base = (frame_off + i) * channels;
+            out[base..base + channels].fill(u);
+        }
+        frame_off += n;
+    }
+}
+
+fn push_producer(tx: &mut Producer<i16>, samples: &[i16]) {
+    let avail = tx.slots().min(samples.len());
+    if avail == 0 {
+        return;
+    }
+    if let Ok(chunk) = tx.write_chunk_uninit(avail) {
+        chunk.fill_from_iter(samples[..avail].iter().copied());
+    }
+}
+
+fn pop_consumer(rx: &mut Consumer<i16>, out: &mut [i16]) -> usize {
+    let avail = rx.slots().min(out.len());
+    if avail == 0 {
+        return 0;
+    }
+    if let Ok(chunk) = rx.read_chunk(avail) {
+        let (first, second) = chunk.as_slices();
+        out[..first.len()].copy_from_slice(first);
+        out[first.len()..avail].copy_from_slice(second);
+        chunk.commit_all();
+        return avail;
+    }
+    0
+}
+
+fn pop_consumer_zero_tail(rx: &mut Consumer<i16>, out: &mut [i16]) -> usize {
+    let got = pop_consumer(rx, out);
+    if got < out.len() {
+        out[got..].fill(0);
+    }
+    got
+}
+
+fn drain_consumer(rx: &mut Consumer<i16>) {
+    let avail = rx.slots();
+    if avail > 0 {
+        if let Ok(chunk) = rx.read_chunk(avail) {
+            chunk.commit_all();
+        }
+    }
+}
+
+fn db_to_linear_gain(db: f32) -> f32 {
+    let clamped = if db.is_finite() {
+        db.clamp(-12.0, 24.0)
+    } else {
+        0.0
+    };
+    10.0_f32.powf(clamped / 20.0)
+}
+
+fn apply_soft_gain(samples: &mut [i16], gain: f32) {
+    for s in samples.iter_mut() {
+        let scaled = (*s as f32) * gain;
+        let normalized = scaled / 32768.0;
+        let soft = if normalized.abs() <= 0.85 {
+            normalized
+        } else {
+            let excess = normalized.abs() - 0.85;
+            normalized.signum() * (0.85 + 0.15 * (1.0 - (-excess * 6.0).exp()))
+        };
+        *s = (soft.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    }
+}
+
+fn compute_vu_rms(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    for &s in samples {
+        let n = (s as f64) / 32768.0;
+        sum_sq += n * n;
+    }
+    let rms = (sum_sq / (samples.len() as f64)).sqrt() as f32;
+    (rms * 3.4).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_virtual_alsa_noise_plugins_and_preserves_hardware_endpoints() {
+        assert!(!is_usable_linux_device_name("null"));
+        assert!(!is_usable_linux_device_name("lavrate"));
+        assert!(!is_usable_linux_device_name("samplerate"));
+        assert!(!is_usable_linux_device_name("speexrate"));
+        assert!(!is_usable_linux_device_name("speex"));
+        assert!(!is_usable_linux_device_name("upmix"));
+        assert!(!is_usable_linux_device_name("vdownmix"));
+        assert!(!is_usable_linux_device_name("oss"));
+        assert!(!is_usable_linux_device_name("jack"));
+        assert!(!is_usable_linux_device_name("dmix:CARD=PCH,DEV=0"));
+        assert!(!is_usable_linux_device_name("dsnoop:CARD=PCH,DEV=0"));
+        assert!(!is_usable_linux_device_name("surround51:CARD=PCH,DEV=0"));
+
+        assert!(is_usable_linux_device_name("pipewire"));
+        assert!(is_usable_linux_device_name("pulse"));
+        assert!(is_usable_linux_device_name("default"));
+        assert!(is_usable_linux_device_name("sysdefault:CARD=PCH"));
+        assert!(is_usable_linux_device_name("hw:CARD=USB,DEV=0"));
+        assert!(is_usable_linux_device_name("plughw:CARD=Headset,DEV=0"));
+        assert!(is_usable_linux_device_name("Jabra EVOLVE 20 Analog Mono"));
+    }
+
+    #[test]
+    fn sort_prioritizes_pipewire_pulse_default_before_hw_cards() {
+        let mut devs = vec![
+            "hw:CARD=USB,DEV=0".to_string(),
+            "default".to_string(),
+            "pulse".to_string(),
+            "pipewire".to_string(),
+        ];
+        sort_device_names(&mut devs);
+        assert_eq!(devs[0], "pipewire");
+        assert_eq!(devs[1], "pulse");
+        assert_eq!(devs[2], "default");
+        assert_eq!(devs[3], "hw:CARD=USB,DEV=0");
+    }
+}

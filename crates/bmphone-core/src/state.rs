@@ -4,7 +4,7 @@
 
 use std::net::SocketAddr;
 
-use bmphone_audio::VoiceVisSnapshot;
+use bmphone_audio::{AudioDeviceList, MicTestPhase, VoiceVisSnapshot};
 use bmphone_platform::{LogEntry, LogLevel, RedactedSecret};
 use bmphone_storage::{
     AccountId, AccountProfile, AppPreferences, CallDirectionRecord, CallHistoryEntry, ContactEntry,
@@ -108,6 +108,11 @@ pub struct AppStateSnapshot {
     pub muted: bool,
     pub preferences: AppPreferences,
     pub voice_vis: VoiceVisSnapshot,
+    pub audio_devices: AudioDeviceList,
+    pub mic_vu_level: f32,
+    pub mic_test_phase: MicTestPhase,
+    pub aec_delay_ms: u16,
+    pub aec_erle_db: f32,
     pub logs: Vec<LogEntry>,
     pub tray_available: bool,
 }
@@ -196,5 +201,14 @@ pub enum UiCommand {
         level: LogLevel,
     },
     ClearLogs,
+    RefreshAudioDevices,
+    StartMicEchoTest,
+    PlaySpeakerTest,
+    PreviewRingtone {
+        ringtone_id: String,
+    },
+    SetAudioMonitorActive {
+        active: bool,
+    },
     Shutdown,
 }

@@ -2,7 +2,7 @@
 
 **bmphone** is a minimalist Linux desktop SIP softphone written in safe Rust on top of [`bmsip`](https://github.com/byMaker/bmsip), designed around an Ubuntu GNOME (Libadwaita + Yaru) compact single-window interface, concurrent multi-account SIP lines, `48 kHz` real-time audio with pure-Rust `AEC3`, and OS Keyring secret storage.
 
-- **Current Version:** `0.2.2` ([CHANGELOG.md](./CHANGELOG.md))
+- **Current Version:** `0.3.0` ([CHANGELOG.md](./CHANGELOG.md))
 - **Architecture Specification:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 - **Developer & Security Guides:** [Audio & AEC3 Pipeline](./docs/AUDIO_AND_AEC.md) · [Configuration & Security](./docs/CONFIGURATION_AND_SECURITY.md)
 - **License:** `AGPL-3.0-only` ([LICENSE](./LICENSE) · [NOTICE](./NOTICE) · [bymaker.com](https://bymaker.com))
@@ -10,6 +10,8 @@
 ---
 
 ## Key Capabilities
+
+- **48 kHz Live Headset Audio & Pure-Rust AEC3:** On-demand PipeWire / PulseAudio / ALSA capture and playback (`cpal` + lock-free `rtrb` SPSC rings) with edge resampling, clock-drift compensation, `0..320 ms` NLMS echo cancellation (`AEC3`), `Settings -> Audio` device selectors, live VU level meter, 3-second mic record/playback self-test, speaker chime test, and selectable procedural ringtones.
 
 - **Contacts-First Minimalist UI (Ubuntu GNOME Aesthetic):** Frameless rounded single-window Libadwaita + Yaru layout (`420x640 px`, zero floating sub-dialogs for seamless floating DE and tiling WM compatibility) with automatic Light/Dark XDG Portal detection, system Ubuntu Sans typography, directory search, recent calls with 1-click `+ Save` to Contacts, and an on-demand `#` dialpad.
 - **Linux System Tray, Notifications & Single-Instance Activation:** `StatusNotifierItem` + `dbusmenu` tray badge (`ksni`) for Ubuntu AppIndicator, KDE, XFCE, and Waybar; actionable `org.freedesktop.Notifications` (`Answer` / `Decline`) with automatic dismissal on answer/`CANCEL`; `[×]` hide-to-tray plus D-Bus single-instance wakeup (`com.bymaker.bmphone.SingleInstance`).
@@ -25,7 +27,7 @@ bmphone/
 ├── crates/
 │   ├── bmphone-storage/    # Atomic JSON persistence & secret-free models (Accounts, Contacts, Recents, Preferences)
 │   ├── bmphone-platform/   # OS Keyring, redacted `AppLogBuffer`, XDG Portal theme, SNI tray, Freedesktop notifications
-│   ├── bmphone-audio/      # Canonical 48 kHz `SingleFocusAudioHub`, `rtrb` SPSC endpoints, real-time audio telemetry
+│   ├── bmphone-audio/      # 48 kHz cpal audio I/O, pure-Rust AEC3, ringtones, SingleFocusAudioHub, telemetry
 │   ├── bmphone-core/       # Headless multi-account `PhoneController`, auto-Hold focus arbitration, and PBX test suite
 │   └── bmphone-app/        # Ubuntu GNOME `eframe`/`egui` desktop UI (`theme`, `widgets`, `ui`, `main`)
 ├── docs/

@@ -21,14 +21,16 @@ Because `bmphone-core` maintains `0..N` concurrently registered `SipEngine` inst
 
 ---
 
-## 3. Real-Time Callback & Pure-Rust `AEC3` Invariants
+## 3. Real-Time Callback, Drift Compensation & Pure-Rust `AEC3` Invariants
 
-When hardware `cpal` streams are active (Stage 3+):
+When hardware `cpal` streams are active (`AudioRuntime`, introduced in `v0.3.0`):
 
 - **Zero RT Violations:** Inside `cpal` input/output callbacks, mutex locks, heap allocations (`Vec`, `Box`, `String`), syscalls, I/O, logging, and panics are strictly forbidden; frames cross thread boundaries solely via pre-allocated lock-free `rtrb` SPSC ring buffers.
+- **On-Demand Hardware Stream Lifecycle:** Capture and playback `cpal` streams open only while needed (`voice_active`, `Settings -> Audio` monitoring, `Test Mic (3s)`, or active ringtone/chime playback) with a `600 ms` idle-close hysteresis and `500 ms` hot-unplug retry backoff.
+- **Edge Resampling & Clock Drift:** Devices operating outside `48 000 Hz` pass through allocation-free `LinearResampler` instances at the I/O edges, while `DriftCompensator` maintains SPSC ring equilibrium using `479`/`480`/`481`-sample smooth low-slope adjustments.
 - **No Cascaded OS Echo Cancellation:** `bmphone` never enables PipeWire/PulseAudio `echo-cancel` modules alongside internal `AEC3`.
-- **Signal Ordering:** Far-end render (`2 x 10 ms`) feeds `AEC3` render analysis immediately prior to speaker output with combined stream latency (`stream_delay_ms`); raw linear microphone capture (`2 x 10 ms`) passes through `AEC3` *before* software mute and *before* `AudioPort::capture_frame_20ms`.
-- **Isolated Alert Audio:** Ringtones, ringback tones, and speaker test signals play outside the `AEC3` capture path so alert audio never leaks into outbound RTP or corrupts adaptive filter weights.
+- **Signal Ordering:** Far-end render (`2 x 10 ms`) feeds `Aec3Pipeline::analyze_render_10ms` immediately prior to speaker output with estimated hardware buffer delay (`stream_delay_ms`); raw linear microphone capture (`2 x 10 ms`) passes through `Aec3Pipeline::process_capture_10ms` (`512`-tap `16 kHz` NLMS + Geigel double-talk guard + high-band gate) *before* mic gain / soft clipping, software mute, and `AudioPort::capture_frame_20ms`.
+- **Isolated Alert Audio:** Ringtones (`RINGTONE_PRESETS`), ETSI `425 Hz` ringback, and speaker test signals stream through a separate alert `rtrb` queue mixed directly in the `cpal` output callback outside `AEC3` so alert audio never leaks into outbound RTP or corrupts adaptive filter weights.
 
 ---
 

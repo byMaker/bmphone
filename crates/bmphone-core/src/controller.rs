@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bmphone_audio::SingleFocusAudioHub;
+use bmphone_audio::{
+    AlertToneMode, AudioCallState, AudioDeviceList, AudioEngineSettings, AudioRuntime,
+    MicTestPhase, SingleFocusAudioHub,
+};
 use bmphone_platform::{
     AppLogBuffer, CredentialStore, IncomingCallNotification, LogLevel, NotificationAction,
     NotificationBackend, TrayAction, TrayBackend, TrayState,
@@ -39,6 +42,7 @@ pub struct ControllerDeps {
     pub credentials: Arc<dyn CredentialStore>,
     pub logs: Arc<AppLogBuffer>,
     pub audio_hub: Arc<SingleFocusAudioHub>,
+    pub audio_runtime: Option<Arc<AudioRuntime>>,
     pub tray: Arc<dyn TrayBackend>,
     pub notifications: Arc<dyn NotificationBackend>,
     pub bind_ip: IpAddr,
@@ -74,6 +78,7 @@ pub struct PhoneController {
     credentials: Arc<dyn CredentialStore>,
     logs: Arc<AppLogBuffer>,
     audio_hub: Arc<SingleFocusAudioHub>,
+    audio_runtime: Option<Arc<AudioRuntime>>,
     tray: Arc<dyn TrayBackend>,
     notifications: Arc<dyn NotificationBackend>,
     bind_ip: IpAddr,
@@ -89,6 +94,7 @@ pub struct PhoneController {
     black_box_order: VecDeque<(AccountId, String)>,
     black_boxes: HashMap<(AccountId, String), String>,
     next_id_seq: u64,
+    last_audio_call_state: AudioCallState,
     window_raise_requested: bool,
     should_quit: bool,
 }
@@ -114,6 +120,7 @@ impl PhoneController {
             credentials: deps.credentials,
             logs: deps.logs,
             audio_hub: deps.audio_hub,
+            audio_runtime: deps.audio_runtime,
             tray: deps.tray,
             notifications: deps.notifications,
             bind_ip: deps.bind_ip,
@@ -129,10 +136,12 @@ impl PhoneController {
             black_box_order: VecDeque::new(),
             black_boxes: HashMap::new(),
             next_id_seq: 1,
+            last_audio_call_state: AudioCallState::default(),
             window_raise_requested: false,
             should_quit: false,
         };
 
+        controller.sync_audio_preferences();
         let initial_accounts = controller.accounts.clone();
         for profile in &initial_accounts {
             if profile.enabled {
@@ -140,6 +149,7 @@ impl PhoneController {
             }
         }
         controller.sync_tray_state();
+        controller.sync_audio_call_state();
         Ok(controller)
     }
 
@@ -242,10 +252,17 @@ impl PhoneController {
         if had_events {
             self.sync_tray_state();
         }
+        self.sync_audio_call_state();
     }
 
     /// Applies a typed [`UiCommand`] intent immediately without blocking UI rendering.
     pub fn handle_command(&mut self, command: UiCommand) -> Result<Option<PathBuf>, CoreError> {
+        let res = self.dispatch_command(command);
+        self.sync_audio_call_state();
+        res
+    }
+
+    fn dispatch_command(&mut self, command: UiCommand) -> Result<Option<PathBuf>, CoreError> {
         match command {
             UiCommand::UpsertAccount { profile, password } => {
                 profile.validate()?;
@@ -625,6 +642,7 @@ impl PhoneController {
             UiCommand::UpdatePreferences { preferences } => {
                 self.preferences = preferences;
                 self.storage.save_preferences(&self.preferences)?;
+                self.sync_audio_preferences();
                 self.sync_tray_state();
                 Ok(None)
             }
@@ -653,6 +671,36 @@ impl PhoneController {
             }
             UiCommand::ClearLogs => {
                 self.logs.clear();
+                Ok(None)
+            }
+            UiCommand::RefreshAudioDevices => {
+                if let Some(rt) = &self.audio_runtime {
+                    rt.refresh_devices();
+                }
+                Ok(None)
+            }
+            UiCommand::StartMicEchoTest => {
+                if let Some(rt) = &self.audio_runtime {
+                    rt.start_mic_echo_test();
+                }
+                Ok(None)
+            }
+            UiCommand::PlaySpeakerTest => {
+                if let Some(rt) = &self.audio_runtime {
+                    rt.play_speaker_test();
+                }
+                Ok(None)
+            }
+            UiCommand::PreviewRingtone { ringtone_id } => {
+                if let Some(rt) = &self.audio_runtime {
+                    rt.preview_ringtone(ringtone_id);
+                }
+                Ok(None)
+            }
+            UiCommand::SetAudioMonitorActive { active } => {
+                if let Some(rt) = &self.audio_runtime {
+                    rt.set_monitor_active(active);
+                }
                 Ok(None)
             }
             UiCommand::Shutdown => {
@@ -717,6 +765,20 @@ impl PhoneController {
             })
             .collect();
 
+        let (audio_devices, mic_vu_level, mic_test_phase, aec_delay_ms, aec_erle_db) =
+            if let Some(rt) = &self.audio_runtime {
+                let metrics = rt.aec_metrics();
+                (
+                    rt.devices(),
+                    rt.mic_vu_level(),
+                    rt.mic_test_phase(),
+                    metrics.delay_ms,
+                    (metrics.erle_db_x10 as f32) / 10.0,
+                )
+            } else {
+                (AudioDeviceList::default(), 0.0, MicTestPhase::Idle, 0, 0.0)
+            };
+
         AppStateSnapshot {
             accounts: account_summaries,
             default_outbound_account: self.preferences.default_outbound_account.clone(),
@@ -728,6 +790,11 @@ impl PhoneController {
             muted: self.audio_hub.is_muted(),
             preferences: self.preferences.clone(),
             voice_vis: self.audio_hub.voice_telemetry(),
+            audio_devices,
+            mic_vu_level,
+            mic_test_phase,
+            aec_delay_ms,
+            aec_erle_db,
             logs: self.logs.snapshot(self.log_filter_level),
             tray_available: self.tray.is_available(),
         }
@@ -1348,12 +1415,70 @@ impl PhoneController {
         format!("{}-{seq}", now_epoch_ms())
     }
 
+    fn sync_audio_preferences(&self) {
+        if let Some(rt) = &self.audio_runtime {
+            let a = &self.preferences.audio;
+            rt.apply_settings(AudioEngineSettings {
+                input_device: a.input_device.clone(),
+                output_device: a.output_device.clone(),
+                ringtone_id: a.ringtone_id.clone(),
+                aec3_enabled: a.aec3_enabled,
+                mic_gain_db: a.mic_gain_db,
+            });
+        }
+    }
+
+    fn compute_audio_call_state(&self) -> AudioCallState {
+        let focused = self.focused_call.as_ref().and_then(|(acc, cid)| {
+            self.calls
+                .iter()
+                .find(|c| &c.account_id == acc && &c.call_id == cid)
+        });
+        let voice_active = focused
+            .is_some_and(|c| matches!(c.phase, CallLinePhase::EarlyMedia | CallLinePhase::Active));
+        let alert_tone = if voice_active {
+            AlertToneMode::None
+        } else if focused.is_some_and(|c| matches!(c.phase, CallLinePhase::Ringing)) {
+            AlertToneMode::OutboundRingback
+        } else if !self.preferences.do_not_disturb
+            && self
+                .calls
+                .iter()
+                .any(|c| matches!(c.phase, CallLinePhase::Incoming))
+        {
+            AlertToneMode::IncomingRingtone
+        } else {
+            AlertToneMode::None
+        };
+        AudioCallState {
+            voice_active,
+            alert_tone,
+        }
+    }
+
+    fn sync_audio_call_state(&mut self) {
+        if self.should_quit {
+            return;
+        }
+        let next = self.compute_audio_call_state();
+        if next != self.last_audio_call_state {
+            self.last_audio_call_state = next;
+            if let Some(rt) = &self.audio_runtime {
+                rt.set_call_state(next);
+            }
+        }
+    }
+
     fn shutdown_all_engines(&mut self) {
         let ids: Vec<AccountId> = self.engines.keys().cloned().collect();
         for id in ids {
             self.stop_account_engine(&id);
         }
         self.audio_hub.clear_focus();
+        if let Some(rt) = &self.audio_runtime {
+            rt.set_call_state(AudioCallState::default());
+            rt.shutdown();
+        }
     }
 }
 

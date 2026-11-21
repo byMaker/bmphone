@@ -7,4 +7,5 @@ license.workspace = true
 [dependencies]
 bmsip-engine.workspace = true
 bmsip-media.workspace = true
+cpal.workspace = true
 rtrb.workspace = true

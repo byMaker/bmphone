@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bmphone_core::{
-    AccountId, AccountProfile, AccountRegistrationStatus, ActiveCallLine, AppStateSnapshot,
-    CallDirectionRecord, CallLinePhase, CallOutcomeRecord, ContactEntry, ContactId,
-    InstanceWakeEvent, LogLevel, PhoneController, RecentsFilter, RedactedSecret,
-    SingleInstanceHandle, SipTransportKind, SrtpPolicy, StorageManager, ThemeDetector, ThemeMode,
-    UiCommand, VisualizerStyle, VoiceVisSnapshot,
+    find_ringtone_preset, AccountId, AccountProfile, AccountRegistrationStatus, ActiveCallLine,
+    AppStateSnapshot, CallDirectionRecord, CallLinePhase, CallOutcomeRecord, ContactEntry,
+    ContactId, InstanceWakeEvent, LogLevel, MicTestPhase, PhoneController, RecentsFilter,
+    RedactedSecret, SingleInstanceHandle, SipTransportKind, SrtpPolicy, StorageManager,
+    ThemeDetector, ThemeMode, UiCommand, VisualizerStyle, VoiceVisSnapshot, RINGTONE_PRESETS,
 };
 use egui::{
     Align, Color32, CornerRadius, Frame, Id, LayerId, Layout, Margin, Order, RichText, ScrollArea,
@@ -91,6 +91,7 @@ pub struct BmphoneApp {
     palette: GnomeYaruPalette,
     tab: PrimaryTab,
     settings_section: SettingsSection,
+    was_in_audio_settings: bool,
     header_menu_open: bool,
     dismiss_call_overlay: bool,
     show_incall_dtmf: bool,
@@ -125,6 +126,7 @@ impl BmphoneApp {
             palette,
             tab: PrimaryTab::Contacts,
             settings_section: SettingsSection::Accounts,
+            was_in_audio_settings: false,
             header_menu_open: false,
             dismiss_call_overlay: false,
             show_incall_dtmf: false,
@@ -1475,19 +1477,232 @@ impl BmphoneApp {
             .id_salt("settings-audio-scroll")
             .show(ui, |ui| {
                 card_frame(&pal).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Audio Devices & Self-Test")
+                                .size(14.5)
+                                .color(pal.fg_primary)
+                                .strong(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if outline_pill_sized(
+                                ui,
+                                &pal,
+                                "Refresh",
+                                false,
+                                Vec2::new(76.0, 28.0),
+                                12.5,
+                            )
+                            .clicked()
+                            {
+                                self.dispatch(UiCommand::RefreshAudioDevices);
+                            }
+                        });
+                    });
+
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Microphone").size(12.5).color(pal.fg_muted));
+                    let selected_mic_label = prefs
+                        .audio
+                        .input_device
+                        .as_deref()
+                        .map(short_device_label)
+                        .unwrap_or_else(|| "System Default (PipeWire)".to_string());
+                    egui::ComboBox::from_id_salt("mic_device_combo")
+                        .width(ui.available_width())
+                        .selected_text(selected_mic_label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    prefs.audio.input_device.is_none(),
+                                    "System Default (PipeWire)",
+                                )
+                                .clicked()
+                            {
+                                prefs.audio.input_device = None;
+                                changed = true;
+                            }
+                            for dev in &snap.audio_devices.inputs {
+                                let is_sel = prefs.audio.input_device.as_deref() == Some(dev.as_str());
+                                if ui
+                                    .selectable_label(is_sel, short_device_label(dev))
+                                    .clicked()
+                                {
+                                    prefs.audio.input_device = Some(dev.clone());
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                    // Live 48 kHz microphone VU level bar
+                    ui.add_space(3.0);
+                    let vu_w = ui.available_width();
+                    let (vu_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(vu_w, 8.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(vu_rect, CornerRadius::same(4), pal.bg_subtle);
+                    let vu_level = snap.mic_vu_level.clamp(0.0, 1.0);
+                    if vu_level > 0.01 {
+                        let fill_rect = egui::Rect::from_min_size(
+                            vu_rect.min,
+                            Vec2::new(vu_rect.width() * vu_level, vu_rect.height()),
+                        );
+                        let vu_color = if vu_level > 0.88 {
+                            pal.red_danger
+                        } else if vu_level > 0.68 {
+                            pal.amber_warn
+                        } else {
+                            pal.green_online
+                        };
+                        ui.painter()
+                            .rect_filled(fill_rect, CornerRadius::same(4), vu_color);
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Mic Gain").size(12.5).color(pal.fg_muted));
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut prefs.audio.mic_gain_db, -12.0..=18.0)
+                                    .suffix(" dB")
+                                    .fixed_decimals(0),
+                            )
+                            .changed();
+                    });
+
+                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Audio & Echo Cancellation")
+                        RichText::new("Speakers / Output")
+                            .size(12.5)
+                            .color(pal.fg_muted),
+                    );
+                    let selected_spk_label = prefs
+                        .audio
+                        .output_device
+                        .as_deref()
+                        .map(short_device_label)
+                        .unwrap_or_else(|| "System Default (PipeWire)".to_string());
+                    egui::ComboBox::from_id_salt("spk_device_combo")
+                        .width(ui.available_width())
+                        .selected_text(selected_spk_label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    prefs.audio.output_device.is_none(),
+                                    "System Default (PipeWire)",
+                                )
+                                .clicked()
+                            {
+                                prefs.audio.output_device = None;
+                                changed = true;
+                            }
+                            for dev in &snap.audio_devices.outputs {
+                                let is_sel =
+                                    prefs.audio.output_device.as_deref() == Some(dev.as_str());
+                                if ui
+                                    .selectable_label(is_sel, short_device_label(dev))
+                                    .clicked()
+                                {
+                                    prefs.audio.output_device = Some(dev.clone());
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                    ui.add_space(6.0);
+                    ui.columns(2, |cols| {
+                        let mic_btn_label = match snap.mic_test_phase {
+                            MicTestPhase::Idle => "Test Mic (3s)".to_string(),
+                            MicTestPhase::Recording { remaining_ms } => {
+                                format!("Rec {:.1}s…", (remaining_ms as f32) / 1000.0)
+                            }
+                            MicTestPhase::PlayingBack { remaining_ms } => {
+                                format!("Play {:.1}s…", (remaining_ms as f32) / 1000.0)
+                            }
+                        };
+                        let mic_testing = snap.mic_test_phase != MicTestPhase::Idle;
+                        if outline_pill_button(&mut cols[0], &pal, &mic_btn_label, mic_testing, 34.0)
+                            .clicked()
+                        {
+                            self.dispatch(UiCommand::StartMicEchoTest);
+                        }
+                        if outline_pill_button(
+                            &mut cols[1],
+                            &pal,
+                            "Test Speakers",
+                            false,
+                            34.0,
+                        )
+                        .clicked()
+                        {
+                            self.dispatch(UiCommand::PlaySpeakerTest);
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                card_frame(&pal).show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Ringtone & Echo Cancellation")
+                            .size(14.5)
                             .color(pal.fg_primary)
                             .strong(),
                     );
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Ringtone").size(12.5).color(pal.fg_muted));
+                        let active_preset = find_ringtone_preset(&prefs.audio.ringtone_id);
+                        let combo_w = (ui.available_width() - 88.0).max(120.0);
+                        egui::ComboBox::from_id_salt("ringtone_preset_combo")
+                            .width(combo_w)
+                            .selected_text(active_preset.label)
+                            .show_ui(ui, |ui| {
+                                for preset in RINGTONE_PRESETS {
+                                    if ui
+                                        .selectable_label(
+                                            prefs.audio.ringtone_id == preset.id,
+                                            preset.label,
+                                        )
+                                        .clicked()
+                                    {
+                                        prefs.audio.ringtone_id = preset.id.to_string();
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        if outline_pill_sized(
+                            ui,
+                            &pal,
+                            "Preview",
+                            false,
+                            Vec2::new(76.0, 28.0),
+                            12.5,
+                        )
+                        .clicked()
+                        {
+                            self.dispatch(UiCommand::PreviewRingtone {
+                                ringtone_id: prefs.audio.ringtone_id.clone(),
+                            });
+                        }
+                    });
                     changed |= ui
                         .checkbox(
                             &mut prefs.audio.aec3_enabled,
                             "Internal Pure-Rust AEC3 (48 kHz)",
                         )
                         .changed();
+                    let telemetry_text = if !snap.active_calls.is_empty()
+                        && prefs.audio.aec3_enabled
+                    {
+                        format!(
+                            "AEC3 Live · Delay: {} ms · ERLE: {:.1} dB",
+                            snap.aec_delay_ms, snap.aec_erle_db
+                        )
+                    } else {
+                        "AEC3 Standby · Live delay & ERLE telemetry active during calls"
+                            .to_string()
+                    };
                     ui.label(
-                        RichText::new("Live PipeWire/cpal Mic & Speaker self-test activates in v0.3.0.")
+                        RichText::new(telemetry_text)
+                            .monospace()
                             .size(11.5)
                             .color(pal.fg_muted),
                     );
@@ -1736,10 +1951,20 @@ impl eframe::App for BmphoneApp {
             self.handle_close_action(ctx, &snap);
         }
 
-        let animate_audio_preview = self.tab == PrimaryTab::Settings
-            && self.settings_section == SettingsSection::Audio
-            && snap.preferences.audio.visualizer.enabled;
-        if !snap.active_calls.is_empty() || animate_audio_preview {
+        let in_audio_settings = (snap.active_calls.is_empty() || self.dismiss_call_overlay)
+            && self.tab == PrimaryTab::Settings
+            && self.settings_section == SettingsSection::Audio;
+        if in_audio_settings != self.was_in_audio_settings {
+            self.was_in_audio_settings = in_audio_settings;
+            if in_audio_settings {
+                self.dispatch(UiCommand::RefreshAudioDevices);
+            }
+            self.dispatch(UiCommand::SetAudioMonitorActive {
+                active: in_audio_settings,
+            });
+        }
+
+        if !snap.active_calls.is_empty() || in_audio_settings {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
@@ -1856,6 +2081,17 @@ impl eframe::App for BmphoneApp {
             Stroke::new(1.0_f32, pal.border),
             StrokeKind::Inside,
         );
+    }
+}
+
+fn short_device_label(raw: &str) -> String {
+    let line = raw.lines().next().unwrap_or(raw).trim();
+    if line.chars().count() <= 34 {
+        line.to_string()
+    } else {
+        let mut s: String = line.chars().take(33).collect();
+        s.push('…');
+        s
     }
 }
 

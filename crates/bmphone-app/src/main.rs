@@ -18,9 +18,10 @@ use std::time::Duration;
 
 use bmphone_core::{
     acquire_or_forward_single_instance, load_linux_ui_fonts, AppLogBuffer, AppPaths,
-    ControllerDeps, LinuxNotificationBackend, LinuxThemeDetector, LinuxTrayBackend,
-    NoopNotificationBackend, NoopTrayBackend, OsKeyringCredentialStore, PhoneController,
-    SingleFocusAudioHub, SingleInstanceOutcome, StorageManager, UiCommand,
+    AudioEngineSettings, AudioRuntime, ControllerDeps, LinuxNotificationBackend,
+    LinuxThemeDetector, LinuxTrayBackend, NoopNotificationBackend, NoopTrayBackend,
+    OsKeyringCredentialStore, PhoneController, SingleFocusAudioHub, SingleInstanceOutcome,
+    StorageManager, UiCommand,
 };
 
 use crate::ui::BmphoneApp;
@@ -61,11 +62,14 @@ fn main() -> ExitCode {
             }
         };
 
+    let audio_hub = Arc::new(SingleFocusAudioHub::new());
+    let audio_runtime = AudioRuntime::spawn(Arc::clone(&audio_hub), AudioEngineSettings::default());
     let deps = ControllerDeps {
         storage: StorageManager::new(&paths.config_dir, &paths.data_dir),
         credentials: Arc::new(OsKeyringCredentialStore::default()),
         logs: Arc::new(AppLogBuffer::default()),
-        audio_hub: Arc::new(SingleFocusAudioHub::new()),
+        audio_hub,
+        audio_runtime: Some(audio_runtime),
         tray: Arc::new(LinuxTrayBackend::new()),
         notifications: Arc::new(LinuxNotificationBackend::new()),
         bind_ip: PhoneController::default_bind_ip(),
@@ -140,6 +144,7 @@ fn run_headless_check(paths: &AppPaths) -> ExitCode {
         credentials: Arc::new(OsKeyringCredentialStore::default()),
         logs: Arc::new(AppLogBuffer::default()),
         audio_hub: Arc::new(SingleFocusAudioHub::new()),
+        audio_runtime: None,
         tray: Arc::new(NoopTrayBackend),
         notifications: Arc::new(NoopNotificationBackend),
         bind_ip: PhoneController::default_bind_ip(),

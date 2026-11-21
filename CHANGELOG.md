@@ -5,6 +5,15 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-21
+
+### Added
+- `bmphone-audio::engine`: added on-demand `48 000 Hz` `cpal` audio runtime (`AudioRuntime`) with filtered PipeWire/PulseAudio/ALSA device discovery (`is_usable_linux_device_name`), `600 ms` idle stream-close hysteresis, USB/Bluetooth unplug recovery backoff, `3 s` microphone record/playback self-test, live mic VU meter, and soft-clipped microphone gain control (`-12..=+18 dB`).
+- `bmphone-audio::resample`: added allocation-free `LinearResampler` and watermark-bounded `DriftCompensator` (`479`/`480`/`481` smooth sample adaptation) across asynchronous capture and playback quartz clocks.
+- `bmphone-audio::aec3`: added pure Safe-Rust `Aec3Pipeline` (`2 x 480`-sample `10 ms` sub-blocks, `0..=320 ms` render delay ring, `16 kHz` `512`-tap NLMS adaptive filter, Geigel double-talk detector, NLP + high-band coherence gate, and lock-free `delay_ms` / `ERLE` telemetry).
+- `bmphone-audio::tones`: added isolated procedural `TonePlayer` with 4 selectable ringtone presets (`Yaru Soft Pulse`, `Nordic Marimba`, `Classic Studio Bell`, `Minimal Droplet`), ETSI `425 Hz` outbound ringback, and speaker test chimes routed strictly outside `Aec3Pipeline`.
+- `bmphone-core` & `bmphone-app`: wired `AudioRuntime` into `PhoneController` call/DND/preferences lifecycle and upgraded `Settings -> Audio` with Microphone/Speakers selectors, live VU level bar, Mic Gain slider, `Test Mic (3s)`, `Test Speakers`, Ringtone preset `Preview`, and live `AEC3` telemetry readout.
+
 ## [0.2.2] - 2026-11-21
 
 ### Changed

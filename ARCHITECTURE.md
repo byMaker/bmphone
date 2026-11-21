@@ -31,9 +31,9 @@ Every crate in the `bmphone` workspace enforces `#![forbid(unsafe_code)]` and co
 
 - **`bmphone-storage`:** Crash-safe atomic JSON writes (`temp file + sync_all + fs::rename`) for `AccountProfile`s, `Contacts`, `Recents`, `AppPreferences`, and exported `bmsip` Black-Box JSON call traces. Zero secret fields exist in serialized structs.
 - **`bmphone-platform`:** Narrow traits and Linux D-Bus adapters isolating OS Keyring (`OsKeyringCredentialStore` + `InMemoryCredentialStore`), secret-redacting `AppLogBuffer`, XDG Portal theme detection (`LinuxThemeDetector`), `StatusNotifierItem` + `dbusmenu` tray (`LinuxTrayBackend`), actionable `org.freedesktop.Notifications` (`LinuxNotificationBackend`), and single-instance D-Bus wakeup (`com.bymaker.bmphone.SingleInstance`).
-- **`bmphone-audio`:** Canonical `48 000 Hz` mono framing (`960` samples per `20 ms` `AudioPort` frame = `2 x 480`-sample `10 ms` `AEC3` sub-blocks), lock-free `rtrb` SPSC hardware queues, wait-free atomic focus/mute gating (`SingleFocusAudioHub`), and lock-free `VoiceVisSnapshot` metrics.
+- **`bmphone-audio`:** Canonical `48 000 Hz` mono framing (`960` samples per `20 ms` `AudioPort` frame = `2 x 480`-sample `10 ms` `AEC3` sub-blocks), lock-free `rtrb` SPSC hardware queues, on-demand `cpal` headset capture/playback (`AudioRuntime`) with edge resampling and drift compensation, pure-Rust `AEC3`, procedural `TonePlayer` ringtones, wait-free atomic focus/mute gating (`SingleFocusAudioHub`), and lock-free `VoiceVisSnapshot` metrics.
 - **`bmphone-core`:** Zero GUI dependencies. Spawns one independent `bmsip_engine::SipEngine` per enabled `AccountId` and enforces **Single-Focus Audio Arbitration**: dialing, answering, or focusing a second call across any account automatically places the previously active call on `SIP Hold` (`EngineCommand::Hold`) before switching audio focus.
-- **`bmphone-app`:** Immediate-mode Ubuntu GNOME (Libadwaita + Yaru) single-window UI (`348x520 px`) rendering `AppStateSnapshot`s, all 4 pure-dot voice visualizers, and dispatching non-blocking `UiCommand`s.
+- **`bmphone-app`:** Immediate-mode Ubuntu GNOME (Libadwaita + Yaru) single-window UI (`420x640 px`) rendering `AppStateSnapshot`s, audio device/self-test controls, call workflows, and dispatching non-blocking `UiCommand`s.
 
 ---
 
@@ -48,8 +48,8 @@ Every crate in the `bmphone` workspace enforces `#![forbid(unsafe_code)]` and co
 ## 3. Staged Roadmap
 
 - **`v0.1.0` (Stage 1 — Completed):** Workspace scaffold, Docker multi-PBX lab, atomic `bmphone-storage`, OS Keyring & redacted `AppLogBuffer`, `SingleFocusAudioHub`, headless multi-account `PhoneController`, and PBX integration tests.
-- **`v0.2.0` (Current — Stage 2):** Ubuntu GNOME (Libadwaita + Yaru) compact `eframe`/`egui` English UI, XDG Portal Dark/Light sync, Contacts-first workflow, `StatusNotifierItem` tray, D-Bus single-instance wakeup, actionable Freedesktop notifications, and initial 4 dot-array visualizers.
-- **`v0.3.0` (Stage 3):** Real-time `48 kHz` `cpal` capture/playback over `rtrb` SPSC ring buffers, pure-Rust `AEC3`, device hot-plug & drift compensation, Mic/Speaker self-test, and synthesized ringtones.
+- **`v0.2.0`–`v0.2.2` (Stage 2 — Completed):** Ubuntu GNOME (Libadwaita + Yaru) frameless `eframe`/`egui` desktop UI (`420x640 px`), XDG Portal Dark/Light sync, Contacts-first workflow, `StatusNotifierItem` tray, D-Bus single-instance wakeup, actionable Freedesktop notifications, system fonts & vector icons, and selectable dot-array voice visualizers.
+- **`v0.3.0` (Current — Stage 3):** On-demand `48 kHz` `cpal` headset capture/playback over `rtrb` SPSC ring buffers, pure-Rust `AEC3` (`2 x 10 ms` sub-blocks), device hot-plug recovery & drift compensation, `Settings -> Audio` device pickers, live mic VU bar, 3-second Mic Record/Playback test, Speaker test, and isolated procedural ringtones.
 - **`v0.4.0` (Stage 4):** Complete multi-line call controls (`183` Early Media, Attended Transfer UI, `NetworkChanged`, codec ordering UI).
 - **`v0.5.0` (Stage 5):** Full 3-band spectral & RTP packet-pulse tuning for the 4 60-FPS dot-array voice visualizers.
 - **`v0.6.0` (Stage 6):** Native `.deb` packaging (`cargo-deb`), `.desktop` & scalable SVG icon installation, `sip:` URI handler forwarding, and portable `.tar.gz` bundle.

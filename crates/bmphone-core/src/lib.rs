@@ -9,7 +9,10 @@ pub mod error;
 pub mod state;
 pub mod uri_util;
 
-pub use bmphone_audio::{SingleFocusAudioHub, VoiceVisSnapshot};
+pub use bmphone_audio::{
+    find_ringtone_preset, AlertToneMode, AudioDeviceList, AudioEngineSettings, AudioRuntime,
+    MicTestPhase, RingtonePreset, SingleFocusAudioHub, VoiceVisSnapshot, RINGTONE_PRESETS,
+};
 pub use bmphone_platform::{
     acquire_or_forward_single_instance, has_status_notifier_watcher, load_linux_ui_fonts,
     AppLogBuffer, AppPaths, CredentialError, CredentialStore, InMemoryCredentialStore,
