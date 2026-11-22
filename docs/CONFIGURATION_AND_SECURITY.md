@@ -9,7 +9,7 @@
   - `preferences.json` — Default outbound line, close-to-tray policy, DND flag, persisted `ui_scale` (`0.80..=1.60`), audio/ringtone devices, `mic_gain_db` / `speaker_gain_db`, `AEC3` toggle, and selected `VisualizerStyle`.
 - **Application Data (`~/.local/share/bmphone/`):**
   - `contacts.json` — Directory entries (`ContactEntry`) with optional per-contact preferred outbound account.
-  - `recents.json` — Bounded call history (`MAX_RECENTS_ENTRIES = 500`).
+  - `recents.json` — Bounded FIFO call history (`MAX_RECENTS_ENTRIES = 10_000`, compact atomic JSON) storing caller identity, SIP line (`account_id` + `account_label`), direction, outcome/duration, codec/SRTP metadata, and epoch millisecond timestamp rendered in local system timezone (`/etc/localtime` RFC 8536 TZif).
   - `diagnostics/call-<epoch_ms>-<call_id>.json` — Exported `bmsip` Flight Recorder Black-Box call snapshots.
 
 Every file update uses `write_atomic_bytes` (temporary sibling file + `sync_all` + `fs::rename`) so power loss or crashes never leave partial JSON files.

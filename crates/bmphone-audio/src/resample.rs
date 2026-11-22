@@ -80,11 +80,16 @@ impl LinearResampler {
 }
 
 /// Compensates asynchronous capture vs render clock drift (e.g. USB mic paired with onboard output) at the ring-buffer boundary.
+///
+/// Uses an exponential moving average (`1/16` per `10 ms` block) and sustained watermark excursion
+/// counter so normal PipeWire/ALSA `1024`-sample callback bursts never trigger false phase-jumping adjustments.
 #[derive(Debug, Clone)]
 pub struct DriftCompensator {
     target_fill: usize,
     high_water: usize,
     low_water: usize,
+    ema_fill_q8: i64,
+    excursion_blocks: u16,
     cooldown_blocks: u16,
     adjustments: u32,
 }
@@ -97,6 +102,8 @@ impl DriftCompensator {
             target_fill: target,
             high_water: (target + band).min(ring_capacity.saturating_sub(480)),
             low_water: target.saturating_sub(band),
+            ema_fill_q8: (target as i64) << 8,
+            excursion_blocks: 0,
             cooldown_blocks: 0,
             adjustments: 0,
         }
@@ -104,13 +111,36 @@ impl DriftCompensator {
 
     pub fn with_bounds(low_water: usize, high_water: usize) -> Self {
         let low = low_water.max(1);
-        let high = high_water.max(low + 480);
+        let high = high_water.max(low + 960);
+        let target = (low + high) / 2;
         Self {
-            target_fill: (low + high) / 2,
+            target_fill: target,
             high_water: high,
             low_water: low,
+            ema_fill_q8: (target as i64) << 8,
+            excursion_blocks: 0,
             cooldown_blocks: 0,
             adjustments: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.ema_fill_q8 = (self.target_fill as i64) << 8;
+        self.excursion_blocks = 0;
+        self.cooldown_blocks = 0;
+    }
+
+    /// Updates `[low_water, high_water]` dynamically when hardware callback period quantum `Q` changes.
+    pub fn set_bounds(&mut self, low_water: usize, high_water: usize) {
+        let low = low_water.max(1);
+        let high = high_water.max(low + 960);
+        if self.low_water != low || self.high_water != high {
+            self.low_water = low;
+            self.high_water = high;
+            self.target_fill = (low + high) / 2;
+            self.ema_fill_q8 = (self.target_fill as i64) << 8;
+            self.excursion_blocks = 0;
+            self.cooldown_blocks = 0;
         }
     }
 
@@ -118,41 +148,53 @@ impl DriftCompensator {
         self.adjustments
     }
 
-    /// Adjusts a `480`-sample `10 ms` frame to `479`, `480`, or `481` samples inside `out` when fill drifts past watermarks.
+    /// Adjusts a `480`-sample `10 ms` frame to `479`, `480`, or `481` samples inside `out` only when smoothed fill sustains drift past watermarks.
     pub fn adapt_block_10ms(
         &mut self,
         input_480: &[i16; 480],
         current_ring_fill: usize,
         out: &mut [i16; 481],
     ) -> usize {
+        let sample_q8 = (current_ring_fill as i64) << 8;
+        self.ema_fill_q8 += (sample_q8 - self.ema_fill_q8) >> 4;
+        let smoothed_fill = (self.ema_fill_q8 >> 8).max(0) as usize;
+
         if self.cooldown_blocks > 0 {
             self.cooldown_blocks -= 1;
             out[..480].copy_from_slice(input_480);
             return 480;
         }
 
-        if current_ring_fill > self.high_water {
-            // Downstream buffer is filling too fast -> gently drop 1 low-slope sample (emit 479).
-            let pos = find_calmest_index(input_480);
-            out[..pos].copy_from_slice(&input_480[..pos]);
-            if pos + 1 < 480 {
-                out[pos..479].copy_from_slice(&input_480[pos + 1..480]);
+        if smoothed_fill > self.high_water {
+            self.excursion_blocks = self.excursion_blocks.saturating_add(1);
+            if self.excursion_blocks >= 16 {
+                // Sustained overflow -> gently drop 1 low-slope sample (emit 479).
+                let pos = find_calmest_index(input_480);
+                out[..pos].copy_from_slice(&input_480[..pos]);
+                if pos + 1 < 480 {
+                    out[pos..479].copy_from_slice(&input_480[pos + 1..480]);
+                }
+                self.excursion_blocks = 0;
+                self.cooldown_blocks = 25;
+                self.adjustments = self.adjustments.saturating_add(1);
+                return 479;
             }
-            self.cooldown_blocks = 8;
-            self.adjustments = self.adjustments.saturating_add(1);
-            return 479;
-        }
-
-        if current_ring_fill < self.low_water && self.target_fill > 0 {
-            // Downstream buffer is draining too fast -> smoothly insert 1 midpoint sample (emit 481).
-            let pos = find_calmest_index(input_480).clamp(1, 478);
-            out[..=pos].copy_from_slice(&input_480[..=pos]);
-            let mid = ((input_480[pos] as i32 + input_480[pos + 1] as i32) / 2) as i16;
-            out[pos + 1] = mid;
-            out[pos + 2..481].copy_from_slice(&input_480[pos + 1..480]);
-            self.cooldown_blocks = 8;
-            self.adjustments = self.adjustments.saturating_add(1);
-            return 481;
+        } else if smoothed_fill < self.low_water && self.target_fill > 0 {
+            self.excursion_blocks = self.excursion_blocks.saturating_add(1);
+            if self.excursion_blocks >= 16 {
+                // Sustained underflow -> smoothly insert 1 midpoint sample (emit 481).
+                let pos = find_calmest_index(input_480).clamp(1, 478);
+                out[..=pos].copy_from_slice(&input_480[..=pos]);
+                let mid = ((input_480[pos] as i32 + input_480[pos + 1] as i32) / 2) as i16;
+                out[pos + 1] = mid;
+                out[pos + 2..481].copy_from_slice(&input_480[pos + 1..480]);
+                self.excursion_blocks = 0;
+                self.cooldown_blocks = 25;
+                self.adjustments = self.adjustments.saturating_add(1);
+                return 481;
+            }
+        } else {
+            self.excursion_blocks = 0;
         }
 
         out[..480].copy_from_slice(input_480);
@@ -211,10 +253,21 @@ mod tests {
         let frame = [1_000i16; 480];
         let mut out = [0i16; 481];
 
-        assert_eq!(dc.adapt_block_10ms(&frame, 3_840, &mut out), 480);
+        // Normal fill and transient PipeWire 1024-quantum swings must never trigger false adjustments.
+        for &fill in &[3_840usize, 2_600, 4_900, 7_000, 3_840, 1_500, 3_840] {
+            assert_eq!(dc.adapt_block_10ms(&frame, fill, &mut out), 480);
+        }
         assert_eq!(dc.adjustments_count(), 0);
 
-        assert_eq!(dc.adapt_block_10ms(&frame, 7_000, &mut out), 479);
+        // Sustained overflow past high_water eventually drops 1 sample (479).
+        let mut saw_drop = false;
+        for _ in 0..40 {
+            if dc.adapt_block_10ms(&frame, 7_400, &mut out) == 479 {
+                saw_drop = true;
+                break;
+            }
+        }
+        assert!(saw_drop);
         assert_eq!(dc.adjustments_count(), 1);
     }
 }

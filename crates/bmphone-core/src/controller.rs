@@ -90,7 +90,7 @@ pub struct PhoneController {
     bind_ip: IpAddr,
     accounts: Vec<AccountProfile>,
     contacts: Vec<ContactEntry>,
-    recents: Vec<CallHistoryEntry>,
+    recents: Arc<[CallHistoryEntry]>,
     preferences: AppPreferences,
     log_filter_level: LogLevel,
     engines: HashMap<AccountId, RunningAccount>,
@@ -114,7 +114,7 @@ impl PhoneController {
     pub fn boot(deps: ControllerDeps) -> Result<Self, CoreError> {
         let accounts = deps.storage.load_accounts()?;
         let contacts = deps.storage.load_contacts()?;
-        let recents = deps.storage.load_recents()?;
+        let recents: Arc<[CallHistoryEntry]> = deps.storage.load_recents()?.into();
         let mut preferences = deps.storage.load_preferences()?;
 
         if preferences.default_outbound_account.is_none() {
@@ -380,7 +380,7 @@ impl PhoneController {
             }
             UiCommand::ClearRecents => {
                 self.storage.clear_recents()?;
-                self.recents.clear();
+                self.recents = Arc::from([]);
                 Ok(None)
             }
             UiCommand::Dial { account_id, target } => {
@@ -1010,7 +1010,7 @@ impl PhoneController {
             default_outbound_account: self.preferences.default_outbound_account.clone(),
             online_account_count: online_count,
             contacts: self.contacts.clone(),
-            recents: self.recents.clone(),
+            recents: Arc::clone(&self.recents),
             active_calls,
             focused_call: self.focused_call.clone(),
             last_call_outcome: self.last_call_outcome.clone(),
@@ -1354,6 +1354,7 @@ impl PhoneController {
                     let entry = CallHistoryEntry {
                         id: format!("rec-{}", self.next_unique_token()),
                         account_id: account_id.clone(),
+                        account_label: account_label.clone(),
                         peer_display,
                         peer_target: peer_target.clone(),
                         direction: CallDirectionRecord::Inbound,
@@ -1363,8 +1364,8 @@ impl PhoneController {
                         negotiated_codec: None,
                         srtp_active: false,
                     };
-                    if let Ok(updated) = self.storage.record_recent(entry) {
-                        self.recents = updated;
+                    if let Ok(updated) = self.storage.prepend_recent(&self.recents, entry) {
+                        self.recents = updated.into();
                     }
                     let reason = if self.calls.len() >= 2 {
                         "2 call lines already active"
@@ -1633,6 +1634,7 @@ impl PhoneController {
                     let entry = CallHistoryEntry {
                         id: format!("rec-{}", self.next_unique_token()),
                         account_id: finished.account_id,
+                        account_label: finished.account_label,
                         peer_display: finished.peer_display,
                         peer_target: finished.peer_target.clone(),
                         direction: finished.direction,
@@ -1642,8 +1644,8 @@ impl PhoneController {
                         negotiated_codec: finished.negotiated_codec,
                         srtp_active: finished.srtp_active,
                     };
-                    if let Ok(updated) = self.storage.record_recent(entry) {
-                        self.recents = updated;
+                    if let Ok(updated) = self.storage.prepend_recent(&self.recents, entry) {
+                        self.recents = updated.into();
                     }
                     self.logs.push(
                         LogLevel::Info,

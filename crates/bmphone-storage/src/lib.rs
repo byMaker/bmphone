@@ -16,4 +16,4 @@ pub use models::{
     RecentsFilter, SipTransportKind, SrtpPolicy, VisualizerConfig, VisualizerStyle, MAX_UI_SCALE,
     MIN_UI_SCALE,
 };
-pub use store::StorageManager;
+pub use store::{StorageManager, MAX_RECENTS_ENTRIES};

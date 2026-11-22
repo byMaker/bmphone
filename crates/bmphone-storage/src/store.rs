@@ -1,18 +1,20 @@
 //! MODULE_CONTRACT: High-level repository (`StorageManager`) managing `accounts.json`, `contacts.json`, `recents.json`, `preferences.json`, and exported Black-Box JSON call traces.
-//! INVARIANTS: Bounded call history (`MAX_RECENTS_ENTRIES = 500`); atomic writes on every mutation; validates account and contact constraints prior to persistence.
+//! INVARIANTS: Bounded FIFO call history (`MAX_RECENTS_ENTRIES = 10_000`); atomic writes on every mutation; validates account and contact constraints prior to persistence.
 //! SAFETY_AND_RT: Synchronous disk operations intended for controller initialization and background persistence commands.
 
 use std::path::{Path, PathBuf};
 
-use crate::atomic::{read_json_or_default, write_atomic_bytes, write_json_atomic};
+use crate::atomic::{
+    read_json_or_default, write_atomic_bytes, write_json_atomic, write_json_compact_atomic,
+};
 use crate::error::StorageError;
 use crate::models::{
     AccountId, AccountProfile, AppPreferences, CallHistoryEntry, ContactEntry, ContactId,
     RecentsFilter,
 };
 
-/// Maximum number of call history items retained in `recents.json`.
-pub const MAX_RECENTS_ENTRIES: usize = 500;
+/// Maximum number of call history items retained in `recents.json` (oldest items beyond `10 000` wrap off the tail).
+pub const MAX_RECENTS_ENTRIES: usize = 10_000;
 
 /// Persistent storage coordinator rooted at a configurable configuration/data directory.
 #[derive(Debug, Clone)]
@@ -174,25 +176,39 @@ impl StorageManager {
     }
 
     pub fn load_recents(&self) -> Result<Vec<CallHistoryEntry>, StorageError> {
-        read_json_or_default(&self.recents_path())
+        let mut recents: Vec<CallHistoryEntry> = read_json_or_default(&self.recents_path())?;
+        if recents.len() > MAX_RECENTS_ENTRIES {
+            recents.truncate(MAX_RECENTS_ENTRIES);
+        }
+        Ok(recents)
+    }
+
+    /// Prepends `entry` onto an already-loaded `existing` slice in memory (FIFO ring capped at [`MAX_RECENTS_ENTRIES`])
+    /// and atomically persists compact `recents.json` without re-reading disk.
+    pub fn prepend_recent(
+        &self,
+        existing: &[CallHistoryEntry],
+        entry: CallHistoryEntry,
+    ) -> Result<Vec<CallHistoryEntry>, StorageError> {
+        let keep = existing.len().min(MAX_RECENTS_ENTRIES.saturating_sub(1));
+        let mut recents = Vec::with_capacity(keep + 1);
+        recents.push(entry);
+        recents.extend(existing.iter().take(keep).cloned());
+        write_json_compact_atomic(&self.recents_path(), &recents)?;
+        Ok(recents)
     }
 
     pub fn record_recent(
         &self,
         entry: CallHistoryEntry,
     ) -> Result<Vec<CallHistoryEntry>, StorageError> {
-        let mut recents = self.load_recents()?;
-        recents.insert(0, entry);
-        if recents.len() > MAX_RECENTS_ENTRIES {
-            recents.truncate(MAX_RECENTS_ENTRIES);
-        }
-        write_json_atomic(&self.recents_path(), &recents)?;
-        Ok(recents)
+        let existing = self.load_recents()?;
+        self.prepend_recent(&existing, entry)
     }
 
     pub fn clear_recents(&self) -> Result<(), StorageError> {
         let empty: Vec<CallHistoryEntry> = Vec::new();
-        write_json_atomic(&self.recents_path(), &empty)
+        write_json_compact_atomic(&self.recents_path(), &empty)
     }
 
     pub fn filter_recents(
@@ -280,6 +296,7 @@ mod tests {
         let missed = CallHistoryEntry {
             id: "call-1".to_string(),
             account_id: acc_id.clone(),
+            account_label: "Work".to_string(),
             peer_display: None,
             peer_target: "1015@asterisk".to_string(),
             direction: CallDirectionRecord::Inbound,
@@ -291,6 +308,14 @@ mod tests {
         };
         let recents = store.record_recent(missed.clone()).unwrap();
         assert_eq!(recents.len(), 1);
+        assert_eq!(recents[0].account_label, "Work");
+
+        // Verify legacy JSON without `account_label` deserializes cleanly.
+        let legacy_entry: CallHistoryEntry = serde_json::from_str(
+            r#"{"id":"legacy-1","account_id":"work","peer_display":null,"peer_target":"605","direction":"outbound","outcome":{"kind":"answered"},"started_at_epoch_ms":1700000000000,"duration_secs":8,"negotiated_codec":"OPUS","srtp_active":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_entry.account_label, "");
         assert_eq!(
             StorageManager::filter_recents(&recents, RecentsFilter::Missed).len(),
             1
@@ -360,6 +385,56 @@ mod tests {
             vec![CodecChoice::G722, CodecChoice::Pcmu]
         );
         assert_eq!(loaded[0].dtmf_mode, DtmfMode::Dual);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recents_fifo_ring_caps_at_10000_entries_and_persists_fast() {
+        let root = unique_temp_dir("recents-10k");
+        let store = StorageManager::single_root(&root);
+        let acc_id = AccountId::new("line-1").unwrap();
+
+        let existing: Vec<CallHistoryEntry> = (0..MAX_RECENTS_ENTRIES)
+            .rev()
+            .map(|i| CallHistoryEntry {
+                id: format!("rec-{i}"),
+                account_id: acc_id.clone(),
+                account_label: "Asterisk".to_string(),
+                peer_display: None,
+                peer_target: "605".to_string(),
+                direction: CallDirectionRecord::Outbound,
+                outcome: CallOutcomeRecord::Answered,
+                started_at_epoch_ms: 1_795_000_000_000 + (i as u64) * 1_000,
+                duration_secs: 5,
+                negotiated_codec: Some("OPUS".to_string()),
+                srtp_active: false,
+            })
+            .collect();
+
+        let newest = CallHistoryEntry {
+            id: "rec-10000".to_string(),
+            account_id: acc_id,
+            account_label: "Asterisk".to_string(),
+            peer_display: None,
+            peer_target: "609".to_string(),
+            direction: CallDirectionRecord::Outbound,
+            outcome: CallOutcomeRecord::Answered,
+            started_at_epoch_ms: 1_795_020_000_000,
+            duration_secs: 12,
+            negotiated_codec: Some("OPUS".to_string()),
+            srtp_active: false,
+        };
+
+        let updated = store.prepend_recent(&existing, newest).unwrap();
+        assert_eq!(updated.len(), MAX_RECENTS_ENTRIES);
+        assert_eq!(updated[0].id, "rec-10000");
+        assert_eq!(updated[MAX_RECENTS_ENTRIES - 1].id, "rec-1");
+
+        let reloaded = store.load_recents().unwrap();
+        assert_eq!(reloaded.len(), MAX_RECENTS_ENTRIES);
+        assert_eq!(reloaded[0].id, "rec-10000");
+        assert_eq!(reloaded[MAX_RECENTS_ENTRIES - 1].id, "rec-1");
 
         let _ = std::fs::remove_dir_all(&root);
     }

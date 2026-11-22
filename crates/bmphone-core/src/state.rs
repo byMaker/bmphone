@@ -3,6 +3,7 @@
 //! SAFETY_AND_RT: Cheaply cloneable state snapshots allowing immediate-mode UI rendering without holding controller or engine locks.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use bmphone_audio::{AudioDeviceList, MicTestPhase, VoiceVisSnapshot};
 use bmphone_platform::{LogEntry, LogLevel, RedactedSecret};
@@ -165,7 +166,7 @@ pub struct AppStateSnapshot {
     pub default_outbound_account: Option<AccountId>,
     pub online_account_count: usize,
     pub contacts: Vec<ContactEntry>,
-    pub recents: Vec<CallHistoryEntry>,
+    pub recents: Arc<[CallHistoryEntry]>,
     pub active_calls: Vec<ActiveCallLine>,
     pub focused_call: Option<(AccountId, String)>,
     pub last_call_outcome: Option<LastCallOutcome>,

@@ -677,12 +677,18 @@ impl BmphoneApp {
                         .color(pal.fg_primary)
                         .strong(),
                 );
-                ui.label(
-                    RichText::new(&call.peer_target)
-                        .monospace()
-                        .size(TOKENS.font_sub)
-                        .color(pal.fg_muted),
-                );
+                if call
+                    .peer_display
+                    .as_deref()
+                    .is_some_and(|disp| !disp.eq_ignore_ascii_case(&call.peer_target))
+                {
+                    ui.label(
+                        RichText::new(&call.peer_target)
+                            .monospace()
+                            .size(TOKENS.font_sub)
+                            .color(pal.fg_muted),
+                    );
+                }
                 ui.add_space(24.0);
 
                 ui.columns(2, |cols| {
@@ -813,12 +819,18 @@ impl BmphoneApp {
                         .color(pal.fg_primary)
                         .strong(),
                 );
-                ui.label(
-                    RichText::new(&outcome.peer_target)
-                        .monospace()
-                        .size(TOKENS.font_sub)
-                        .color(pal.fg_muted),
-                );
+                if outcome
+                    .peer_display
+                    .as_deref()
+                    .is_some_and(|disp| !disp.eq_ignore_ascii_case(&outcome.peer_target))
+                {
+                    ui.label(
+                        RichText::new(&outcome.peer_target)
+                            .monospace()
+                            .size(TOKENS.font_sub)
+                            .color(pal.fg_muted),
+                    );
+                }
 
                 ui.add_space(8.0);
                 ui.label(

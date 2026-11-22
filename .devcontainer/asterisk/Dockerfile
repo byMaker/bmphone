@@ -1,6 +1,13 @@
 FROM alpine:3.20
 
-RUN apk add --no-cache asterisk asterisk-srtp asterisk-sounds-en asterisk-sounds-moh openssl \
+COPY gen_tones.py /tmp/gen_tones.py
+
+RUN apk add --no-cache asterisk asterisk-srtp asterisk-opus asterisk-sounds-en asterisk-sounds-moh openssl \
+    && apk add --no-cache --virtual .tone-gen python3 \
+    && python3 /tmp/gen_tones.py \
+    && rm -f /tmp/gen_tones.py \
+    && apk del .tone-gen \
+    && chown -R asterisk:asterisk /var/lib/asterisk/sounds/en/tones \
     && mkdir -p /etc/asterisk/keys \
     && openssl req -x509 -newkey rsa:2048 -nodes \
        -keyout /etc/asterisk/keys/asterisk.key \

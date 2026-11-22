@@ -9,6 +9,7 @@ pub mod desktop;
 pub mod fonts;
 pub mod linux_dbus;
 pub mod linux_tray;
+pub mod localtime;
 pub mod logging;
 pub mod paths;
 
@@ -27,5 +28,6 @@ pub use linux_dbus::{
     LinuxNotificationBackend, LinuxThemeDetector, SingleInstanceHandle, SingleInstanceOutcome,
 };
 pub use linux_tray::LinuxTrayBackend;
+pub use localtime::{format_call_timestamp_compact, format_call_timestamp_full, LocalDateTime};
 pub use logging::{redact_sensitive_text, AppLogBuffer, LogEntry, LogLevel};
 pub use paths::AppPaths;

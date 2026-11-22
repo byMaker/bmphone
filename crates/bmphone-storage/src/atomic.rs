@@ -74,6 +74,19 @@ pub fn write_json_atomic<T: Serialize>(target_path: &Path, value: &T) -> Result<
     write_atomic_bytes(target_path, &payload)
 }
 
+/// Atomically serializes `value` as compact UTF-8 JSON to `target_path` (optimized for large `recents.json` rings).
+pub fn write_json_compact_atomic<T: Serialize>(
+    target_path: &Path,
+    value: &T,
+) -> Result<(), StorageError> {
+    let mut payload = serde_json::to_vec(value).map_err(|source| StorageError::Json {
+        path: target_path.to_path_buf(),
+        source,
+    })?;
+    payload.push(b'\n');
+    write_atomic_bytes(target_path, &payload)
+}
+
 /// Reads and deserializes JSON from `target_path`, returning `T::default()` if the file does not yet exist.
 pub fn read_json_or_default<T: DeserializeOwned + Default>(
     target_path: &Path,

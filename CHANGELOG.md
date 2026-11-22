@@ -5,6 +5,16 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.3] - 2026-11-22
+
+### Added
+- `bmphone-platform`, `bmphone-storage`, `bmphone-core`, & `bmphone-app`: expanded `Recents` FIFO call history to `MAX_RECENTS_ENTRIES = 10_000` (`Arc<[CallHistoryEntry]>`, compact atomic JSON `prepend_recent`, persisted `account_label`), added safe RFC 8536 `/etc/localtime` local calendar formatting (`LocalDateTime`, `format_call_timestamp_compact`, `format_call_timestamp_full`), virtualized `Recents` scrolling via `ScrollArea::show_rows` (`O(1)` per-frame rendering), and added local date/time + SIP line/codec metadata to call history cards.
+- `.devcontainer/asterisk`: enabled native Opus transcoding (`asterisk-opus`), isolated `604` DTMF voice IVR (`#` plays `tt-monkeys`), updated `608` to emit `SIP 603 Decline` (`PJSIPHangup(603)`), and added extension `609` (`48 kHz` `.sln48` 10-tone full-spectrum interactive generator `100 Hz..14 kHz` + auto-sweep).
+
+### Fixed
+- `bmphone-audio::engine` & `bmphone-audio::resample`: eliminated cold-start USB/PipeWire wakeup glitches and `11 Hz` drift modulation by introducing a consumer-side Lindley playout gate inside `OutputMixerState` (`cb[00]` prefill isolation + `Q_48 + 1_920` arming threshold + `64`-sample onset fade), preferred `40 ms` (`Fixed(1920)`) hardware buffer sizing with `Default` fallback, `Q`-relative EMA-smoothed `DriftCompensator` watermarks, linear speaker gain scaling, and non-blocking background device enumeration (`bmphone-audio-enum`).
+- `bmphone-app::ui`: suppressed duplicate raw URI subtitles on incoming/post-call cards when no contact display name is present, and scheduled immediate `8 ms` repaint ticks after user commands.
+
 ## [0.6.2] - 2026-11-22
 
 ### Added

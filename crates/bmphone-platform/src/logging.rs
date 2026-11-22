@@ -34,14 +34,14 @@ pub struct LogEntry {
 }
 
 impl LogEntry {
-    /// Formats a single compact line suitable for clipboard export.
+    /// Formats a single compact line suitable for clipboard export in local wall-clock time.
     pub fn format_line(&self) -> String {
-        let secs = (self.epoch_ms / 1_000) % 86_400;
-        let hh = secs / 3_600;
-        let mm = (secs % 3_600) / 60;
-        let ss = secs % 60;
+        let dt = crate::localtime::LocalDateTime::from_epoch_ms(self.epoch_ms);
         format!(
-            "{hh:02}:{mm:02}:{ss:02} [{}] [{}] {}",
+            "{:02}:{:02}:{:02} [{}] [{}] {}",
+            dt.hour,
+            dt.minute,
+            dt.second,
             self.level.as_str(),
             self.category,
             self.message

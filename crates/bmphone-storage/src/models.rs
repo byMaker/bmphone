@@ -310,6 +310,8 @@ pub enum RecentsFilter {
 pub struct CallHistoryEntry {
     pub id: String,
     pub account_id: AccountId,
+    #[serde(default)]
+    pub account_label: String,
     pub peer_display: Option<String>,
     pub peer_target: String,
     pub direction: CallDirectionRecord,

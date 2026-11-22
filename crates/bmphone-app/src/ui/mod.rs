@@ -148,6 +148,8 @@ pub struct BmphoneApp {
     pub(super) search_or_uri: String,
     pub(super) dialpad_input: String,
     pub(super) recents_filter: RecentsFilter,
+    pub(super) recents_missed_cache_ptr: usize,
+    pub(super) recents_missed_indices: Vec<usize>,
     pub(super) contact_form_open: bool,
     pub(super) contact_draft: ContactDraft,
     pub(super) account_form_open: bool,
@@ -166,6 +168,7 @@ pub struct BmphoneApp {
     applied_ui_scale: f32,
     pending_viewport_rescale: Option<Vec2>,
     pub(super) active_toast: Option<ActiveToast>,
+    last_dispatch_ms: u64,
     pub(super) allow_close_now: bool,
 }
 
@@ -201,6 +204,8 @@ impl BmphoneApp {
             search_or_uri: String::new(),
             dialpad_input: String::new(),
             recents_filter: RecentsFilter::All,
+            recents_missed_cache_ptr: 0,
+            recents_missed_indices: Vec::new(),
             contact_form_open: false,
             contact_draft: ContactDraft::default(),
             account_form_open: false,
@@ -219,6 +224,7 @@ impl BmphoneApp {
             applied_ui_scale: initial_scale,
             pending_viewport_rescale: None,
             active_toast: None,
+            last_dispatch_ms: 0,
             allow_close_now: false,
         }
     }
@@ -300,6 +306,7 @@ impl BmphoneApp {
     }
 
     pub(super) fn dispatch(&mut self, cmd: UiCommand) {
+        self.last_dispatch_ms = now_ms();
         match self.controller.handle_command(cmd) {
             Ok(Some(saved_path)) => {
                 self.push_toast(
@@ -527,7 +534,10 @@ impl eframe::App for BmphoneApp {
             }
         }
 
-        if !snap.active_calls.is_empty()
+        let recent_dispatch = now_ms().saturating_sub(self.last_dispatch_ms) < 500;
+        if recent_dispatch {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        } else if !snap.active_calls.is_empty()
             || in_audio_settings
             || showing_post_call
             || self.active_toast.is_some()

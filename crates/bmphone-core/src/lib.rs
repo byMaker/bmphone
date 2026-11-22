@@ -14,19 +14,20 @@ pub use bmphone_audio::{
     MicTestPhase, RingtonePreset, SingleFocusAudioHub, VoiceVisSnapshot, RINGTONE_PRESETS,
 };
 pub use bmphone_platform::{
-    acquire_or_forward_single_instance, has_status_notifier_watcher, load_linux_ui_fonts,
-    AppLogBuffer, AppPaths, CredentialError, CredentialStore, InMemoryCredentialStore,
-    IncomingCallNotification, InstanceWakeEvent, LinuxNotificationBackend, LinuxThemeDetector,
-    LinuxTrayBackend, LogEntry, LogLevel, NoopNotificationBackend, NoopTrayBackend,
-    NotificationAction, NotificationBackend, OsKeyringCredentialStore, RedactedSecret,
-    SingleInstanceHandle, SingleInstanceOutcome, StaticThemeDetector, SystemUiFonts, ThemeDetector,
-    ThemeMode, TrayAction, TrayBackend, TrayState,
+    acquire_or_forward_single_instance, format_call_timestamp_compact, format_call_timestamp_full,
+    has_status_notifier_watcher, load_linux_ui_fonts, AppLogBuffer, AppPaths, CredentialError,
+    CredentialStore, InMemoryCredentialStore, IncomingCallNotification, InstanceWakeEvent,
+    LinuxNotificationBackend, LinuxThemeDetector, LinuxTrayBackend, LocalDateTime, LogEntry,
+    LogLevel, NoopNotificationBackend, NoopTrayBackend, NotificationAction, NotificationBackend,
+    OsKeyringCredentialStore, RedactedSecret, SingleInstanceHandle, SingleInstanceOutcome,
+    StaticThemeDetector, SystemUiFonts, ThemeDetector, ThemeMode, TrayAction, TrayBackend,
+    TrayState,
 };
 pub use bmphone_storage::{
     AccountId, AccountProfile, AppPreferences, AudioPreferences, CallDirectionRecord,
     CallHistoryEntry, CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, DtmfMode,
     RecentsFilter, SipTransportKind, SrtpPolicy, StorageError, StorageManager, VisualizerConfig,
-    VisualizerStyle, MAX_UI_SCALE, MIN_UI_SCALE,
+    VisualizerStyle, MAX_RECENTS_ENTRIES, MAX_UI_SCALE, MIN_UI_SCALE,
 };
 pub use controller::{ControllerDeps, PhoneController};
 pub use error::CoreError;
