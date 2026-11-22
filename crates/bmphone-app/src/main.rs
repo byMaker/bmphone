@@ -4,10 +4,10 @@
 
 #![forbid(unsafe_code)]
 
+mod components;
 mod theme;
 mod ui;
 mod visualizer;
-mod widgets;
 
 use std::env;
 use std::process::ExitCode;

@@ -2,7 +2,7 @@
 
 **bmphone** is a minimalist Linux desktop SIP softphone written in safe Rust on top of [`bmsip`](https://github.com/byMaker/bmsip), designed around an Ubuntu GNOME (Libadwaita + Yaru) compact single-window interface, concurrent multi-account SIP lines, `48 kHz` real-time audio with pure-Rust `AEC3`, and OS Keyring secret storage.
 
-- **Current Version:** `0.6.0` ([CHANGELOG.md](./CHANGELOG.md))
+- **Current Version:** `0.6.1` ([CHANGELOG.md](./CHANGELOG.md))
 - **Architecture Specification:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 - **Developer & Security Guides:** [Audio & AEC3 Pipeline](./docs/AUDIO_AND_AEC.md) · [Configuration & Security](./docs/CONFIGURATION_AND_SECURITY.md)
 - **License:** `AGPL-3.0-only` ([LICENSE](./LICENSE) · [NOTICE](./NOTICE) · [bymaker.com](https://bymaker.com))
@@ -31,7 +31,7 @@ bmphone/
 │   ├── bmphone-platform/   # OS Keyring, redacted `AppLogBuffer`, XDG Portal theme, SNI tray, Freedesktop notifications
 │   ├── bmphone-audio/      # 48 kHz cpal audio I/O, pure-Rust AEC3, ringtones, SingleFocusAudioHub, telemetry
 │   ├── bmphone-core/       # Headless multi-account `PhoneController`, auto-Hold focus arbitration, and PBX test suite
-│   └── bmphone-app/        # Ubuntu GNOME `eframe`/`egui` desktop UI (`theme`, `widgets`, `ui`, `main`)
+│   └── bmphone-app/        # Ubuntu GNOME `eframe`/`egui` desktop UI (`theme`, `components/`, `ui/`, `visualizer`, `main`)
 ├── docs/
 │   ├── AUDIO_AND_AEC.md              # 48 kHz framing, lock-free SPSC queues, AEC3 invariants, and audio metrics
 │   └── CONFIGURATION_AND_SECURITY.md # XDG layout, OS Keyring secrets, TLS/SDES-SRTP rules, and Black-Box diagnostics

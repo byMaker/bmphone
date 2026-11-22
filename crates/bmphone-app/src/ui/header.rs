@@ -1,0 +1,284 @@
+//! MODULE_CONTRACT: Draggable frameless HeaderBar (`render_header_bar`) and floating account switcher dropdown overlay (`render_account_dropdown_overlay`).
+//! INVARIANTS: `#![forbid(unsafe_code)]`; uses standardized `status_dropdown_pill`, `dropdown_account_row`, and `circle_icon_button` components; single-profile rows are non-clickable.
+//! SAFETY_AND_RT: Pure immediate-mode UI rendering; dispatches typed `UiCommand` intents.
+
+use bmphone_core::{AccountRegistrationStatus, AppStateSnapshot, UiCommand};
+use egui::{
+    Align, Color32, Context, CornerRadius, Frame, Id, Layout, Margin, Order, RichText, ScrollArea,
+    Sense, Shadow, Stroke, Ui, Vec2,
+};
+use egui_phosphor::regular as ph;
+
+use crate::components::{
+    circle_icon_button, dropdown_account_row, outline_icon_button, outline_pill_button,
+    paint_close_x, paint_hash_icon, paint_minimize_dash, solid_button_sized, status_dropdown_pill,
+};
+use crate::theme::TOKENS;
+use crate::ui::{BmphoneApp, PrimaryTab, SettingsSection};
+
+impl BmphoneApp {
+    pub(super) fn render_header_bar(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        snap: &AppStateSnapshot,
+    ) {
+        let pal = self.palette;
+        ui.horizontal(|ui| {
+            let (dot_color, pill_text) = if snap.preferences.do_not_disturb {
+                (pal.red_danger, "Do Not Disturb".to_string())
+            } else if snap.accounts.is_empty() {
+                (pal.fg_muted, "Add SIP Account".to_string())
+            } else {
+                let default_acc = snap
+                    .default_outbound_account
+                    .as_ref()
+                    .and_then(|id| snap.accounts.iter().find(|a| &a.profile.id == id))
+                    .or_else(|| snap.accounts.first());
+
+                if let Some(acc) = default_acc {
+                    let c = match acc.status {
+                        AccountRegistrationStatus::Registered { .. } => pal.green_online,
+                        AccountRegistrationStatus::Registering
+                        | AccountRegistrationStatus::Unregistering => pal.amber_warn,
+                        AccountRegistrationStatus::Failed { .. } => pal.red_danger,
+                        AccountRegistrationStatus::Disabled => pal.fg_muted,
+                    };
+                    let txt = format!(
+                        "{} · {} online",
+                        acc.profile.label, snap.online_account_count
+                    );
+                    (c, txt)
+                } else {
+                    (pal.fg_muted, "No Active Line".to_string())
+                }
+            };
+
+            let show_return_call = !snap.active_calls.is_empty() && self.dismiss_call_overlay;
+            let right_reserve = if show_return_call { 206.0 } else { 120.0 };
+            let max_pill_w = (ui.available_width() - right_reserve - 16.0).max(120.0);
+            let (raw_rect, pill_resp) = status_dropdown_pill(
+                ui,
+                ctx,
+                &pal,
+                "header-account-pill",
+                dot_color,
+                pill_text,
+                self.header_menu_open,
+                max_pill_w,
+            );
+            self.header_pill_rect = Some(raw_rect);
+            if pill_resp.clicked() {
+                self.header_menu_open = !self.header_menu_open;
+            }
+
+            let drag_w = (ui.available_width() - right_reserve).max(8.0);
+            let (_, drag_resp) = ui.allocate_exact_size(
+                Vec2::new(drag_w, TOKENS.header_btn_size),
+                Sense::click_and_drag(),
+            );
+            let in_top_resize_strip = ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| p.y <= ctx.screen_rect().top() + 6.0);
+            if !in_top_resize_strip
+                && ((drag_resp.hovered() && ctx.input(|i| i.pointer.primary_pressed()))
+                    || drag_resp.drag_started())
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                if circle_icon_button(ui, &pal, TOKENS.header_btn_size, false, |p, c, col| {
+                    paint_close_x(p, c, 13.5, col);
+                })
+                .on_hover_text(if snap.preferences.close_to_tray && snap.tray_available {
+                    "Hide to tray"
+                } else {
+                    "Close"
+                })
+                .clicked()
+                {
+                    self.handle_close_action(ctx, snap);
+                }
+
+                if circle_icon_button(ui, &pal, TOKENS.header_btn_size, false, |p, c, col| {
+                    paint_minimize_dash(p, c, 14.0, col);
+                })
+                .on_hover_text("Minimize")
+                .clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+
+                let pad_active = self.tab == PrimaryTab::Dialpad
+                    && (snap.active_calls.is_empty() || self.dismiss_call_overlay);
+                if circle_icon_button(ui, &pal, TOKENS.header_btn_size, pad_active, |p, c, col| {
+                    paint_hash_icon(p, c, 14.5, col);
+                })
+                .on_hover_text("Dialpad")
+                .clicked()
+                {
+                    self.dismiss_call_overlay = true;
+                    if snap.last_call_outcome.is_some() {
+                        self.dispatch(UiCommand::DismissLastCallOutcome);
+                    }
+                    self.tab = if self.tab == PrimaryTab::Dialpad {
+                        PrimaryTab::Contacts
+                    } else {
+                        PrimaryTab::Dialpad
+                    };
+                }
+
+                if show_return_call
+                    && solid_button_sized(
+                        ui,
+                        &format!("{} Call ({})", ph::PHONE_CALL, snap.active_calls.len()),
+                        pal.green_online,
+                        Vec2::new(82.0, TOKENS.row_btn_height),
+                    )
+                    .clicked()
+                {
+                    self.dismiss_call_overlay = false;
+                }
+            });
+        });
+    }
+
+    pub(super) fn render_account_dropdown_overlay(
+        &mut self,
+        ctx: &Context,
+        snap: &AppStateSnapshot,
+    ) {
+        let pal = self.palette;
+        let anchor = self
+            .header_pill_rect
+            .map(|r| egui::Pos2::new(r.left().max(12.0), r.bottom() + 6.0))
+            .unwrap_or_else(|| egui::Pos2::new(14.0, 56.0));
+        let drop_w = (ctx.screen_rect().width() - 28.0).clamp(276.0, 360.0);
+
+        let area_resp = egui::Area::new(Id::new("account-switcher-dropdown"))
+            .order(Order::Foreground)
+            .fixed_pos(anchor)
+            .show(ctx, |ui| {
+                ui.set_width(drop_w);
+                Frame::new()
+                    .fill(pal.bg_card)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(TOKENS.popover_radius))
+                    .inner_margin(Margin::same(12))
+                    .shadow(Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(64),
+                    })
+                    .show(ui, |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("account-dropdown-list")
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                if snap.accounts.is_empty() {
+                                    ui.label(
+                                        RichText::new("No SIP accounts configured yet.")
+                                            .size(12.0)
+                                            .color(pal.fg_muted),
+                                    );
+                                }
+                                let multi_accounts = snap.accounts.len() > 1;
+                                for acc in &snap.accounts {
+                                    let status_color = match acc.status {
+                                        AccountRegistrationStatus::Registered { .. } => {
+                                            pal.green_online
+                                        }
+                                        AccountRegistrationStatus::Registering
+                                        | AccountRegistrationStatus::Unregistering => {
+                                            pal.amber_warn
+                                        }
+                                        AccountRegistrationStatus::Failed { .. } => pal.red_danger,
+                                        AccountRegistrationStatus::Disabled => pal.fg_muted,
+                                    };
+                                    let can_switch = multi_accounts && !acc.is_default_outbound;
+                                    let label = format!(
+                                        "{} ({}) · {}",
+                                        acc.profile.label,
+                                        acc.profile.username,
+                                        acc.status.short_label()
+                                    );
+                                    let resp = dropdown_account_row(
+                                        ui,
+                                        ctx,
+                                        &pal,
+                                        status_color,
+                                        label,
+                                        multi_accounts && acc.is_default_outbound,
+                                        can_switch,
+                                    );
+                                    if can_switch && resp.clicked() {
+                                        self.dispatch(UiCommand::SetDefaultOutboundAccount {
+                                            account_id: Some(acc.profile.id.clone()),
+                                        });
+                                        self.header_menu_open = false;
+                                    }
+                                }
+                            });
+
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            let mut dnd = snap.preferences.do_not_disturb;
+                            if ui.checkbox(&mut dnd, "Do Not Disturb").changed() {
+                                self.dispatch(UiCommand::SetDoNotDisturb { enabled: dnd });
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if outline_icon_button(
+                                    ui,
+                                    &pal,
+                                    ph::ARROWS_CLOCKWISE,
+                                    30.0,
+                                    false,
+                                    false,
+                                )
+                                .on_hover_text(
+                                    "Rebind SIP transport sockets and re-REGISTER enabled accounts",
+                                )
+                                .clicked()
+                                {
+                                    self.header_menu_open = false;
+                                    self.dispatch(UiCommand::ReconnectNetwork);
+                                }
+                            });
+                        });
+
+                        ui.add_space(4.0);
+                        if outline_pill_button(
+                            ui,
+                            &pal,
+                            &format!("{}  Manage", ph::SLIDERS_HORIZONTAL),
+                            false,
+                            TOKENS.row_btn_height,
+                        )
+                        .clicked()
+                        {
+                            self.header_menu_open = false;
+                            self.dismiss_call_overlay = true;
+                            if snap.last_call_outcome.is_some() {
+                                self.dispatch(UiCommand::DismissLastCallOutcome);
+                            }
+                            self.tab = PrimaryTab::Settings;
+                            self.settings_section = SettingsSection::Accounts;
+                        }
+                    });
+            })
+            .response;
+
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let pointer_pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let pointer_pos = ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default();
+        let on_pill = self
+            .header_pill_rect
+            .is_some_and(|r| r.contains(pointer_pos));
+        if esc_pressed || (pointer_pressed && !area_resp.rect.contains(pointer_pos) && !on_pill) {
+            self.header_menu_open = false;
+        }
+    }
+}

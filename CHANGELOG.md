@@ -5,6 +5,12 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-11-22
+
+### Changed
+- `bmphone-app`: modularized the UI into centralized design tokens (`theme::UiTokens`, `ControlSize`), a reusable slot-based component library (`components/{buttons,inputs,containers,icons}`), and dedicated screen modules (`ui/{header,call_view,contacts_view,dialpad_view,recents_view,settings_view}`).
+- `bmphone-app::ui`: centered the active call identity, timer, and phase status hero on the call screen, streamlined the HeaderBar account popover (non-clickable single profile, inline DND + icon reconnect, bottom `Manage` action), and wrapped long status banner messages so narrow window widths never overflow.
+
 ## [0.6.0] - 2026-11-22
 
 ### Added
