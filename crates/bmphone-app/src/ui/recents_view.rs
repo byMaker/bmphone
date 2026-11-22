@@ -11,7 +11,7 @@ use egui_phosphor::regular as ph;
 
 use crate::components::{
     card_frame, empty_state_card, list_row_with_leading, outline_icon_button, outline_pill_sized,
-    paint_call_arrow, segmented_tabs, solid_button_sized,
+    paint_call_arrow, segmented_tabs, solid_button_sized, ToastKind,
 };
 use crate::theme::TOKENS;
 use crate::ui::{BmphoneApp, ContactDraft, PendingConfirm, PrimaryTab};
@@ -148,11 +148,19 @@ impl BmphoneApp {
                         );
 
                         if call_clicked {
-                            self.dismiss_call_overlay = false;
-                            self.dispatch(UiCommand::Dial {
-                                account_id: Some(item.account_id.clone()),
-                                target: item.peer_target.clone(),
-                            });
+                            if snap.active_calls.len() >= 2 {
+                                self.push_toast(
+                                    ToastKind::Error,
+                                    "Maximum of 2 call lines reached",
+                                    Some("End or transfer one active call first".to_string()),
+                                );
+                            } else {
+                                self.dismiss_call_overlay = false;
+                                self.dispatch(UiCommand::Dial {
+                                    account_id: Some(item.account_id.clone()),
+                                    target: item.peer_target.clone(),
+                                });
+                            }
                         } else if save_clicked {
                             self.contact_draft = ContactDraft {
                                 editing_id: None,

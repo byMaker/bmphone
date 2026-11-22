@@ -11,9 +11,9 @@ use egui::{Align, Context, CornerRadius, Layout, RichText, ScrollArea, Sense, Ui
 use egui_phosphor::regular as ph;
 
 use crate::components::{
-    card_frame, inline_pill_selector, list_row, outline_button_sized, outline_icon_button,
-    outline_pill_button, outline_pill_sized, section_header, segmented_tabs, solid_button,
-    solid_button_sized, styled_input, styled_input_with,
+    animated_collapsible, card_frame, inline_pill_selector, list_row_3line, outline_button_sized,
+    outline_icon_button, outline_pill_button, outline_pill_sized, section_header, segmented_tabs,
+    solid_button, solid_button_sized, styled_input, styled_input_with, ToastKind,
 };
 use crate::theme::{ControlSize, TOKENS};
 use crate::ui::{
@@ -71,20 +71,34 @@ impl BmphoneApp {
             }
         });
         if toggle_add {
-            self.account_draft = AccountDraft::default();
-            self.account_form_open = !self.account_form_open;
+            let adding_new = self.account_form_open && self.account_draft.editing_id.is_none();
+            if adding_new {
+                self.account_form_open = false;
+            } else {
+                self.account_draft = AccountDraft::default();
+                self.account_form_open = true;
+            }
         }
 
         ui.add_space(4.0);
         ScrollArea::vertical()
             .id_salt("settings-accounts-scroll")
             .show(ui, |ui| {
-                if self.account_form_open {
-                    self.render_account_editor(ui);
+                let adding_new = self.account_form_open && self.account_draft.editing_id.is_none();
+                animated_collapsible(ui, "add_account_drawer", adding_new, |ui| {
+                    card_frame(&pal).show(ui, |ui| {
+                        ui.label(
+                            RichText::new("New SIP Account Profile")
+                                .size(13.5)
+                                .color(pal.fg_primary)
+                                .strong(),
+                        );
+                        self.render_account_editor_fields(ui);
+                    });
                     ui.add_space(TOKENS.section_gap);
-                }
+                });
 
-                if snap.accounts.is_empty() && !self.account_form_open {
+                if snap.accounts.is_empty() && !adding_new {
                     card_frame(&pal).show(ui, |ui| {
                         ui.label(
                             RichText::new("No SIP lines configured yet. Click '+ Add Line' above.")
@@ -93,40 +107,45 @@ impl BmphoneApp {
                         );
                     });
                 } else if !snap.accounts.is_empty() {
-                    card_frame(&pal).show(ui, |ui| {
-                        for (idx, acc) in snap.accounts.iter().enumerate() {
-                            if idx > 0 {
-                                ui.separator();
-                            }
+                    for (idx, acc) in snap.accounts.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(TOKENS.section_gap);
+                        }
+                        card_frame(&pal).show(ui, |ui| {
+                            let is_editing_this = self.account_form_open
+                                && self.account_draft.editing_id.as_ref() == Some(&acc.profile.id);
                             let def_tag = if acc.is_default_outbound {
                                 " · Default"
                             } else {
                                 ""
                             };
                             let title = format!("{}{def_tag}", acc.profile.label);
-                            let codecs_str = if acc.profile.preferred_codecs.len() > 1 {
-                                format!(
-                                    "{}+{}",
-                                    acc.profile.preferred_codecs[0].short_badge(),
-                                    acc.profile.preferred_codecs.len() - 1
-                                )
+                            let status_tag = if acc.profile.do_not_disturb {
+                                "DND"
+                            } else {
+                                acc.status.short_label()
+                            };
+                            let line2 = format!("{} · {status_tag}", acc.profile.aor_display());
+
+                            let codecs_list: Vec<&str> = if acc.profile.preferred_codecs.is_empty()
+                            {
+                                vec!["PCMU"]
                             } else {
                                 acc.profile
                                     .preferred_codecs
-                                    .first()
-                                    .map(|c| c.short_badge().to_string())
-                                    .unwrap_or_else(|| "PCMU".to_string())
+                                    .iter()
+                                    .map(|c| c.short_badge())
+                                    .collect()
                             };
+                            let codecs_str = codecs_list.join(", ");
                             let srtp_tag = if acc.profile.srtp_policy == SrtpPolicy::Disabled {
                                 ""
                             } else {
                                 " · SRTP"
                             };
-                            let subtitle = format!(
-                                "{} · {} · {codecs_str}{srtp_tag} · {}",
-                                acc.profile.aor_display(),
-                                acc.profile.transport.label(),
-                                acc.status.short_label()
+                            let line3 = format!(
+                                "{}{srtp_tag} · {codecs_str}",
+                                acc.profile.transport.label()
                             );
 
                             let btn_h = TOKENS.row_btn_height;
@@ -134,7 +153,7 @@ impl BmphoneApp {
                             let mut toggle_enabled = false;
                             let mut edit_clicked = false;
 
-                            list_row(ui, &pal, &title, &subtitle, true, 134.0, |ui| {
+                            list_row_3line(ui, &pal, &title, &line2, &line3, 134.0, |ui| {
                                 if outline_icon_button(ui, &pal, ph::TRASH, btn_h, false, true)
                                     .on_hover_text("Remove account")
                                     .clicked()
@@ -163,7 +182,7 @@ impl BmphoneApp {
                                     &pal,
                                     ph::PENCIL_SIMPLE,
                                     btn_h,
-                                    false,
+                                    is_editing_this,
                                     false,
                                 )
                                 .on_hover_text("Edit account")
@@ -186,355 +205,299 @@ impl BmphoneApp {
                                     enabled: !acc.profile.enabled,
                                 });
                             } else if edit_clicked {
-                                self.account_draft = AccountDraft {
-                                    editing_id: Some(acc.profile.id.clone()),
-                                    label: acc.profile.label.clone(),
-                                    display_name: acc
-                                        .profile
-                                        .display_name
-                                        .clone()
-                                        .unwrap_or_default(),
-                                    username: acc.profile.username.clone(),
-                                    password: String::new(),
-                                    domain: acc.profile.domain.clone(),
-                                    registrar_host: acc.profile.registrar_host.clone(),
-                                    registrar_port: acc.profile.registrar_port.to_string(),
-                                    transport: acc.profile.transport,
-                                    srtp_policy: acc.profile.srtp_policy,
-                                    allow_lab_cleartext_sdes: acc.profile.allow_lab_cleartext_sdes,
-                                    tls_accept_invalid_certs: acc.profile.tls_accept_invalid_certs,
-                                    tls_server_name: acc
-                                        .profile
-                                        .tls_server_name
-                                        .clone()
-                                        .unwrap_or_default(),
-                                    tls_ca_cert_pem: acc.profile.tls_ca_cert_pem.clone(),
-                                    expires_secs: acc.profile.expires_secs,
-                                    dtmf_mode: acc.profile.dtmf_mode,
-                                    preferred_codecs: if acc.profile.preferred_codecs.is_empty() {
-                                        CodecChoice::default_priority()
-                                    } else {
-                                        acc.profile.preferred_codecs.clone()
-                                    },
-                                    enabled: acc.profile.enabled,
-                                };
-                                self.account_form_open = true;
+                                if is_editing_this {
+                                    self.account_form_open = false;
+                                } else {
+                                    self.account_draft = AccountDraft {
+                                        editing_id: Some(acc.profile.id.clone()),
+                                        label: acc.profile.label.clone(),
+                                        display_name: acc
+                                            .profile
+                                            .display_name
+                                            .clone()
+                                            .unwrap_or_default(),
+                                        username: acc.profile.username.clone(),
+                                        password: String::new(),
+                                        domain: acc.profile.domain.clone(),
+                                        registrar_host: acc.profile.registrar_host.clone(),
+                                        registrar_port: acc.profile.registrar_port.to_string(),
+                                        transport: acc.profile.transport,
+                                        srtp_policy: acc.profile.srtp_policy,
+                                        allow_lab_cleartext_sdes: acc
+                                            .profile
+                                            .allow_lab_cleartext_sdes,
+                                        tls_accept_invalid_certs: acc
+                                            .profile
+                                            .tls_accept_invalid_certs,
+                                        tls_server_name: acc
+                                            .profile
+                                            .tls_server_name
+                                            .clone()
+                                            .unwrap_or_default(),
+                                        tls_ca_cert_pem: acc.profile.tls_ca_cert_pem.clone(),
+                                        expires_secs: acc.profile.expires_secs,
+                                        dtmf_mode: acc.profile.dtmf_mode,
+                                        preferred_codecs: if acc.profile.preferred_codecs.is_empty()
+                                        {
+                                            CodecChoice::default_priority()
+                                        } else {
+                                            acc.profile.preferred_codecs.clone()
+                                        },
+                                        enabled: acc.profile.enabled,
+                                        do_not_disturb: acc.profile.do_not_disturb,
+                                    };
+                                    self.account_form_open = true;
+                                }
                             }
-                        }
-                    });
+
+                            let row_open = self.account_form_open
+                                && self.account_draft.editing_id.as_ref() == Some(&acc.profile.id);
+                            animated_collapsible(
+                                ui,
+                                ("inline_account_edit", &acc.profile.id.0),
+                                row_open,
+                                |ui| {
+                                    ui.add_space(4.0);
+                                    ui.separator();
+                                    ui.add_space(4.0);
+                                    self.render_account_editor_fields(ui);
+                                    ui.add_space(2.0);
+                                },
+                            );
+                        });
+                    }
                 }
             });
     }
 
-    fn render_account_editor(&mut self, ui: &mut Ui) {
+    fn render_account_editor_fields(&mut self, ui: &mut Ui) {
         let pal = self.palette;
-        card_frame(&pal).show(ui, |ui| {
+        styled_input(
+            ui,
+            &pal,
+            &mut self.account_draft.label,
+            "Profile Name (e.g. Work PBX)",
+            false,
+            false,
+        );
+        styled_input(
+            ui,
+            &pal,
+            &mut self.account_draft.display_name,
+            "Display Name (optional)",
+            false,
+            false,
+        );
+        styled_input(
+            ui,
+            &pal,
+            &mut self.account_draft.username,
+            "Username / Extension (e.g. 1001)",
+            false,
+            false,
+        );
+        styled_input(
+            ui,
+            &pal,
+            &mut self.account_draft.password,
+            "SIP Password (OS Keyring)",
+            true,
+            true,
+        );
+        styled_input(
+            ui,
+            &pal,
+            &mut self.account_draft.domain,
+            "SIP Domain (e.g. pbx.company.com)",
+            false,
+            false,
+        );
+
+        ui.horizontal(|ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let host_w = (ui.available_width() - 74.0 - gap - 2.0).max(110.0);
+            styled_input_with(
+                ui,
+                &pal,
+                &mut self.account_draft.registrar_host,
+                "Registrar Host",
+                false,
+                false,
+                false,
+                host_w,
+            );
+            styled_input_with(
+                ui,
+                &pal,
+                &mut self.account_draft.registrar_port,
+                "Port",
+                false,
+                true,
+                false,
+                74.0,
+            );
+        });
+
+        let prev_tr = self.account_draft.transport;
+        if inline_pill_selector(
+            ui,
+            &pal,
+            "acc_transport",
+            "Transport",
+            &[
+                (SipTransportKind::Udp, "UDP"),
+                (SipTransportKind::Tcp, "TCP"),
+                (SipTransportKind::Tls, "TLS"),
+            ],
+            &mut self.account_draft.transport,
+        ) && prev_tr != self.account_draft.transport
+        {
+            self.account_draft.registrar_port =
+                self.account_draft.transport.default_port().to_string();
+        }
+
+        inline_pill_selector(
+            ui,
+            &pal,
+            "acc_srtp",
+            "SRTP",
+            &[
+                (SrtpPolicy::Disabled, "Off"),
+                (SrtpPolicy::SdesOptional, "Opt"),
+                (SrtpPolicy::SdesRequired, "Req"),
+            ],
+            &mut self.account_draft.srtp_policy,
+        );
+
+        inline_pill_selector(
+            ui,
+            &pal,
+            "acc_dtmf",
+            "DTMF",
+            &[
+                (DtmfMode::Rfc4733, "RFC 4733"),
+                (DtmfMode::SipInfo, "INFO"),
+                (DtmfMode::Dual, "Both"),
+            ],
+            &mut self.account_draft.dtmf_mode,
+        );
+
+        if self.account_draft.transport == SipTransportKind::Tls {
+            styled_input(
+                ui,
+                &pal,
+                &mut self.account_draft.tls_server_name,
+                "TLS SNI Hostname (optional)",
+                false,
+                false,
+            );
+            ui.checkbox(
+                &mut self.account_draft.tls_accept_invalid_certs,
+                "Accept self-signed TLS certs (Lab)",
+            );
+        } else if self.account_draft.srtp_policy == SrtpPolicy::SdesRequired {
             ui.label(
-                RichText::new("SIP Account Profile")
-                    .size(13.5)
-                    .color(pal.fg_primary)
-                    .strong(),
+                RichText::new("RFC 4568: SDES Required mandates TLS transport")
+                    .size(TOKENS.font_tiny)
+                    .color(pal.red_danger),
             );
-            styled_input(
-                ui,
-                &pal,
-                &mut self.account_draft.label,
-                "Profile Name (e.g. Work PBX)",
-                false,
-                false,
+            ui.checkbox(
+                &mut self.account_draft.allow_lab_cleartext_sdes,
+                "Allow Lab Cleartext SDES",
             );
-            styled_input(
-                ui,
-                &pal,
-                &mut self.account_draft.display_name,
-                "Display Name (optional)",
-                false,
-                false,
-            );
-            styled_input(
-                ui,
-                &pal,
-                &mut self.account_draft.username,
-                "Username / Extension (e.g. 1001)",
-                false,
-                false,
-            );
-            styled_input(
-                ui,
-                &pal,
-                &mut self.account_draft.password,
-                "SIP Password (OS Keyring)",
-                true,
-                true,
-            );
-            styled_input(
-                ui,
-                &pal,
-                &mut self.account_draft.domain,
-                "SIP Domain (e.g. pbx.company.com)",
-                false,
-                false,
-            );
+        }
 
-            ui.horizontal(|ui| {
-                let gap = ui.spacing().item_spacing.x;
-                let host_w = (ui.available_width() - 74.0 - gap - 2.0).max(110.0);
-                styled_input_with(
-                    ui,
-                    &pal,
-                    &mut self.account_draft.registrar_host,
-                    "Registrar Host",
-                    false,
-                    false,
-                    false,
-                    host_w,
-                );
-                styled_input_with(
-                    ui,
-                    &pal,
-                    &mut self.account_draft.registrar_port,
-                    "Port",
-                    false,
-                    true,
-                    false,
-                    74.0,
-                );
-            });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Audio Codecs (Priority Order)")
+                .size(TOKENS.font_sub)
+                .color(pal.fg_muted),
+        );
+        render_linked_codec_dropdowns(ui, &mut self.account_draft.preferred_codecs);
 
-            let prev_tr = self.account_draft.transport;
-            if inline_pill_selector(
-                ui,
-                &pal,
-                "acc_transport",
-                "Transport",
-                &[
-                    (SipTransportKind::Udp, "UDP"),
-                    (SipTransportKind::Tcp, "TCP"),
-                    (SipTransportKind::Tls, "TLS"),
-                ],
-                &mut self.account_draft.transport,
-            ) && prev_tr != self.account_draft.transport
+        ui.add_space(4.0);
+        ui.columns(2, |cols| {
+            if solid_button(
+                &mut cols[0],
+                &format!("{}  Save Line", ph::FLOPPY_DISK),
+                pal.accent_yaru,
+                TOKENS.form_btn_height,
+            )
+            .clicked()
             {
-                self.account_draft.registrar_port =
-                    self.account_draft.transport.default_port().to_string();
-            }
+                let id = self
+                    .account_draft
+                    .editing_id
+                    .clone()
+                    .unwrap_or_else(|| AccountId(format!("acc-{}", now_ms())));
+                let reg_host = if self.account_draft.registrar_host.trim().is_empty() {
+                    self.account_draft.domain.trim().to_string()
+                } else {
+                    self.account_draft.registrar_host.trim().to_string()
+                };
+                let port = self
+                    .account_draft
+                    .registrar_port
+                    .trim()
+                    .parse::<u16>()
+                    .unwrap_or_else(|_| self.account_draft.transport.default_port());
 
-            inline_pill_selector(
-                ui,
-                &pal,
-                "acc_srtp",
-                "SRTP",
-                &[
-                    (SrtpPolicy::Disabled, "Off"),
-                    (SrtpPolicy::SdesOptional, "Opt"),
-                    (SrtpPolicy::SdesRequired, "Req"),
-                ],
-                &mut self.account_draft.srtp_policy,
-            );
-
-            inline_pill_selector(
-                ui,
-                &pal,
-                "acc_dtmf",
-                "DTMF",
-                &[
-                    (DtmfMode::Rfc4733, "RFC 4733"),
-                    (DtmfMode::SipInfo, "INFO"),
-                    (DtmfMode::Dual, "Both"),
-                ],
-                &mut self.account_draft.dtmf_mode,
-            );
-
-            if self.account_draft.transport == SipTransportKind::Tls {
-                styled_input(
-                    ui,
-                    &pal,
-                    &mut self.account_draft.tls_server_name,
-                    "TLS SNI Hostname (optional)",
-                    false,
-                    false,
+                let mut profile = AccountProfile::new(
+                    id,
+                    self.account_draft.label.trim(),
+                    self.account_draft.username.trim(),
+                    self.account_draft.domain.trim(),
+                    reg_host,
                 );
-                ui.checkbox(
-                    &mut self.account_draft.tls_accept_invalid_certs,
-                    "Accept self-signed TLS certs (Lab)",
-                );
-            } else if self.account_draft.srtp_policy == SrtpPolicy::SdesRequired {
-                ui.label(
-                    RichText::new("RFC 4568: SDES Required mandates TLS transport")
-                        .size(TOKENS.font_tiny)
-                        .color(pal.red_danger),
-                );
-                ui.checkbox(
-                    &mut self.account_draft.allow_lab_cleartext_sdes,
-                    "Allow Lab Cleartext SDES",
-                );
-            }
-
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Audio Codecs (Priority Order)")
-                    .size(TOKENS.font_sub)
-                    .color(pal.fg_muted),
-            );
-            let mut ordered_codecs: Vec<(Option<usize>, CodecChoice)> = self
-                .account_draft
-                .preferred_codecs
-                .iter()
-                .enumerate()
-                .map(|(i, &c)| (Some(i), c))
-                .collect();
-            for &codec in &CodecChoice::ALL {
-                if !self.account_draft.preferred_codecs.contains(&codec) {
-                    ordered_codecs.push((None, codec));
+                profile.display_name = (!self.account_draft.display_name.trim().is_empty())
+                    .then(|| self.account_draft.display_name.trim().to_string());
+                profile.registrar_port = port;
+                profile.transport = self.account_draft.transport;
+                profile.srtp_policy = self.account_draft.srtp_policy;
+                profile.allow_lab_cleartext_sdes = self.account_draft.allow_lab_cleartext_sdes;
+                profile.tls_accept_invalid_certs = self.account_draft.tls_accept_invalid_certs;
+                profile.tls_server_name = (!self.account_draft.tls_server_name.trim().is_empty())
+                    .then(|| self.account_draft.tls_server_name.trim().to_string());
+                profile.tls_ca_cert_pem = self.account_draft.tls_ca_cert_pem.clone();
+                profile.expires_secs = self.account_draft.expires_secs;
+                profile.dtmf_mode = self.account_draft.dtmf_mode;
+                if !self.account_draft.preferred_codecs.is_empty() {
+                    profile.preferred_codecs = self.account_draft.preferred_codecs.clone();
                 }
-            }
-            for (rank_opt, codec) in ordered_codecs {
-                ui.horizontal(|ui| {
-                    let enabled = rank_opt.is_some();
-                    let label = match rank_opt {
-                        Some(idx) => format!("{} #{} {}", ph::CHECK, idx + 1, codec.label()),
-                        None => format!("{} {}", ph::PLUS, codec.label()),
-                    };
-                    if outline_pill_sized(
-                        ui,
-                        &pal,
-                        &label,
-                        enabled,
-                        Vec2::new(176.0, TOKENS.chip_height),
-                        12.0,
-                    )
-                    .clicked()
-                    {
-                        if let Some(pos) = rank_opt {
-                            if self.account_draft.preferred_codecs.len() > 1 {
-                                self.account_draft.preferred_codecs.remove(pos);
-                            }
-                        } else {
-                            self.account_draft.preferred_codecs.push(codec);
-                        }
-                    }
+                profile.enabled = self.account_draft.enabled;
+                profile.do_not_disturb = self.account_draft.do_not_disturb;
 
-                    if let Some(idx) = rank_opt {
-                        let len = self.account_draft.preferred_codecs.len();
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if idx + 1 < len
-                                && outline_pill_sized(
-                                    ui,
-                                    &pal,
-                                    ph::CARET_DOWN,
-                                    false,
-                                    Vec2::new(36.0, TOKENS.chip_height),
-                                    13.0,
-                                )
-                                .on_hover_text("Move codec down")
-                                .clicked()
-                            {
-                                self.account_draft.preferred_codecs.swap(idx, idx + 1);
-                            }
-                            if idx > 0
-                                && outline_pill_sized(
-                                    ui,
-                                    &pal,
-                                    ph::CARET_UP,
-                                    false,
-                                    Vec2::new(36.0, TOKENS.chip_height),
-                                    13.0,
-                                )
-                                .on_hover_text("Move codec up")
-                                .clicked()
-                            {
-                                self.account_draft.preferred_codecs.swap(idx, idx - 1);
-                            }
+                let pw = if self.account_draft.password.is_empty() {
+                    None
+                } else {
+                    Some(RedactedSecret::new(self.account_draft.password.clone()))
+                };
+                match profile.validate() {
+                    Ok(()) => {
+                        self.account_draft.password.clear();
+                        self.account_form_open = false;
+                        self.dispatch(UiCommand::UpsertAccount {
+                            profile,
+                            password: pw,
                         });
                     }
-                });
+                    Err(err) => {
+                        self.push_toast(ToastKind::Error, err.to_string(), None);
+                    }
+                }
             }
-
-            ui.add_space(4.0);
-            ui.columns(2, |cols| {
-                if solid_button(
-                    &mut cols[0],
-                    &format!("{}  Save Line", ph::FLOPPY_DISK),
-                    pal.accent_yaru,
-                    TOKENS.form_btn_height,
-                )
-                .clicked()
-                {
-                    let id = self
-                        .account_draft
-                        .editing_id
-                        .clone()
-                        .unwrap_or_else(|| AccountId(format!("acc-{}", now_ms())));
-                    let reg_host = if self.account_draft.registrar_host.trim().is_empty() {
-                        self.account_draft.domain.trim().to_string()
-                    } else {
-                        self.account_draft.registrar_host.trim().to_string()
-                    };
-                    let port = self
-                        .account_draft
-                        .registrar_port
-                        .trim()
-                        .parse::<u16>()
-                        .unwrap_or_else(|_| self.account_draft.transport.default_port());
-
-                    let mut profile = AccountProfile::new(
-                        id,
-                        self.account_draft.label.trim(),
-                        self.account_draft.username.trim(),
-                        self.account_draft.domain.trim(),
-                        reg_host,
-                    );
-                    profile.display_name = (!self.account_draft.display_name.trim().is_empty())
-                        .then(|| self.account_draft.display_name.trim().to_string());
-                    profile.registrar_port = port;
-                    profile.transport = self.account_draft.transport;
-                    profile.srtp_policy = self.account_draft.srtp_policy;
-                    profile.allow_lab_cleartext_sdes = self.account_draft.allow_lab_cleartext_sdes;
-                    profile.tls_accept_invalid_certs = self.account_draft.tls_accept_invalid_certs;
-                    profile.tls_server_name =
-                        (!self.account_draft.tls_server_name.trim().is_empty())
-                            .then(|| self.account_draft.tls_server_name.trim().to_string());
-                    profile.tls_ca_cert_pem = self.account_draft.tls_ca_cert_pem.clone();
-                    profile.expires_secs = self.account_draft.expires_secs;
-                    profile.dtmf_mode = self.account_draft.dtmf_mode;
-                    if !self.account_draft.preferred_codecs.is_empty() {
-                        profile.preferred_codecs = self.account_draft.preferred_codecs.clone();
-                    }
-                    profile.enabled = self.account_draft.enabled;
-
-                    let pw = if self.account_draft.password.is_empty() {
-                        None
-                    } else {
-                        Some(RedactedSecret::new(self.account_draft.password.clone()))
-                    };
-                    match profile.validate() {
-                        Ok(()) => {
-                            self.account_draft.password.clear();
-                            self.account_form_open = false;
-                            self.dispatch(UiCommand::UpsertAccount {
-                                profile,
-                                password: pw,
-                            });
-                        }
-                        Err(err) => {
-                            self.status_banner = Some((err.to_string(), true));
-                        }
-                    }
-                }
-                if outline_pill_button(
-                    &mut cols[1],
-                    &pal,
-                    &format!("{}  Cancel", ph::X),
-                    false,
-                    TOKENS.form_btn_height,
-                )
-                .clicked()
-                {
-                    self.account_draft.password.clear();
-                    self.account_form_open = false;
-                }
-            });
+            if outline_pill_button(
+                &mut cols[1],
+                &pal,
+                &format!("{}  Cancel", ph::X),
+                false,
+                TOKENS.form_btn_height,
+            )
+            .clicked()
+            {
+                self.account_draft.password.clear();
+                self.account_form_open = false;
+            }
         });
     }
 
@@ -965,8 +928,11 @@ impl BmphoneApp {
                         .log_buffer()
                         .export_text(self.log_level_filter);
                     ctx.copy_text(txt);
-                    self.status_banner =
-                        Some(("Copied redacted logs to clipboard".to_string(), false));
+                    self.push_toast(
+                        ToastKind::Success,
+                        "Copied redacted logs to clipboard",
+                        None,
+                    );
                 }
             });
         });
@@ -1048,6 +1014,81 @@ impl BmphoneApp {
             self.dispatch(UiCommand::Shutdown);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+}
+
+fn render_linked_codec_dropdowns(ui: &mut Ui, codecs: &mut Vec<CodecChoice>) {
+    if codecs.is_empty() {
+        codecs.push(CodecChoice::Opus);
+    }
+
+    for row_pair in [[0usize, 1usize], [2usize, 3usize]] {
+        ui.columns(2, |cols| {
+            for (col_idx, slot) in row_pair.into_iter().enumerate() {
+                let ui = &mut cols[col_idx];
+                let slot_reachable = slot == 0 || codecs.len() >= slot;
+                let current: Option<CodecChoice> = codecs.get(slot).copied();
+                let prefix = format!("#{}", slot + 1);
+                let selected_text = match current {
+                    Some(c) => format!("{prefix}: {}", c.label()),
+                    None => format!("{prefix}: — None —"),
+                };
+
+                // Available choices for this slot: all codecs not chosen in earlier slots `0..slot`
+                let available: Vec<CodecChoice> = CodecChoice::ALL
+                    .iter()
+                    .copied()
+                    .filter(|cand| !codecs.iter().take(slot).any(|prev| prev == cand))
+                    .collect();
+
+                let mut next_choice: Option<Option<CodecChoice>> = None;
+                ui.add_enabled_ui(slot_reachable, |ui| {
+                    egui::ComboBox::from_id_salt(("codec_priority_slot", slot))
+                        .width(ui.available_width())
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            if slot > 0
+                                && ui.selectable_label(current.is_none(), "— None —").clicked()
+                            {
+                                next_choice = Some(None);
+                            }
+                            for cand in available {
+                                if ui
+                                    .selectable_label(current == Some(cand), cand.label())
+                                    .clicked()
+                                {
+                                    next_choice = Some(Some(cand));
+                                }
+                            }
+                        });
+                });
+
+                if let Some(choice) = next_choice {
+                    match choice {
+                        None => {
+                            if slot > 0 && slot < codecs.len() {
+                                codecs.truncate(slot);
+                            }
+                        }
+                        Some(chosen) => {
+                            if slot < codecs.len() {
+                                codecs[slot] = chosen;
+                            } else {
+                                codecs.push(chosen);
+                            }
+                            let mut tail = slot + 1;
+                            while tail < codecs.len() {
+                                if codecs[tail] == chosen {
+                                    codecs.remove(tail);
+                                } else {
+                                    tail += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 }
 

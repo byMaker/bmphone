@@ -60,6 +60,7 @@ pub struct UiTokens {
     pub dialpad_key_height: f32,
     pub bottom_nav_height: f32,
     pub list_row_height: f32,
+    pub account_row_height: f32,
     pub font_hero: f32,
     pub font_timer: f32,
     pub font_heading: f32,
@@ -89,8 +90,9 @@ pub const TOKENS: UiTokens = UiTokens {
     dialpad_key_height: 50.0,
     bottom_nav_height: 50.0,
     list_row_height: 38.0,
-    font_hero: 23.0,
-    font_timer: 21.0,
+    account_row_height: 56.0,
+    font_hero: 19.5,
+    font_timer: 15.5,
     font_heading: 18.5,
     font_section: 15.5,
     font_body: 14.5,
@@ -207,18 +209,21 @@ pub fn apply_gnome_yaru_theme(ctx: &Context, mode: ThemeMode) -> GnomeYaruPalett
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.fg_primary);
     visuals.widgets.noninteractive.corner_radius = rounding;
+    visuals.widgets.noninteractive.expansion = 0.0;
 
     visuals.widgets.inactive.bg_fill = pal.bg_subtle;
     visuals.widgets.inactive.weak_bg_fill = pal.bg_card;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.fg_primary);
     visuals.widgets.inactive.corner_radius = rounding;
+    visuals.widgets.inactive.expansion = 0.0;
 
     visuals.widgets.hovered.bg_fill = pal.bg_card;
     visuals.widgets.hovered.weak_bg_fill = pal.bg_card;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent_yaru);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.fg_primary);
     visuals.widgets.hovered.corner_radius = rounding;
+    visuals.widgets.hovered.expansion = 0.0;
 
     let active_tint = if pal.is_dark {
         Color32::from_rgb(76, 54, 46)
@@ -231,6 +236,7 @@ pub fn apply_gnome_yaru_theme(ctx: &Context, mode: ThemeMode) -> GnomeYaruPalett
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent_yaru);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.fg_primary);
     visuals.widgets.active.corner_radius = rounding;
+    visuals.widgets.active.expansion = 0.0;
     visuals.widgets.open = visuals.widgets.active;
 
     let mut style = Style {
@@ -241,6 +247,8 @@ pub fn apply_gnome_yaru_theme(ctx: &Context, mode: ThemeMode) -> GnomeYaruPalett
     style.spacing.item_spacing = egui::vec2(8.0, 9.0);
     style.spacing.button_padding = egui::vec2(12.0, 8.0);
     style.spacing.window_margin = Margin::same(0);
+    // Constrain tooltips so long descriptions wrap onto multiple lines and stay inside the window bounds.
+    style.spacing.tooltip_width = 240.0;
     style
         .text_styles
         .insert(TextStyle::Small, FontId::proportional(13.0));

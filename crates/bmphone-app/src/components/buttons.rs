@@ -22,6 +22,46 @@ pub fn solid_button(ui: &mut Ui, label: &str, fill: Color32, height: f32) -> Res
     solid_button_sized(ui, label, fill, Vec2::new(ui.available_width(), height))
 }
 
+/// Full-width solid rounded CTA button that renders muted and non-clickable when `enabled == false`.
+pub fn solid_button_enabled(
+    ui: &mut Ui,
+    pal: &GnomeYaruPalette,
+    label: &str,
+    fill: Color32,
+    height: f32,
+    enabled: bool,
+) -> Response {
+    if enabled {
+        solid_button(ui, label, fill, height)
+    } else {
+        let size = Vec2::new(ui.available_width(), height);
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+        let ppp = ui.painter().pixels_per_point();
+        let draw_rect = rect.round_to_pixels(ppp);
+        let radius = control_radius(size.y);
+        ui.painter().rect(
+            draw_rect,
+            CornerRadius::same(radius),
+            pal.bg_subtle,
+            Stroke::new(1.0_f32, pal.border),
+            StrokeKind::Inside,
+        );
+        let font_size = if size.y <= TOKENS.row_btn_height {
+            ControlSize::Md.font_size()
+        } else {
+            ControlSize::Lg.font_size()
+        };
+        ui.painter().text(
+            draw_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(font_size),
+            pal.fg_muted,
+        );
+        resp
+    }
+}
+
 /// Explicit-size solid rounded CTA button with feathered shadow, hover lift, and clean press sink.
 pub fn solid_button_sized(ui: &mut Ui, label: &str, fill: Color32, size: Vec2) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -264,12 +304,11 @@ pub fn circle_icon_button(
     };
     let radius = control_radius(size);
 
-    let (bg, stroke_col, icon_col, stroke_w) = if active {
+    let (bg, stroke_col, icon_col) = if active {
         (
             lerp_color(pal.accent_yaru, scale_rgb(pal.accent_yaru, 0.84), press_t),
             pal.accent_yaru,
             Color32::WHITE,
-            1.0 + 0.35 * press_t,
         )
     } else {
         let hover_bg = lerp_color(pal.bg_subtle, pal.bg_card, hover_t);
@@ -285,7 +324,7 @@ pub fn circle_icon_button(
             pal.accent_yaru,
             0.80 * press_t,
         );
-        (bg, stroke, icon, 1.0 + 0.35 * press_t)
+        (bg, stroke, icon)
     };
     let painter = ui.painter();
     if hover_t > 0.02 && press_t < 0.7 && !active {
@@ -303,7 +342,7 @@ pub fn circle_icon_button(
         draw_rect,
         CornerRadius::same(radius),
         bg,
-        Stroke::new(stroke_w, stroke_col),
+        Stroke::new(1.0_f32, stroke_col),
         StrokeKind::Inside,
     );
     draw_icon(painter, draw_rect.center(), icon_col);
@@ -326,7 +365,7 @@ pub fn status_dropdown_pill(
     let h = TOKENS.header_btn_size;
     let text_font = FontId::proportional(ControlSize::Md.font_size());
     let galley = ui.fonts(|f| f.layout_no_wrap(text, text_font, pal.fg_primary));
-    let pill_w = (galley.size().x + 48.0).clamp(132.0, max_width.max(120.0));
+    let pill_w = (galley.size().x + 42.0).clamp(76.0, max_width.max(76.0));
     let ppp = ui.painter().pixels_per_point();
     let (raw_rect, pill_resp) = ui.allocate_exact_size(Vec2::new(pill_w, h), Sense::click());
     let pill_resp = pill_resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -383,13 +422,13 @@ pub fn status_dropdown_pill(
         draw_rect,
         CornerRadius::same(pill_radius),
         pill_fill,
-        Stroke::new(1.0 + 0.35 * pill_press_t, pill_border),
+        Stroke::new(1.0_f32, pill_border),
         StrokeKind::Inside,
     );
     let cy = draw_rect.center().y;
-    painter.circle_filled(Pos2::new(draw_rect.left() + 14.0, cy), 4.5, dot_color);
-    let text_left = draw_rect.left() + 25.0;
-    let text_right = (draw_rect.right() - 24.0).max(text_left + 16.0);
+    painter.circle_filled(Pos2::new(draw_rect.left() + 11.5, cy), 4.5, dot_color);
+    let text_left = draw_rect.left() + 21.5;
+    let text_right = (draw_rect.right() - 20.5).max(text_left + 16.0);
     let text_clip = Rect::from_min_max(
         Pos2::new(text_left, draw_rect.top()),
         Pos2::new(text_right, draw_rect.bottom()),
@@ -400,25 +439,27 @@ pub fn status_dropdown_pill(
         .galley(text_pos, galley, pal.fg_primary);
     paint_chevron_down(
         painter,
-        Pos2::new(draw_rect.right() - 14.5, cy),
-        11.0,
+        Pos2::new(draw_rect.right() - 12.0, cy),
+        10.5,
         pal.fg_muted,
     );
 
     (raw_rect, pill_resp)
 }
 
-/// Account row inside the floating HeaderBar account switcher dropdown.
+/// Account label cell inside a HeaderBar dropdown row (`width` leaves room for right-aligned per-account action buttons).
+#[allow(clippy::too_many_arguments)]
 pub fn dropdown_account_row(
     ui: &mut Ui,
     ctx: &Context,
     pal: &GnomeYaruPalette,
+    width: f32,
     status_color: Color32,
     label: String,
     highlight_active: bool,
     clickable: bool,
 ) -> Response {
-    let row_w = ui.available_width();
+    let row_w = width.max(80.0);
     let (raw_row_rect, mut row_resp) = ui.allocate_exact_size(
         Vec2::new(row_w, 30.0),
         if clickable {
@@ -493,7 +534,7 @@ fn compute_outline_colors(
             press_fill,
             press_t,
         );
-        (bg, accent, accent, 1.25 + 0.25 * press_t)
+        (bg, accent, accent, 1.0)
     } else {
         let hover_bg = tint_surface(
             pal.bg_card,
@@ -505,14 +546,14 @@ fn compute_outline_colors(
             accent,
             (if pal.is_dark { 0.24 } else { 0.15 }) * press_t,
         );
-        let hover_border = tint_surface(pal.border, accent, 0.70 * hover_t);
+        let hover_border = tint_surface(pal.border, accent, 0.75 * hover_t);
         let border_col = tint_surface(hover_border, accent, press_t);
         let base_fg = if danger_hover {
             lerp_color(pal.fg_muted, pal.red_danger, hover_t.max(press_t))
         } else {
             tint_surface(pal.fg_primary, accent, 0.80 * press_t)
         };
-        (bg, border_col, base_fg, 1.0 + 0.35 * press_t)
+        (bg, border_col, base_fg, 1.0)
     }
 }
 

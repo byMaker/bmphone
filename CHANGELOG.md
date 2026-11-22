@@ -5,6 +5,15 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-11-22
+
+### Added
+- `bmphone-storage` & `bmphone-core`: added per-account Do Not Disturb (`AccountProfile::do_not_disturb`, `UiCommand::SetAccountDnd`), single-line network reconnect (`UiCommand::ReconnectAccount`), structured in-call transfer progress classification (`CallTransferProgress`, `TransferProgressState`), 2-line concurrency cap with auto-resume on failed consultation calls, and expanded Asterisk 20 testbed dialplan (`602` Speaking Clock, `603` Music on Hold, `604` interactive DTMF voice readback IVR, `605` Milliwatt, `606` delayed answer, `607` Busy, `608` Decline).
+- `bmphone-app`: added reusable `animated_collapsible` inline drawers, 3-line SIP account cards (`list_row_3line`), linked `2x2` priority codec dropdowns (`render_linked_codec_dropdowns`), `solid_button_enabled`, and a floating web-app style top mini-toast overlay (`floating_toast_overlay`, `ToastKind`).
+
+### Changed
+- `bmphone-app::ui`: anchored active-call bottom controls (`End Call` / `End Line One` / `End Line Two`, `[Mute][Hold][DTMF][Xfer]`, compact `3x4` DTMF keypad with sent-digits readout above keys, and context-aware Transfer drawer with inline `3x4` keypad toggle and `Connect Active Lines`) via `Layout::bottom_up`, moved call identity/timer/codec details to the top header, upgraded the 2-line switcher to full-width 50/50 3-line cards (`Line One` / `Line Two`), fixed hover border expansion (`expansion = 0.0`) and tooltip wrapping (`tooltip_width = 240.0`), and unified all error/transfer notifications onto the floating top mini-toast.
+
 ## [0.6.1] - 2026-11-22
 
 ### Changed

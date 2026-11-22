@@ -8,9 +8,107 @@ use egui::{
 };
 use egui_phosphor::regular as ph;
 
-use crate::components::buttons::{circle_icon_button, outline_pill_button, solid_button};
+use crate::components::buttons::{
+    circle_icon_button, outline_pill_button, solid_button, tint_surface,
+};
 use crate::components::icons::{icon_badge, paint_close_x};
 use crate::theme::{GnomeYaruPalette, TOKENS};
+
+/// Visual tone for floating web-app style mini toasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Floating web-app style mini toast card anchored at the top center of the window (`Order::Tooltip`) with slide-down & fade animations.
+pub fn floating_toast_overlay(
+    ctx: &Context,
+    pal: &GnomeYaruPalette,
+    kind: ToastKind,
+    title: &str,
+    detail: Option<&str>,
+    anim_alpha: f32,
+) -> bool {
+    let mut dismissed = false;
+    let (icon, accent) = match kind {
+        ToastKind::Info => (ph::PHONE_CALL, pal.blue_peer),
+        ToastKind::Success => (ph::CHECK_CIRCLE, pal.green_online),
+        ToastKind::Warning => (ph::ARROWS_CLOCKWISE, pal.amber_warn),
+        ToastKind::Error => (ph::WARNING_CIRCLE, pal.red_danger),
+    };
+    let bg = tint_surface(pal.bg_card, accent, if pal.is_dark { 0.22 } else { 0.11 });
+    let border = tint_surface(pal.border, accent, if pal.is_dark { 0.65 } else { 0.55 });
+    let screen = ctx.screen_rect();
+    let max_toast_w = (screen.width() - 28.0).clamp(210.0, 356.0);
+    let y_offset = 60.0 - (1.0 - anim_alpha) * 10.0;
+
+    egui::Area::new(Id::new("floating-mini-toast"))
+        .order(Order::Tooltip)
+        .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, y_offset))
+        .show(ctx, |ui| {
+            ui.multiply_opacity(anim_alpha);
+            Frame::new()
+                .fill(bg)
+                .stroke(Stroke::new(1.0_f32, border))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(12, 8))
+                .shadow(Shadow {
+                    offset: [0, 6],
+                    blur: 18,
+                    spread: 0,
+                    color: Color32::from_black_alpha(if pal.is_dark { 110 } else { 38 }),
+                })
+                .show(ui, |ui| {
+                    ui.set_max_width(max_toast_w);
+                    let text_w = (max_toast_w - 60.0).max(120.0);
+                    let row_layout = if detail.is_some_and(|d| !d.is_empty()) {
+                        Layout::left_to_right(Align::Min)
+                    } else {
+                        Layout::left_to_right(Align::Center)
+                    };
+                    ui.with_layout(row_layout, |ui| {
+                        ui.label(RichText::new(icon).size(15.5).color(accent).strong());
+                        ui.vertical(|ui| {
+                            ui.set_max_width(text_w);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(title)
+                                        .size(12.5)
+                                        .color(pal.fg_primary)
+                                        .strong(),
+                                )
+                                .wrap(),
+                            );
+                            if let Some(sub) = detail {
+                                if !sub.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(sub)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(pal.fg_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+                        });
+                        if circle_icon_button(ui, pal, 20.0, false, |p, c, col| {
+                            paint_close_x(p, c, 8.5, col);
+                        })
+                        .clicked()
+                        {
+                            dismissed = true;
+                        }
+                    });
+                });
+        });
+    dismissed
+}
 
 /// User decision returned by [`confirm_modal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +177,54 @@ pub fn list_row(
         actions_width,
         actions_slot,
     );
+}
+
+/// Standardized 3-line account card header row (Title, AOR + status, Transport + full codec list + SRTP) with vertically centered right-side action buttons.
+pub fn list_row_3line(
+    ui: &mut Ui,
+    pal: &GnomeYaruPalette,
+    title: &str,
+    line2: &str,
+    line3: &str,
+    actions_width: f32,
+    actions_slot: impl FnOnce(&mut Ui),
+) {
+    ui.horizontal(|ui| {
+        let text_w = (ui.available_width() - actions_width).max(80.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(text_w, TOKENS.account_row_height),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add(
+                    egui::Label::new(RichText::new(title).color(pal.fg_primary).strong())
+                        .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(line2)
+                            .monospace()
+                            .size(TOKENS.font_sub)
+                            .color(pal.fg_muted),
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(line3)
+                            .monospace()
+                            .size(11.5)
+                            .color(pal.fg_muted),
+                    )
+                    .truncate(),
+                );
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = TOKENS.row_action_gap;
+            actions_slot(ui);
+        });
+    });
 }
 
 /// Variant of [`list_row`] supporting a custom leading icon/arrow slot (`leading_width > 0.0`) and custom title color.
@@ -156,47 +302,46 @@ pub fn empty_state_card(
     });
 }
 
-/// Width-bounded wrapping status/error banner card; returns `true` when the user clicks dismiss (`[×]`).
-pub fn toast_banner(ui: &mut Ui, pal: &GnomeYaruPalette, msg: &str, is_err: bool) -> bool {
-    let mut dismissed = false;
-    let border_col = if is_err {
-        pal.red_danger
-    } else {
-        pal.green_online
-    };
-    let max_banner_w = ui.available_width();
-    Frame::new()
-        .fill(pal.bg_card)
-        .stroke(Stroke::new(1.0_f32, border_col))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.set_max_width((max_banner_w - 22.0).max(120.0));
-            let row_w = ui.available_width();
-            let text_w = (row_w - 28.0).max(80.0);
-            ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(text_w, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(msg).size(12.0).color(pal.fg_primary))
-                                .wrap(),
-                        );
-                    },
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if circle_icon_button(ui, pal, 20.0, false, |p, c, col| {
-                        paint_close_x(p, c, 8.5, col);
-                    })
-                    .clicked()
-                    {
-                        dismissed = true;
-                    }
-                });
-            });
-        });
-    dismissed
+/// Smoothly animates vertical expansion (`0.0..=1.0`) and opacity of an inline editor or drawer.
+pub fn animated_collapsible(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    is_open: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let id = ui.make_persistent_id(id_salt);
+    let t = ui.ctx().animate_bool_responsive(id.with("open_t"), is_open);
+    if t <= 0.005 {
+        return;
+    }
+    let full_h_id = id.with("content_h");
+    let last_h = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(full_h_id))
+        .unwrap_or(180.0);
+    let eased = 1.0 - (1.0 - t).powi(3);
+    let target_h = (last_h * eased).max(1.0);
+    let avail_w = ui.available_width();
+    let (_, rect) = ui.allocate_space(Vec2::new(avail_w, target_h));
+    let clip = ui.clip_rect().intersect(rect.expand2(Vec2::new(6.0, 0.0)));
+    let mut child_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id)
+            .max_rect(Rect::from_min_size(
+                rect.min,
+                Vec2::new(avail_w, last_h.max(target_h)),
+            ))
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child_ui.set_clip_rect(clip);
+    child_ui.set_opacity(eased);
+    let start_y = child_ui.cursor().top();
+    add_contents(&mut child_ui);
+    let measured_h = (child_ui.min_rect().bottom() - start_y).max(24.0);
+    if (measured_h - last_h).abs() > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(full_h_id, measured_h));
+        ui.ctx().request_repaint();
+    }
 }
 
 /// Centered in-window confirmation modal overlay with dimmed backdrop scrim, keyboard `Enter`/`Esc`, and outside-click dismissal.
@@ -211,100 +356,84 @@ pub fn confirm_modal(
     let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let mut confirmed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
 
-    egui::Area::new(Id::new("confirm-modal-overlay"))
+    let scrim_resp = egui::Area::new(Id::new("confirm-modal-scrim"))
         .order(Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let (scrim_rect, scrim_resp) =
-                ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+            let (scrim_rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             ui.painter().rect_filled(
                 scrim_rect,
                 CornerRadius::same(TOKENS.window_radius),
                 Color32::from_black_alpha(if pal.is_dark { 145 } else { 96 }),
             );
+            resp
+        })
+        .inner;
 
-            let modal_w = (screen.width() - 48.0).clamp(260.0, 316.0);
-            let modal_rect = Rect::from_center_size(screen.center(), Vec2::new(modal_w, 10.0));
-            let mut child_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(Rect::from_center_size(
-                        screen.center(),
-                        Vec2::new(modal_w, screen.height() - 48.0),
-                    ))
-                    .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
-            );
-            let mut rendered_rect = modal_rect;
-            child_ui.allocate_ui_with_layout(
-                Vec2::new(modal_w, 0.0),
-                Layout::top_down(Align::Center),
-                |ui| {
-                    let card_resp = Frame::new()
-                        .fill(pal.bg_card)
-                        .stroke(Stroke::new(1.0_f32, pal.border))
-                        .corner_radius(CornerRadius::same(TOKENS.card_radius))
-                        .inner_margin(Margin::same(16))
-                        .shadow(Shadow {
-                            offset: [0, 8],
-                            blur: 22,
-                            spread: 0,
-                            color: Color32::from_black_alpha(72),
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(modal_w - 32.0);
-                            ui.vertical_centered(|ui| {
-                                icon_badge(
-                                    ui,
-                                    pal,
-                                    ph::TRASH,
-                                    pal.red_danger,
-                                    40.0,
-                                    if pal.is_dark { 0.24 } else { 0.13 },
-                                );
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(title)
-                                        .size(16.0)
-                                        .color(pal.fg_primary)
-                                        .strong(),
-                                );
-                                ui.label(
-                                    RichText::new(detail)
-                                        .size(TOKENS.font_sub)
-                                        .color(pal.fg_muted),
-                                );
-                                ui.add_space(12.0);
-                                ui.columns(2, |cols| {
-                                    if outline_pill_button(&mut cols[0], pal, "Cancel", false, 36.0)
-                                        .clicked()
-                                    {
-                                        close_modal = true;
-                                    }
-                                    if solid_button(
-                                        &mut cols[1],
-                                        confirm_label,
-                                        pal.red_danger,
-                                        36.0,
-                                    )
-                                    .clicked()
-                                    {
-                                        confirmed = true;
-                                    }
-                                });
-                            });
-                        })
-                        .response;
-                    rendered_rect = card_resp.rect;
-                },
-            );
+    let modal_w = (screen.width() - 48.0).clamp(260.0, 316.0);
+    let card_area = egui::Area::new(Id::new("confirm-modal-card"))
+        .order(Order::Tooltip)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(pal.bg_card)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(CornerRadius::same(TOKENS.card_radius))
+                .inner_margin(Margin::same(16))
+                .shadow(Shadow {
+                    offset: [0, 8],
+                    blur: 22,
+                    spread: 0,
+                    color: Color32::from_black_alpha(72),
+                })
+                .show(ui, |ui| {
+                    ui.set_width(modal_w - 32.0);
+                    ui.vertical_centered(|ui| {
+                        icon_badge(
+                            ui,
+                            pal,
+                            ph::TRASH,
+                            pal.red_danger,
+                            40.0,
+                            if pal.is_dark { 0.24 } else { 0.13 },
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(title)
+                                .size(16.0)
+                                .color(pal.fg_primary)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(detail)
+                                .size(TOKENS.font_sub)
+                                .color(pal.fg_muted),
+                        );
+                        ui.add_space(12.0);
+                        ui.columns(2, |cols| {
+                            if outline_pill_button(&mut cols[0], pal, "Cancel", false, 36.0)
+                                .clicked()
+                            {
+                                close_modal = true;
+                            }
+                            if solid_button(&mut cols[1], confirm_label, pal.red_danger, 36.0)
+                                .clicked()
+                            {
+                                confirmed = true;
+                            }
+                        });
+                    });
+                });
+        })
+        .response;
 
-            if scrim_resp.clicked() {
-                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-                    if !rendered_rect.contains(pos) {
-                        close_modal = true;
-                    }
-                }
+    if scrim_resp.clicked() {
+        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+            if !card_area.rect.contains(pos) {
+                close_modal = true;
             }
-        });
+        }
+    }
 
     if confirmed {
         ConfirmModalOutcome::Confirmed

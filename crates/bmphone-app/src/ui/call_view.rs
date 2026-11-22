@@ -1,29 +1,28 @@
-//! MODULE_CONTRACT: Multi-line active call view (`render_call_view`), centered call stage (`render_centered_call_hero`), incoming call card (`render_incoming_card`), and post-call outcome activity screen (`render_post_call_activity`).
-//! INVARIANTS: `#![forbid(unsafe_code)]`; call identity, timer, codec metadata, and phase status badges are vertically centered in the open canvas above the bottom control bar.
+//! MODULE_CONTRACT: Multi-line active call view (`render_call_view`, up to 2 concurrent lines), incoming call card (`render_incoming_card`), and post-call outcome activity screen (`render_post_call_activity`).
+//! INVARIANTS: `#![forbid(unsafe_code)]`; call identity, timer, and codec metadata sit at the top, and bottom controls (`End Active Call`, 4-button dock, and DTMF/Transfer drawers) are pinned flush to the bottom.
 //! SAFETY_AND_RT: Pure immediate-mode UI rendering; dispatches typed `UiCommand` intents.
 
 use bmphone_core::{
-    ActiveCallLine, AppStateSnapshot, CallDirectionRecord, CallLinePhase, LastCallOutcome,
-    TerminalCallState, UiCommand,
+    ActiveCallLine, AppStateSnapshot, CallLinePhase, LastCallOutcome, TerminalCallState, UiCommand,
 };
 use egui::{
     Align, Color32, Context, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, Sense,
-    Stroke, Ui, Vec2,
+    Stroke, StrokeKind, Ui, Vec2,
 };
 use egui_phosphor::regular as ph;
 
 use crate::components::{
-    card_frame, icon_badge, outline_pill_button, outline_pill_sized, solid_button,
-    solid_button_sized, styled_input_with,
+    card_frame, icon_badge, outline_icon_button, outline_pill_button, outline_pill_sized,
+    solid_button, solid_button_enabled, styled_input_with,
 };
 use crate::theme::TOKENS;
-use crate::ui::{now_ms, BmphoneApp, PrimaryTab};
+use crate::ui::{now_ms, BmphoneApp};
 
 impl BmphoneApp {
     pub(super) fn render_call_view(&mut self, ui: &mut Ui, ctx: &Context, snap: &AppStateSnapshot) {
         let pal = self.palette;
 
-        // Multi-line switcher strip
+        // 2-Line switcher: full width, split 50/50 into 2 equal 3-line buttons
         if snap.active_calls.len() > 1 {
             Frame::new()
                 .fill(pal.bg_subtle)
@@ -31,59 +30,118 @@ impl BmphoneApp {
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::same(4))
                 .show(ui, |ui| {
-                    let count = snap.active_calls.len().min(3);
-                    ui.columns(count, |cols| {
+                    let count = snap.active_calls.len().min(2);
+                    ui.columns(2, |cols| {
                         for (idx, line) in snap.active_calls.iter().take(count).enumerate() {
                             let is_active = line.has_audio_focus;
                             let title = line.peer_display.as_deref().unwrap_or(&line.peer_target);
-                            let tag = match line.phase {
-                                CallLinePhase::Incoming => "Incoming",
-                                CallLinePhase::OnHold { .. } => "On Hold",
-                                _ if is_active => "Active",
-                                _ => "Line",
+                            let (phase_text, phase_col) = match line.phase {
+                                CallLinePhase::Incoming => {
+                                    ("Incoming".to_string(), pal.accent_yaru)
+                                }
+                                CallLinePhase::Dialing => ("Dialing…".to_string(), pal.accent_yaru),
+                                CallLinePhase::Ringing => {
+                                    ("Ringing…".to_string(), pal.green_online)
+                                }
+                                CallLinePhase::EarlyMedia => {
+                                    ("Early Media…".to_string(), pal.blue_peer)
+                                }
+                                CallLinePhase::OnHold { .. } => (
+                                    format!("On Hold · {}", format_call_elapsed_mmss(line)),
+                                    pal.amber_warn,
+                                ),
+                                CallLinePhase::Active => {
+                                    let label = if is_active { "Active" } else { "Standby" };
+                                    let col = if is_active {
+                                        pal.green_online
+                                    } else {
+                                        pal.fg_muted
+                                    };
+                                    (format!("{label} · {}", format_call_elapsed_mmss(line)), col)
+                                }
                             };
-                            let sub = format!("{} · {tag}", format_call_timer(line));
-                            let pill_frame = Frame::new()
-                                .fill(if is_active {
-                                    pal.bg_card
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(if is_active {
-                                    Stroke::new(1.0_f32, pal.border)
-                                } else {
-                                    Stroke::NONE
-                                })
-                                .corner_radius(CornerRadius::same(9))
-                                .inner_margin(Margin::symmetric(8, 5));
-                            let resp = pill_frame
-                                .show(&mut cols[idx], |ui| {
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 1.0;
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{title} ({})",
-                                                line.account_label
-                                            ))
-                                            .size(12.0)
-                                            .color(if is_active {
-                                                pal.fg_primary
-                                            } else {
-                                                pal.fg_muted
-                                            })
-                                            .strong(),
-                                        );
-                                        ui.label(
-                                            RichText::new(sub)
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(pal.fg_muted),
-                                        );
-                                    });
-                                })
-                                .response
-                                .interact(Sense::click())
-                                .on_hover_cursor(CursorIcon::PointingHand);
+
+                            let col_ui = &mut cols[idx];
+                            let col_w = col_ui.available_width();
+                            let card_h = 56.0;
+                            let (rect, resp) = col_ui
+                                .allocate_exact_size(Vec2::new(col_w, card_h), Sense::click());
+                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                            let hovered = resp.hovered();
+
+                            let bg = if is_active || hovered {
+                                pal.bg_card
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let border = if is_active {
+                                Stroke::new(1.0_f32, pal.accent_yaru)
+                            } else if hovered {
+                                Stroke::new(1.0_f32, pal.border)
+                            } else {
+                                Stroke::NONE
+                            };
+
+                            col_ui.painter().rect(
+                                rect,
+                                CornerRadius::same(9),
+                                bg,
+                                border,
+                                StrokeKind::Inside,
+                            );
+
+                            let inner_rect = rect.shrink2(Vec2::new(8.0, 5.0));
+                            let mut inner_ui = col_ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(inner_rect)
+                                    .layout(Layout::top_down(Align::Min)),
+                            );
+                            inner_ui.set_clip_rect(inner_rect);
+                            inner_ui.spacing_mut().item_spacing.y = 1.0;
+
+                            // Line 1: Line number + Peer name
+                            let line_title = match idx {
+                                0 => format!("Line One · {title}"),
+                                1 => format!("Line Two · {title}"),
+                                _ => format!("Line {} · {title}", idx + 1),
+                            };
+                            inner_ui.add(
+                                egui::Label::new(
+                                    RichText::new(line_title)
+                                        .size(12.5)
+                                        .color(if is_active {
+                                            pal.fg_primary
+                                        } else {
+                                            pal.fg_muted
+                                        })
+                                        .strong(),
+                                )
+                                .truncate(),
+                            );
+                            // Line 2: Account label / target URI
+                            inner_ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} · {}",
+                                        line.account_label, line.peer_target
+                                    ))
+                                    .size(11.0)
+                                    .color(pal.fg_muted),
+                                )
+                                .truncate(),
+                            );
+                            // Line 3: Phase status + live timer (without duplicate "Hold · Hold")
+                            inner_ui.add(
+                                egui::Label::new(
+                                    RichText::new(phase_text)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(phase_col)
+                                        .strong(),
+                                )
+                                .truncate(),
+                            );
+
                             if resp.clicked() {
                                 if line.phase == CallLinePhase::Incoming {
                                     self.dispatch(UiCommand::Answer {
@@ -103,38 +161,46 @@ impl BmphoneApp {
             ui.add_space(TOKENS.section_gap);
         }
 
-        let selected: &ActiveCallLine = snap
+        let selected_idx = snap
             .active_calls
             .iter()
-            .find(|c| c.phase == CallLinePhase::Incoming)
-            .or_else(|| snap.active_calls.iter().find(|c| c.has_audio_focus))
-            .unwrap_or(&snap.active_calls[0]);
+            .position(|c| c.phase == CallLinePhase::Incoming)
+            .or_else(|| snap.active_calls.iter().position(|c| c.has_audio_focus))
+            .unwrap_or(0);
+        let selected: &ActiveCallLine = &snap.active_calls[selected_idx];
 
         if selected.phase == CallLinePhase::Incoming {
             self.render_incoming_card(ui, selected);
             return;
         }
 
-        // Top utility chips (AEC & Visualizer style)
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = TOKENS.row_action_gap;
-                let style = snap.preferences.audio.visualizer.style;
-                if outline_pill_sized(
-                    ui,
-                    &pal,
-                    &format!("{} {}", ph::WAVEFORM, style.short_label()),
-                    false,
-                    Vec2::new(88.0, 30.0),
-                    TOKENS.font_sub,
-                )
-                .on_hover_text(format!("Style: {} (click to cycle)", style.label()))
-                .clicked()
-                {
-                    let next_style = style.next();
-                    self.dispatch(UiCommand::SetVisualizerStyle { style: next_style });
-                }
+        let show_target_sub = selected
+            .peer_display
+            .as_deref()
+            .is_some_and(|disp| !disp.eq_ignore_ascii_case(&selected.peer_target));
 
+        // Top Call Details Header: Row 1 = Peer identity on left + AEC toggle on right
+        ui.horizontal(|ui| {
+            let name = selected
+                .peer_display
+                .as_deref()
+                .unwrap_or(&selected.peer_target);
+            ui.label(
+                RichText::new(name)
+                    .size(TOKENS.font_hero)
+                    .color(pal.fg_primary)
+                    .strong(),
+            );
+            if show_target_sub {
+                ui.label(
+                    RichText::new(&selected.peer_target)
+                        .monospace()
+                        .size(12.0)
+                        .color(pal.fg_muted),
+                );
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let aec_on = snap.preferences.audio.aec3_enabled;
                 let aec_label = if aec_on { "AEC: ON" } else { "AEC: OFF" };
                 if outline_pill_sized(
@@ -142,8 +208,8 @@ impl BmphoneApp {
                     &pal,
                     aec_label,
                     aec_on,
-                    Vec2::new(82.0, 30.0),
-                    TOKENS.font_sub,
+                    Vec2::new(76.0, TOKENS.chip_height),
+                    11.5,
                 )
                 .on_hover_text(
                     "Toggle internal AEC3 echo cancellation live (OFF = clean direct audio)",
@@ -155,262 +221,16 @@ impl BmphoneApp {
             });
         });
 
-        let has_consult = snap
-            .active_calls
-            .iter()
-            .any(|c| c.account_id == selected.account_id && c.call_id != selected.call_id);
-        let dtmf_h = if self.show_incall_dtmf { 74.0 } else { 0.0 };
-        let xfer_h = if self.show_incall_transfer {
-            if has_consult {
-                136.0
-            } else {
-                94.0
-            }
-        } else {
-            0.0
-        };
-        let hero_h = (ui.available_height() - (dtmf_h + xfer_h + 102.0)).max(108.0);
-        let hero_w = ui.available_width();
-        ui.allocate_ui_with_layout(
-            Vec2::new(hero_w, hero_h),
-            Layout::top_down(Align::Center),
-            |ui| {
-                self.render_centered_call_hero(ui, ctx, selected, hero_h);
-            },
-        );
-
-        if self.show_incall_dtmf {
-            if !ctx.wants_keyboard_input() {
-                let events = ctx.input(|i| i.events.clone());
-                for ev in events {
-                    if let egui::Event::Text(text) = ev {
-                        for ch in text.chars() {
-                            if matches!(ch, '0'..='9' | '*' | '#') {
-                                self.dispatch(UiCommand::SendDtmf {
-                                    account_id: selected.account_id.clone(),
-                                    call_id: selected.call_id.clone(),
-                                    digit: ch,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            ui.add_space(4.0);
-            for row in [
-                ['1', '2', '3', '4', '5', '6'],
-                ['7', '8', '9', '*', '0', '#'],
-            ] {
-                ui.columns(6, |cols| {
-                    for (i, ch) in row.into_iter().enumerate() {
-                        if outline_pill_button(
-                            &mut cols[i],
-                            &pal,
-                            &ch.to_string(),
-                            false,
-                            TOKENS.chip_height,
-                        )
-                        .clicked()
-                        {
-                            self.dispatch(UiCommand::SendDtmf {
-                                account_id: selected.account_id.clone(),
-                                call_id: selected.call_id.clone(),
-                                digit: ch,
-                            });
-                        }
-                    }
-                });
-            }
-        }
-
-        if self.show_incall_transfer {
-            ui.add_space(4.0);
-            if let Some(consult) = snap
-                .active_calls
-                .iter()
-                .find(|c| c.account_id == selected.account_id && c.call_id != selected.call_id)
-            {
-                let consult_name = consult
-                    .peer_display
-                    .as_deref()
-                    .unwrap_or(&consult.peer_target);
-                if solid_button(
-                    ui,
-                    &format!("Complete Attended Xfer -> {consult_name}"),
-                    pal.green_online,
-                    34.0,
-                )
-                .clicked()
-                {
-                    self.show_incall_transfer = false;
-                    self.dispatch(UiCommand::AttendedTransfer {
-                        account_id: selected.account_id.clone(),
-                        call_id: selected.call_id.clone(),
-                        target_call_id: consult.call_id.clone(),
-                    });
-                }
-                ui.add_space(4.0);
-            }
-
-            if outline_pill_button(ui, &pal, "+ Consult Call (2nd Line)", false, 30.0).clicked() {
-                self.dismiss_call_overlay = true;
-                self.tab = PrimaryTab::Dialpad;
-            }
-            ui.add_space(4.0);
-
-            ui.horizontal(|ui| {
-                let gap = ui.spacing().item_spacing.x;
-                let input_w = (ui.available_width() - 66.0 - gap - 2.0).max(120.0);
-                styled_input_with(
-                    ui,
-                    &pal,
-                    &mut self.transfer_target,
-                    "Transfer to URI or ext…",
-                    false,
-                    false,
-                    false,
-                    input_w,
-                );
-                if solid_button_sized(ui, "Send", pal.accent_yaru, Vec2::new(66.0, 36.0)).clicked()
-                    && !self.transfer_target.trim().is_empty()
-                {
-                    let target = self.transfer_target.trim().to_string();
-                    self.transfer_target.clear();
-                    self.show_incall_transfer = false;
-                    self.dispatch(UiCommand::BlindTransfer {
-                        account_id: selected.account_id.clone(),
-                        call_id: selected.call_id.clone(),
-                        target,
-                    });
-                }
-            });
-        }
-
-        ui.add_space(TOKENS.section_gap);
-        let is_held = selected.phase.is_locally_held();
-        let mute_lbl = if snap.muted {
-            format!("{} Unmute", ph::MICROPHONE_SLASH)
-        } else {
-            format!("{} Mute", ph::MICROPHONE)
-        };
-        let hold_lbl = if is_held {
-            format!("{} Resume", ph::PLAY)
-        } else {
-            format!("{} Hold", ph::PAUSE)
-        };
-        let dtmf_lbl = format!("{} DTMF", ph::HASH);
-        let xfer_lbl = format!("{} Xfer", ph::ARROW_BEND_UP_RIGHT);
-        ui.columns(4, |cols| {
-            let h = TOKENS.call_pill_height;
-            if outline_pill_button(&mut cols[0], &pal, &mute_lbl, snap.muted, h).clicked() {
-                self.dispatch(UiCommand::SetMuted { muted: !snap.muted });
-            }
-            if outline_pill_button(&mut cols[1], &pal, &hold_lbl, is_held, h).clicked() {
-                self.dispatch(UiCommand::SetHold {
-                    account_id: selected.account_id.clone(),
-                    call_id: selected.call_id.clone(),
-                    hold: !is_held,
-                });
-            }
-            if outline_pill_button(&mut cols[2], &pal, &dtmf_lbl, self.show_incall_dtmf, h)
-                .clicked()
-            {
-                self.show_incall_dtmf = !self.show_incall_dtmf;
-            }
-            if outline_pill_button(&mut cols[3], &pal, &xfer_lbl, self.show_incall_transfer, h)
-                .clicked()
-            {
-                self.show_incall_transfer = !self.show_incall_transfer;
-            }
-        });
-
-        ui.add_space(TOKENS.section_gap);
-        if solid_button(
-            ui,
-            &format!("{}  End Active Call", ph::PHONE_DISCONNECT),
-            pal.red_danger,
-            TOKENS.cta_height,
-        )
-        .clicked()
-        {
-            self.dispatch(UiCommand::Hangup {
-                account_id: selected.account_id.clone(),
-                call_id: selected.call_id.clone(),
-            });
-        }
-    }
-
-    fn render_centered_call_hero(
-        &mut self,
-        ui: &mut Ui,
-        ctx: &Context,
-        call: &ActiveCallLine,
-        avail_h: f32,
-    ) {
-        let pal = self.palette;
-        let t = ctx.input(|i| i.time) as f32;
-        let pulse = 0.5 + 0.5 * (t * 3.2).sin();
-
-        let show_target_sub = call
-            .peer_display
-            .as_deref()
-            .is_some_and(|disp| !disp.eq_ignore_ascii_case(&call.peer_target));
-        let has_chips = !call.dtmf_history.is_empty() || call.last_transfer_status.is_some();
-        let phase_badge = match call.phase {
-            CallLinePhase::Dialing => Some((ph::PHONE_OUTGOING, pal.accent_yaru)),
-            CallLinePhase::Ringing => Some((ph::BELL_RINGING, pal.green_online)),
-            CallLinePhase::EarlyMedia => Some((ph::SPEAKER_HIGH, pal.blue_peer)),
-            CallLinePhase::OnHold { .. } => Some((ph::PAUSE, pal.amber_warn)),
-            CallLinePhase::Incoming | CallLinePhase::Active => None,
-        };
-        let show_resume = call.phase.is_locally_held();
-
-        let est_h = 92.0
-            + if show_target_sub { 20.0 } else { 0.0 }
-            + if phase_badge.is_some() { 54.0 } else { 0.0 }
-            + if has_chips { 26.0 } else { 0.0 }
-            + if show_resume { 42.0 } else { 0.0 };
-        let top_pad = ((avail_h - est_h) * 0.44).max(4.0);
-
-        ui.vertical_centered(|ui| {
-            ui.add_space(top_pad);
-
-            if let Some((icon, accent)) = phase_badge {
-                let badge_tint =
-                    if matches!(call.phase, CallLinePhase::Dialing | CallLinePhase::Ringing) {
-                        0.12 + 0.10 * pulse
-                    } else {
-                        0.16
-                    };
-                icon_badge(ui, &pal, icon, accent, 44.0, badge_tint);
-                ui.add_space(8.0);
-            }
-
-            let name = call.peer_display.as_deref().unwrap_or(&call.peer_target);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(name)
-                        .size(TOKENS.font_hero)
-                        .color(pal.fg_primary)
-                        .strong(),
-                )
-                .truncate(),
-            );
-            if show_target_sub {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&call.peer_target)
-                            .monospace()
-                            .size(TOKENS.font_sub)
-                            .color(pal.fg_muted),
-                    )
-                    .truncate(),
-                );
-            }
-
-            ui.add_space(4.0);
-            let timer_text = format_call_timer(call);
-            let timer_col = phase_badge.map_or(pal.fg_primary, |(_, accent)| accent);
+        // Top Call Details Header: Row 2 = Live Timer · Account · Codec [· SRTP] [· DTMF]
+        ui.horizontal(|ui| {
+            let timer_text = format_call_timer(selected);
+            let timer_col = match selected.phase {
+                CallLinePhase::Dialing => pal.accent_yaru,
+                CallLinePhase::Ringing => pal.green_online,
+                CallLinePhase::EarlyMedia => pal.blue_peer,
+                CallLinePhase::OnHold { .. } => pal.amber_warn,
+                CallLinePhase::Incoming | CallLinePhase::Active => pal.fg_primary,
+            };
             ui.label(
                 RichText::new(timer_text)
                     .monospace()
@@ -419,62 +239,412 @@ impl BmphoneApp {
                     .strong(),
             );
 
-            ui.add_space(2.0);
-            let codec_str = call.negotiated_codec.as_deref().unwrap_or("Negotiating");
-            let sec_str = if call.srtp_active { " · SRTP" } else { "" };
-            let dir_str = match call.direction {
-                CallDirectionRecord::Inbound => "Inbound",
-                CallDirectionRecord::Outbound => "Outbound",
-            };
+            let codec_str = selected
+                .negotiated_codec
+                .as_deref()
+                .unwrap_or("Negotiating");
+            let sec_str = if selected.srtp_active { " · SRTP" } else { "" };
+            let meta = format!("· {} · {codec_str}{sec_str}", selected.account_label);
             ui.add(
                 egui::Label::new(
-                    RichText::new(format!(
-                        "{} · {dir_str} · {codec_str}{sec_str}",
-                        call.account_label
-                    ))
-                    .size(13.0)
-                    .color(pal.fg_muted),
+                    RichText::new(meta)
+                        .size(TOKENS.font_sub)
+                        .color(pal.fg_muted),
                 )
                 .truncate(),
             );
+        });
 
-            if has_chips {
-                let mut parts: Vec<String> = Vec::new();
-                if !call.dtmf_history.is_empty() {
-                    parts.push(format!("DTMF: {}", call.dtmf_history));
+        // Keyboard DTMF input when DTMF drawer is open
+        if self.show_incall_dtmf && !ctx.wants_keyboard_input() {
+            let events = ctx.input(|i| i.events.clone());
+            for ev in events {
+                if let egui::Event::Text(text) = ev {
+                    for ch in text.chars() {
+                        if matches!(ch, '0'..='9' | '*' | '#') {
+                            self.dispatch(UiCommand::SendDtmf {
+                                account_id: selected.account_id.clone(),
+                                call_id: selected.call_id.clone(),
+                                digit: ch,
+                            });
+                        }
+                    }
                 }
-                if let Some(ref xfer) = call.last_transfer_status {
-                    parts.push(format!("Xfer: {xfer}"));
-                }
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(parts.join(" · "))
-                            .monospace()
-                            .size(12.0)
-                            .color(pal.fg_muted),
-                    )
-                    .truncate(),
-                );
+            }
+        }
+
+        // Bottom-anchored Call Control Dock: guaranteed flush to bottom without clipping
+        let full_w = ui.available_width();
+        let end_btn_label = if snap.active_calls.len() > 1 {
+            match selected_idx {
+                0 => format!("{}  End Line One", ph::PHONE_DISCONNECT),
+                1 => format!("{}  End Line Two", ph::PHONE_DISCONNECT),
+                _ => format!("{}  End Active Call", ph::PHONE_DISCONNECT),
+            }
+        } else {
+            format!("{}  End Call", ph::PHONE_DISCONNECT)
+        };
+        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+            if solid_button(ui, &end_btn_label, pal.red_danger, TOKENS.cta_height).clicked() {
+                self.dispatch(UiCommand::Hangup {
+                    account_id: selected.account_id.clone(),
+                    call_id: selected.call_id.clone(),
+                });
             }
 
-            if show_resume {
-                ui.add_space(10.0);
-                if outline_pill_sized(
-                    ui,
-                    &pal,
-                    &format!("{}  Resume Call", ph::PLAY),
-                    true,
-                    Vec2::new(152.0, TOKENS.row_btn_height),
-                    13.0,
-                )
-                .clicked()
-                {
-                    self.dispatch(UiCommand::SetHold {
-                        account_id: call.account_id.clone(),
-                        call_id: call.call_id.clone(),
-                        hold: false,
+            ui.add_space(4.0);
+
+            let is_held = selected.phase.is_locally_held();
+            let mute_lbl = if snap.muted {
+                format!("{} Unmute", ph::MICROPHONE_SLASH)
+            } else {
+                format!("{} Mute", ph::MICROPHONE)
+            };
+            let hold_lbl = if is_held {
+                format!("{} Resume", ph::PLAY)
+            } else {
+                format!("{} Hold", ph::PAUSE)
+            };
+            let dtmf_lbl = format!("{} DTMF", ph::HASH);
+            let xfer_lbl = format!("{} Xfer", ph::ARROW_BEND_UP_RIGHT);
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(full_w, TOKENS.call_pill_height),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.columns(4, |cols| {
+                        let h = TOKENS.call_pill_height;
+                        if outline_pill_button(&mut cols[0], &pal, &mute_lbl, snap.muted, h)
+                            .clicked()
+                        {
+                            self.dispatch(UiCommand::SetMuted { muted: !snap.muted });
+                        }
+                        if outline_pill_button(&mut cols[1], &pal, &hold_lbl, is_held, h).clicked()
+                        {
+                            self.dispatch(UiCommand::SetHold {
+                                account_id: selected.account_id.clone(),
+                                call_id: selected.call_id.clone(),
+                                hold: !is_held,
+                            });
+                        }
+                        if outline_pill_button(
+                            &mut cols[2],
+                            &pal,
+                            &dtmf_lbl,
+                            self.show_incall_dtmf,
+                            h,
+                        )
+                        .clicked()
+                        {
+                            self.show_incall_dtmf = !self.show_incall_dtmf;
+                            if self.show_incall_dtmf {
+                                self.show_incall_transfer = false;
+                            }
+                        }
+                        if outline_pill_button(
+                            &mut cols[3],
+                            &pal,
+                            &xfer_lbl,
+                            self.show_incall_transfer,
+                            h,
+                        )
+                        .clicked()
+                        {
+                            self.show_incall_transfer = !self.show_incall_transfer;
+                            if self.show_incall_transfer {
+                                self.show_incall_dtmf = false;
+                            } else {
+                                self.show_transfer_keypad = false;
+                            }
+                        }
                     });
+                },
+            );
+
+            // Compact 3x4 DTMF keypad drawer directly above the 4-button row
+            if self.show_incall_dtmf {
+                ui.add_space(4.0);
+                let row_h = 28.0;
+                let row_gap = 4.0;
+                let keypad_h = row_h * 4.0 + row_gap * 3.0;
+                let pad_w = full_w.min(234.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(pad_w, keypad_h),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = row_gap;
+                        for row in [
+                            ['1', '2', '3'],
+                            ['4', '5', '6'],
+                            ['7', '8', '9'],
+                            ['*', '0', '#'],
+                        ] {
+                            ui.columns(3, |cols| {
+                                for (i, ch) in row.into_iter().enumerate() {
+                                    if outline_pill_button(
+                                        &mut cols[i],
+                                        &pal,
+                                        &ch.to_string(),
+                                        false,
+                                        row_h,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.dispatch(UiCommand::SendDtmf {
+                                            account_id: selected.account_id.clone(),
+                                            call_id: selected.call_id.clone(),
+                                            digit: ch,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    },
+                );
+
+                // Sent DTMF digits readout bar directly above the 3x4 DTMF keypad
+                let sent_digits = selected
+                    .dtmf_history
+                    .split(" (Rx")
+                    .next()
+                    .unwrap_or(&selected.dtmf_history)
+                    .trim();
+                if !sent_digits.is_empty() {
+                    ui.add_space(3.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(pad_w, 22.0),
+                        Layout::top_down(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(sent_digits)
+                                        .monospace()
+                                        .size(13.5)
+                                        .color(pal.accent_yaru)
+                                        .strong(),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                }
+            }
+
+            // Context-aware Transfer drawer directly above the 4-button row:
+            // - 1 active line: Target input + inline `[#]` keypad toggle (opens familiar 3x4 mini dialpad above input) + 50/50 `[📞 Consult (2nd Line)]` & `[↗ Blind Transfer]`
+            // - 2 active lines: Single full-width green `[⑂ Connect L1 <-> L2]` button
+            if self.show_incall_transfer {
+                ui.add_space(4.0);
+                let has_second_line = snap.active_calls.len() >= 2;
+                let same_account_consult = snap
+                    .active_calls
+                    .iter()
+                    .find(|c| c.account_id == selected.account_id && c.call_id != selected.call_id);
+
+                if !has_second_line {
+                    let has_target = !self.transfer_target.trim().is_empty();
+                    let action_h = 34.0;
+                    let mut trigger_blind = false;
+                    let mut trigger_consult = false;
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(full_w, action_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.columns(2, |cols| {
+                                if solid_button_enabled(
+                                    &mut cols[0],
+                                    &pal,
+                                    &format!("{} Consult (2nd Line)", ph::PHONE_CALL),
+                                    pal.green_online,
+                                    action_h,
+                                    has_target,
+                                )
+                                .on_hover_text(if has_target {
+                                    "Hold current call and dial target on 2nd line to speak before transferring"
+                                } else {
+                                    "Enter or dial a number above to start a 2nd consultation line"
+                                })
+                                .clicked()
+                                    && has_target
+                                {
+                                    trigger_consult = true;
+                                }
+
+                                if solid_button_enabled(
+                                    &mut cols[1],
+                                    &pal,
+                                    &format!("{} Blind Transfer", ph::ARROW_BEND_UP_RIGHT),
+                                    pal.accent_yaru,
+                                    action_h,
+                                    has_target,
+                                )
+                                .on_hover_text(if has_target {
+                                    "Transfer active call immediately without consulting"
+                                } else {
+                                    "Enter or dial a number above to enable Blind Transfer"
+                                })
+                                .clicked()
+                                    && has_target
+                                {
+                                    trigger_blind = true;
+                                }
+                            });
+                        },
+                    );
+
+                    ui.add_space(4.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(full_w, TOKENS.input_height),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let gap = TOKENS.row_action_gap;
+                            ui.spacing_mut().item_spacing.x = gap;
+                            let btn_sz = TOKENS.input_height;
+                            let extra_btns = if has_target { 2.0 } else { 1.0 };
+                            let input_w =
+                                (full_w - btn_sz * extra_btns - gap * extra_btns).max(110.0);
+
+                            let inp_resp = styled_input_with(
+                                ui,
+                                &pal,
+                                &mut self.transfer_target,
+                                "Enter or dial number to transfer…",
+                                false,
+                                false,
+                                false,
+                                input_w,
+                            );
+                            if inp_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                && has_target
+                            {
+                                trigger_blind = true;
+                            }
+
+                            if has_target
+                                && outline_icon_button(
+                                    ui,
+                                    &pal,
+                                    ph::BACKSPACE,
+                                    btn_sz,
+                                    false,
+                                    false,
+                                )
+                                .on_hover_text("Backspace")
+                                .clicked()
+                            {
+                                self.transfer_target.pop();
+                            }
+
+                            if outline_icon_button(
+                                ui,
+                                &pal,
+                                ph::HASH,
+                                btn_sz,
+                                self.show_transfer_keypad,
+                                false,
+                            )
+                            .on_hover_text("Toggle compact keypad to dial transfer number")
+                            .clicked()
+                            {
+                                self.show_transfer_keypad = !self.show_transfer_keypad;
+                            }
+                        },
+                    );
+
+                    // Familiar 3x4 compact keypad right above the transfer input
+                    if self.show_transfer_keypad {
+                        ui.add_space(4.0);
+                        let row_h = 28.0;
+                        let row_gap = 4.0;
+                        let keypad_h = row_h * 4.0 + row_gap * 3.0;
+                        let pad_w = full_w.min(234.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(pad_w, keypad_h),
+                            Layout::top_down(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = row_gap;
+                                for row in [
+                                    ['1', '2', '3'],
+                                    ['4', '5', '6'],
+                                    ['7', '8', '9'],
+                                    ['*', '0', '#'],
+                                ] {
+                                    ui.columns(3, |cols| {
+                                        for (i, ch) in row.into_iter().enumerate() {
+                                            if outline_pill_button(
+                                                &mut cols[i],
+                                                &pal,
+                                                &ch.to_string(),
+                                                false,
+                                                row_h,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.transfer_target.push(ch);
+                                                self.dispatch(UiCommand::PlayDtmfFeedback {
+                                                    digit: ch,
+                                                });
+                                            }
+                                        }
+                                    });
+                                }
+                            },
+                        );
+                    }
+
+                    if trigger_consult {
+                        let target = self.transfer_target.trim().to_string();
+                        self.show_transfer_keypad = false;
+                        self.dispatch(UiCommand::Dial {
+                            account_id: Some(selected.account_id.clone()),
+                            target,
+                        });
+                    } else if trigger_blind {
+                        let target = self.transfer_target.trim().to_string();
+                        self.show_transfer_keypad = false;
+                        self.dispatch(UiCommand::BlindTransfer {
+                            account_id: selected.account_id.clone(),
+                            call_id: selected.call_id.clone(),
+                            target,
+                        });
+                    }
+                } else if let Some(consult) = same_account_consult {
+                    let action_h = 38.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(full_w, action_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            if solid_button(
+                                ui,
+                                &format!("{}  Connect Active Lines", ph::ARROWS_MERGE),
+                                pal.green_online,
+                                action_h,
+                            )
+                            .on_hover_text(
+                                "Complete Attended Transfer: connect Line One and Line Two together and leave the call",
+                            )
+                            .clicked()
+                            {
+                                self.show_transfer_keypad = false;
+                                self.show_incall_transfer = false;
+                                self.dispatch(UiCommand::AttendedTransfer {
+                                    account_id: selected.account_id.clone(),
+                                    call_id: selected.call_id.clone(),
+                                    target_call_id: consult.call_id.clone(),
+                                });
+                            }
+                        },
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Lines belong to different SIP accounts — end one line to transfer.",
+                        )
+                        .size(11.5)
+                        .color(pal.fg_muted),
+                    );
                 }
             }
         });
@@ -717,6 +887,15 @@ fn format_outcome_reason(outcome: &LastCallOutcome) -> String {
     )
 }
 
+fn format_call_elapsed_mmss(call: &ActiveCallLine) -> String {
+    call.connected_at_epoch_ms
+        .map(|conn| {
+            let secs = now_ms().saturating_sub(conn) / 1_000;
+            format!("{:02}:{:02}", secs / 60, secs % 60)
+        })
+        .unwrap_or_else(|| "00:00".to_string())
+}
+
 fn format_call_timer(call: &ActiveCallLine) -> String {
     match call.phase {
         CallLinePhase::Dialing => "Dialing…".to_string(),
@@ -727,13 +906,7 @@ fn format_call_timer(call: &ActiveCallLine) -> String {
             local_hold,
             remote_hold,
         } => {
-            let elapsed = call
-                .connected_at_epoch_ms
-                .map(|conn| {
-                    let secs = now_ms().saturating_sub(conn) / 1_000;
-                    format!("{:02}:{:02}", secs / 60, secs % 60)
-                })
-                .unwrap_or_else(|| "00:00".to_string());
+            let elapsed = format_call_elapsed_mmss(call);
             let prefix = if local_hold {
                 "Hold"
             } else if remote_hold {
@@ -743,12 +916,6 @@ fn format_call_timer(call: &ActiveCallLine) -> String {
             };
             format!("{prefix} · {elapsed}")
         }
-        CallLinePhase::Active => {
-            let Some(conn_ms) = call.connected_at_epoch_ms else {
-                return "00:00".to_string();
-            };
-            let secs = now_ms().saturating_sub(conn_ms) / 1_000;
-            format!("{:02}:{:02}", secs / 60, secs % 60)
-        }
+        CallLinePhase::Active => format_call_elapsed_mmss(call),
     }
 }

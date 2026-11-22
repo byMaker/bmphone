@@ -30,7 +30,8 @@ use bmsip_media::DtmfDigit;
 use crate::error::CoreError;
 use crate::state::{
     AccountRegistrationStatus, AccountRuntimeSummary, ActiveCallLine, AppStateSnapshot,
-    CallLinePhase, LastCallOutcome, TerminalCallState, UiCommand,
+    CallLinePhase, CallTransferProgress, LastCallOutcome, TerminalCallState, TransferProgressState,
+    UiCommand,
 };
 use crate::uri_util::{extract_peer_identity, resolve_dial_target_uri};
 
@@ -74,7 +75,7 @@ struct TrackedCall {
     locally_cancelled: bool,
     tx_dtmf: String,
     rx_dtmf: String,
-    last_transfer_status: Option<String>,
+    last_transfer_status: Option<CallTransferProgress>,
 }
 
 /// Headless multi-account SIP softphone controller.
@@ -383,6 +384,11 @@ impl PhoneController {
                 Ok(None)
             }
             UiCommand::Dial { account_id, target } => {
+                if self.calls.len() >= 2 {
+                    return Err(CoreError::Validation(
+                        "Maximum of 2 concurrent call lines reached".to_string(),
+                    ));
+                }
                 let chosen_id = account_id
                     .or_else(|| self.preferences.default_outbound_account.clone())
                     .or_else(|| {
@@ -657,6 +663,22 @@ impl PhoneController {
                     call_id: call_id.clone(),
                     target_uri,
                 })?;
+                let xfer_seq = self.next_id_seq;
+                self.next_id_seq = self.next_id_seq.wrapping_add(1);
+                if let Some(call) = self
+                    .calls
+                    .iter_mut()
+                    .find(|c| c.account_id == account_id && c.call_id == call_id)
+                {
+                    call.last_transfer_status = Some(CallTransferProgress {
+                        seq: xfer_seq,
+                        state: TransferProgressState::Pending,
+                        status_code: None,
+                        target: Some(canonical.clone()),
+                        summary: format!("Transferring to {canonical}…"),
+                        detail: "Waiting for SIP server response".to_string(),
+                    });
+                }
                 self.logs.push(
                     LogLevel::Info,
                     "XFER",
@@ -679,6 +701,35 @@ impl PhoneController {
                         call_id: call_id.clone(),
                         target_call_id: target_call_id.clone(),
                     })?;
+                let target_peer = self
+                    .calls
+                    .iter()
+                    .find(|c| c.account_id == account_id && c.call_id == target_call_id)
+                    .map(|c| {
+                        c.peer_display
+                            .clone()
+                            .unwrap_or_else(|| c.peer_target.clone())
+                    });
+                let xfer_seq = self.next_id_seq;
+                self.next_id_seq = self.next_id_seq.wrapping_add(1);
+                if let Some(call) = self
+                    .calls
+                    .iter_mut()
+                    .find(|c| c.account_id == account_id && c.call_id == call_id)
+                {
+                    let summary = match &target_peer {
+                        Some(p) => format!("Connecting lines with {p}…"),
+                        None => "Connecting lines…".to_string(),
+                    };
+                    call.last_transfer_status = Some(CallTransferProgress {
+                        seq: xfer_seq,
+                        state: TransferProgressState::Pending,
+                        status_code: None,
+                        target: target_peer,
+                        summary,
+                        detail: "Attended transfer (SIP REFER with Replaces)".to_string(),
+                    });
+                }
                 self.logs.push(
                     LogLevel::Info,
                     "XFER",
@@ -756,6 +807,10 @@ impl PhoneController {
             }
             UiCommand::SetDoNotDisturb { enabled } => {
                 self.preferences.do_not_disturb = enabled;
+                for acc in &mut self.accounts {
+                    acc.do_not_disturb = enabled;
+                }
+                self.storage.save_accounts(&self.accounts)?;
                 self.storage.save_preferences(&self.preferences)?;
                 self.sync_tray_state();
                 self.logs.push(
@@ -766,6 +821,47 @@ impl PhoneController {
                         if enabled { "enabled" } else { "disabled" }
                     ),
                 );
+                Ok(None)
+            }
+            UiCommand::SetAccountDnd {
+                account_id,
+                enabled,
+            } => {
+                let mut label_opt: Option<String> = None;
+                for acc in &mut self.accounts {
+                    if acc.id == account_id {
+                        acc.do_not_disturb = enabled;
+                        label_opt = Some(acc.label.clone());
+                        break;
+                    }
+                }
+                let label =
+                    label_opt.ok_or_else(|| CoreError::AccountNotFound(account_id.0.clone()))?;
+                self.storage.save_accounts(&self.accounts)?;
+                let all_enabled_dnd = self.accounts.iter().any(|a| a.enabled)
+                    && self
+                        .accounts
+                        .iter()
+                        .filter(|a| a.enabled)
+                        .all(|a| a.do_not_disturb);
+                if self.preferences.do_not_disturb != all_enabled_dnd {
+                    self.preferences.do_not_disturb = all_enabled_dnd;
+                    self.storage.save_preferences(&self.preferences)?;
+                }
+                self.sync_tray_state();
+                self.logs.push(
+                    LogLevel::Info,
+                    "APP",
+                    format!(
+                        "Do Not Disturb {} for '{label}'",
+                        if enabled { "enabled" } else { "disabled" }
+                    ),
+                );
+                Ok(None)
+            }
+            UiCommand::ReconnectAccount { account_id } => {
+                self.reconnect_single_account(&account_id)?;
+                self.sync_tray_state();
                 Ok(None)
             }
             UiCommand::SetLogFilterLevel { level } => {
@@ -1243,8 +1339,13 @@ impl PhoneController {
             } => {
                 let (peer_display, peer_target) = extract_peer_identity(&from, &self.contacts);
                 let now_ms = now_epoch_ms();
+                let account_dnd = self
+                    .accounts
+                    .iter()
+                    .find(|a| &a.id == account_id)
+                    .is_some_and(|a| a.do_not_disturb);
 
-                if self.preferences.do_not_disturb {
+                if self.preferences.do_not_disturb || account_dnd || self.calls.len() >= 2 {
                     if let Some(running) = self.engines.get(account_id) {
                         let _ = running.engine.send_command(EngineCommand::Hangup {
                             call_id: call_id.clone(),
@@ -1265,10 +1366,17 @@ impl PhoneController {
                     if let Ok(updated) = self.storage.record_recent(entry) {
                         self.recents = updated;
                     }
+                    let reason = if self.calls.len() >= 2 {
+                        "2 call lines already active"
+                    } else {
+                        "DND active"
+                    };
                     self.logs.push(
                         LogLevel::Info,
                         "CALL",
-                        format!("DND active: declined incoming call from {peer_target}"),
+                        format!(
+                            "{reason} on '{account_label}': declined incoming call from {peer_target}"
+                        ),
                     );
                     return;
                 }
@@ -1441,15 +1549,17 @@ impl PhoneController {
                         .map(|conn| (now_ms.saturating_sub(conn) / 1_000) as u32)
                         .unwrap_or(0);
 
-                    if self.calls.is_empty() {
-                        if let Some(term_state) = classify_terminal_call_state(
-                            was_connected,
-                            finished.direction,
-                            finished.locally_declined,
-                            finished.locally_cancelled,
-                            status_code,
-                            &reason,
-                        ) {
+                    if let Some(term_state) = classify_terminal_call_state(
+                        was_connected,
+                        finished.direction,
+                        finished.locally_declined,
+                        finished.locally_cancelled,
+                        status_code,
+                        &reason,
+                    ) {
+                        if self.calls.is_empty()
+                            || (!was_connected && term_state != TerminalCallState::Cancelled)
+                        {
                             self.outcome_seq = self.outcome_seq.saturating_add(1);
                             self.last_call_outcome = Some(LastCallOutcome {
                                 seq: self.outcome_seq,
@@ -1465,6 +1575,38 @@ impl PhoneController {
                                 ended_at_epoch_ms: now_ms,
                             });
                         }
+                    }
+
+                    // If a 2nd line failed before connecting (or any call ended while 1 line remains),
+                    // restore focus to the remaining line (and automatically resume it if the 2nd line failed to connect).
+                    if self.calls.len() == 1 && self.focused_call.is_none() {
+                        let rem_acc = self.calls[0].account_id.clone();
+                        let rem_cid = self.calls[0].call_id.clone();
+                        let should_auto_resume = !was_connected
+                            && self.calls[0].local_hold
+                            && !finished.locally_cancelled;
+                        if should_auto_resume {
+                            if let Some(running) = self.engines.get(&rem_acc) {
+                                let _ = running.engine.send_command(EngineCommand::ResumeCall {
+                                    call_id: rem_cid.clone(),
+                                });
+                                let _ = running.engine.send_command(EngineCommand::SetActiveCall {
+                                    call_id: rem_cid.clone(),
+                                });
+                            }
+                            self.calls[0].local_hold = false;
+                            self.calls[0].phase = if self.calls[0].remote_hold {
+                                CallLinePhase::OnHold {
+                                    local_hold: false,
+                                    remote_hold: true,
+                                }
+                            } else if self.calls[0].connected_at_epoch_ms.is_some() {
+                                CallLinePhase::Active
+                            } else {
+                                self.calls[0].phase.clone()
+                            };
+                        }
+                        self.grant_audio_focus(&rem_acc, &rem_cid);
                     }
 
                     let outcome = if was_connected {
@@ -1571,12 +1713,21 @@ impl PhoneController {
                 reason,
                 terminated,
             } => {
+                let xfer_seq = self.next_id_seq;
+                self.next_id_seq = self.next_id_seq.wrapping_add(1);
                 if let Some(call) = self
                     .calls
                     .iter_mut()
                     .find(|c| &c.account_id == account_id && c.call_id == call_id)
                 {
-                    call.last_transfer_status = Some(format!("{status_code} {reason}"));
+                    let prev_target = call
+                        .last_transfer_status
+                        .as_ref()
+                        .and_then(|s| s.target.clone());
+                    let mut progress =
+                        classify_transfer_progress(status_code, &reason, prev_target);
+                    progress.seq = xfer_seq;
+                    call.last_transfer_status = Some(progress);
                 }
                 self.logs.push(
                     LogLevel::Info,
@@ -1751,6 +1902,37 @@ impl PhoneController {
         }
     }
 
+    fn reconnect_single_account(&mut self, account_id: &AccountId) -> Result<(), CoreError> {
+        let profile = self
+            .accounts
+            .iter()
+            .find(|a| &a.id == account_id)
+            .cloned()
+            .ok_or_else(|| CoreError::AccountNotFound(account_id.0.clone()))?;
+
+        if !profile.enabled {
+            return Ok(());
+        }
+        if let Some(running) = self.engines.get(&profile.id) {
+            let _ = running.engine.send_command(EngineCommand::NetworkChanged {
+                new_bind_ip: self.bind_ip,
+                new_sip_port: 0,
+            });
+            if profile.expires_secs > 0 {
+                let _ = running.engine.send_command(EngineCommand::Register);
+            }
+        } else {
+            self.failed_accounts.remove(&profile.id);
+            self.start_account_engine(&profile);
+        }
+        self.logs.push(
+            LogLevel::Info,
+            "NET",
+            format!("Triggered SIP reconnect for '{}'", profile.label),
+        );
+        Ok(())
+    }
+
     fn reconnect_all_networks(&mut self) {
         let profiles = self.accounts.clone();
         for profile in &profiles {
@@ -1861,6 +2043,96 @@ fn build_codec_list(choices: &[CodecChoice]) -> Vec<RtpCodec> {
     codecs.push(RtpCodec::cn());
     codecs.push(RtpCodec::telephone_event(101));
     codecs
+}
+
+pub(crate) fn classify_transfer_progress(
+    status_code: u16,
+    reason: &str,
+    target: Option<String>,
+) -> CallTransferProgress {
+    let target_label = target.as_deref().unwrap_or("target");
+    match status_code {
+        100 | 202 => CallTransferProgress {
+            seq: 0,
+            state: TransferProgressState::Pending,
+            status_code: Some(status_code),
+            target: target.clone(),
+            summary: format!("Transferring to {target_label}…"),
+            detail: format!("SIP {status_code} {reason}"),
+        },
+        180 | 183 => CallTransferProgress {
+            seq: 0,
+            state: TransferProgressState::Ringing,
+            status_code: Some(status_code),
+            target: target.clone(),
+            summary: format!("Target {target_label} is ringing…"),
+            detail: format!("SIP {status_code} {reason}"),
+        },
+        200..=299 => CallTransferProgress {
+            seq: 0,
+            state: TransferProgressState::Succeeded,
+            status_code: Some(status_code),
+            target: target.clone(),
+            summary: format!("Transfer to {target_label} completed"),
+            detail: format!("SIP {status_code} {reason}"),
+        },
+        404 | 410 | 484 | 604 => CallTransferProgress {
+            seq: 0,
+            state: TransferProgressState::Failed,
+            status_code: Some(status_code),
+            target: target.clone(),
+            summary: format!("Transfer failed: {target_label} not found"),
+            detail: format!("SIP {status_code} · Number does not exist"),
+        },
+        486 | 600 => CallTransferProgress {
+            seq: 0,
+            state: TransferProgressState::Failed,
+            status_code: Some(status_code),
+            target: target.clone(),
+            summary: format!("Transfer failed: {target_label} is busy"),
+            detail: format!("SIP {status_code} · Subscriber is on another call"),
+        },
+        408 => CallTransferProgress {
+            seq: 0,
+            state: TransferProgressState::Failed,
+            status_code: Some(status_code),
+            target: target.clone(),
+            summary: format!("Transfer failed: {target_label} did not answer"),
+            detail: format!("SIP {status_code} · Request timed out"),
+        },
+        480 => CallTransferProgress {
+            seq: 0,
+            state: TransferProgressState::Failed,
+            status_code: Some(status_code),
+            target: target.clone(),
+            summary: format!("Transfer failed: {target_label} unavailable"),
+            detail: format!("SIP {status_code} · Subscriber offline or unreachable"),
+        },
+        603 => CallTransferProgress {
+            seq: 0,
+            state: TransferProgressState::Failed,
+            status_code: Some(status_code),
+            target: target.clone(),
+            summary: format!("Transfer declined by {target_label}"),
+            detail: format!("SIP {status_code} · Target rejected the call"),
+        },
+        403 | 405 | 488 | 501 => CallTransferProgress {
+            seq: 0,
+            state: TransferProgressState::Failed,
+            status_code: Some(status_code),
+            target: target.clone(),
+            summary: "Transfer rejected by server".to_string(),
+            detail: format!("SIP {status_code} {reason}"),
+        },
+        _ => CallTransferProgress {
+            seq: 0,
+            state: TransferProgressState::Failed,
+            status_code: Some(status_code),
+            target,
+            summary: format!("Transfer failed ({status_code})"),
+            detail: format!("SIP {status_code} {reason}"),
+        },
+    }
 }
 
 pub(crate) fn classify_terminal_call_state(
@@ -2023,5 +2295,26 @@ mod tests {
             ),
             Some(TerminalCallState::Failed)
         );
+    }
+
+    #[test]
+    fn transfer_progress_classification_covers_pending_ringing_succeeded_and_errors() {
+        let p = classify_transfer_progress(202, "Accepted", Some("7415".to_string()));
+        assert_eq!(p.state, TransferProgressState::Pending);
+        assert!(p.summary.contains("7415"));
+
+        let r = classify_transfer_progress(180, "Ringing", Some("7415".to_string()));
+        assert_eq!(r.state, TransferProgressState::Ringing);
+
+        let ok = classify_transfer_progress(200, "OK", Some("7415".to_string()));
+        assert_eq!(ok.state, TransferProgressState::Succeeded);
+
+        let nf = classify_transfer_progress(404, "Not Found", Some("7415".to_string()));
+        assert_eq!(nf.state, TransferProgressState::Failed);
+        assert!(nf.summary.contains("not found"));
+
+        let busy = classify_transfer_progress(486, "Busy Here", Some("7415".to_string()));
+        assert_eq!(busy.state, TransferProgressState::Failed);
+        assert!(busy.summary.contains("busy"));
     }
 }

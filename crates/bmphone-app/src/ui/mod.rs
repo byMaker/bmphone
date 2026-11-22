@@ -15,7 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bmphone_core::{
     AccountId, AppStateSnapshot, CodecChoice, ContactId, DtmfMode, InstanceWakeEvent,
     LastCallOutcome, LogLevel, PhoneController, RecentsFilter, SingleInstanceHandle,
-    SipTransportKind, SrtpPolicy, ThemeDetector, ThemeMode, UiCommand, MAX_UI_SCALE, MIN_UI_SCALE,
+    SipTransportKind, SrtpPolicy, TerminalCallState, ThemeDetector, ThemeMode,
+    TransferProgressState, UiCommand, MAX_UI_SCALE, MIN_UI_SCALE,
 };
 use egui::{
     CornerRadius, CursorIcon, Frame, Id, LayerId, Margin, Order, ResizeDirection, Stroke,
@@ -23,7 +24,9 @@ use egui::{
 };
 use egui_phosphor::regular as ph;
 
-use crate::components::{bottom_nav_bar, confirm_modal, toast_banner, ConfirmModalOutcome};
+use crate::components::{
+    bottom_nav_bar, confirm_modal, floating_toast_overlay, ConfirmModalOutcome, ToastKind,
+};
 use crate::theme::{apply_gnome_yaru_theme, GnomeYaruPalette, TOKENS};
 use crate::ui::call_view::compute_post_call_duration_secs;
 use crate::visualizer::{paint_background_visualizer, VisualizerMotionState};
@@ -71,6 +74,7 @@ pub(super) struct AccountDraft {
     pub(super) dtmf_mode: DtmfMode,
     pub(super) preferred_codecs: Vec<CodecChoice>,
     pub(super) enabled: bool,
+    pub(super) do_not_disturb: bool,
 }
 
 impl Default for AccountDraft {
@@ -94,6 +98,7 @@ impl Default for AccountDraft {
             dtmf_mode: DtmfMode::Rfc4733,
             preferred_codecs: CodecChoice::default_priority(),
             enabled: true,
+            do_not_disturb: false,
         }
     }
 }
@@ -115,6 +120,15 @@ pub(super) enum PendingConfirm {
     },
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ActiveToast {
+    pub kind: ToastKind,
+    pub title: String,
+    pub detail: Option<String>,
+    pub shown_at_ms: u64,
+    pub duration_ms: u64,
+}
+
 /// Top-level `eframe::App` state for the compact frameless `bmphone` desktop window.
 pub struct BmphoneApp {
     pub(super) controller: PhoneController,
@@ -129,6 +143,7 @@ pub struct BmphoneApp {
     pub(super) dismiss_call_overlay: bool,
     pub(super) show_incall_dtmf: bool,
     pub(super) show_incall_transfer: bool,
+    pub(super) show_transfer_keypad: bool,
     pub(super) transfer_target: String,
     pub(super) search_or_uri: String,
     pub(super) dialpad_input: String,
@@ -143,13 +158,14 @@ pub struct BmphoneApp {
     pub(super) confirm_modal: Option<PendingConfirm>,
     post_call_seen_seq: u64,
     post_call_shown_at: f64,
+    transfer_seen_seq: u64,
     last_primary_view_key: u8,
     primary_fade_start: Option<f64>,
     pub(super) last_settings_section: SettingsSection,
     pub(super) settings_fade_start: Option<f64>,
     applied_ui_scale: f32,
     pending_viewport_rescale: Option<Vec2>,
-    pub(super) status_banner: Option<(String, bool)>,
+    pub(super) active_toast: Option<ActiveToast>,
     pub(super) allow_close_now: bool,
 }
 
@@ -180,6 +196,7 @@ impl BmphoneApp {
             dismiss_call_overlay: false,
             show_incall_dtmf: false,
             show_incall_transfer: false,
+            show_transfer_keypad: false,
             transfer_target: String::new(),
             search_or_uri: String::new(),
             dialpad_input: String::new(),
@@ -194,15 +211,36 @@ impl BmphoneApp {
             confirm_modal: None,
             post_call_seen_seq: 0,
             post_call_shown_at: 0.0,
+            transfer_seen_seq: 0,
             last_primary_view_key: 0,
             primary_fade_start: None,
             last_settings_section: SettingsSection::Accounts,
             settings_fade_start: None,
             applied_ui_scale: initial_scale,
             pending_viewport_rescale: None,
-            status_banner: None,
+            active_toast: None,
             allow_close_now: false,
         }
+    }
+
+    pub(super) fn push_toast(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<String>,
+        detail: Option<String>,
+    ) {
+        let duration_ms = match kind {
+            ToastKind::Error => 4200,
+            ToastKind::Warning | ToastKind::Info => 3000,
+            ToastKind::Success => 2600,
+        };
+        self.active_toast = Some(ActiveToast {
+            kind,
+            title: title.into(),
+            detail,
+            shown_at_ms: now_ms(),
+            duration_ms,
+        });
     }
 
     fn apply_or_sync_ui_scale(&mut self, ctx: &egui::Context, snap: &AppStateSnapshot) {
@@ -264,14 +302,15 @@ impl BmphoneApp {
     pub(super) fn dispatch(&mut self, cmd: UiCommand) {
         match self.controller.handle_command(cmd) {
             Ok(Some(saved_path)) => {
-                self.status_banner = Some((
-                    format!("Saved Black-Box JSON: {}", saved_path.display()),
-                    false,
-                ));
+                self.push_toast(
+                    ToastKind::Success,
+                    "Saved Black-Box JSON",
+                    Some(saved_path.display().to_string()),
+                );
             }
             Ok(None) => {}
             Err(err) => {
-                self.status_banner = Some((err.to_string(), true));
+                self.push_toast(ToastKind::Error, err.to_string(), None);
             }
         }
     }
@@ -403,32 +442,96 @@ impl eframe::App for BmphoneApp {
             });
         }
 
-        let active_outcome = if snap.active_calls.is_empty() {
-            snap.last_call_outcome
-                .as_ref()
-                .filter(|o| now_ms().saturating_sub(o.ended_at_epoch_ms) < 8_000)
-                .cloned()
-        } else {
-            None
-        };
         let mut post_call_timing: Option<(LastCallOutcome, f32, f32)> = None;
-        if let Some(outcome) = active_outcome {
-            let now_t = ctx.input(|i| i.time);
-            if outcome.seq != self.post_call_seen_seq {
+        if let Some(outcome) = snap
+            .last_call_outcome
+            .as_ref()
+            .filter(|o| now_ms().saturating_sub(o.ended_at_epoch_ms) < 8_000)
+            .cloned()
+        {
+            if snap.active_calls.is_empty() {
+                let now_t = ctx.input(|i| i.time);
+                if outcome.seq != self.post_call_seen_seq {
+                    self.post_call_seen_seq = outcome.seq;
+                    self.post_call_shown_at = now_t;
+                }
+                let elapsed = (now_t - self.post_call_shown_at).max(0.0) as f32;
+                let hold_secs = compute_post_call_duration_secs(outcome.state);
+                if elapsed >= hold_secs {
+                    self.dispatch(UiCommand::DismissLastCallOutcome);
+                } else {
+                    post_call_timing = Some((outcome, hold_secs, elapsed));
+                }
+            } else if outcome.seq != self.post_call_seen_seq {
+                // A 2nd line failed while 1st line is still active (e.g. Consult call to invalid number):
+                // surface it immediately as a top floating mini-toast!
                 self.post_call_seen_seq = outcome.seq;
-                self.post_call_shown_at = now_t;
-            }
-            let elapsed = (now_t - self.post_call_shown_at).max(0.0) as f32;
-            let hold_secs = compute_post_call_duration_secs(outcome.state);
-            if elapsed >= hold_secs {
-                self.dispatch(UiCommand::DismissLastCallOutcome);
-            } else {
-                post_call_timing = Some((outcome, hold_secs, elapsed));
+                let peer = outcome
+                    .peer_display
+                    .as_deref()
+                    .unwrap_or(&outcome.peer_target);
+                let (title, detail) = match outcome.state {
+                    TerminalCallState::Busy => (
+                        format!("Consult failed: {peer} is busy"),
+                        Some(outcome.status_code.map_or_else(
+                            || outcome.reason.clone(),
+                            |c| format!("SIP {c} · Subscriber is on another call"),
+                        )),
+                    ),
+                    TerminalCallState::NoAnswer => (
+                        format!("Consult failed: {peer} did not answer"),
+                        Some("SIP 408 · Request timed out".to_string()),
+                    ),
+                    TerminalCallState::Declined => (
+                        format!("Consult declined by {peer}"),
+                        Some("SIP 603 · Remote party rejected the call".to_string()),
+                    ),
+                    TerminalCallState::Unavailable => (
+                        format!("Consult failed: {peer} not found"),
+                        Some(outcome.status_code.map_or_else(
+                            || outcome.reason.clone(),
+                            |c| format!("SIP {c} · {}", outcome.reason),
+                        )),
+                    ),
+                    TerminalCallState::Failed => (
+                        format!("Consult call to {peer} failed"),
+                        Some(outcome.status_code.map_or_else(
+                            || outcome.reason.clone(),
+                            |c| format!("SIP {c} · {}", outcome.reason),
+                        )),
+                    ),
+                    TerminalCallState::Ended
+                    | TerminalCallState::Cancelled
+                    | TerminalCallState::Missed => (String::new(), None),
+                };
+                if !title.is_empty() {
+                    self.push_toast(ToastKind::Error, title, detail);
+                }
             }
         }
         let showing_post_call = post_call_timing.is_some();
 
-        if !snap.active_calls.is_empty() || in_audio_settings || showing_post_call {
+        // Automatically surface new in-call Transfer progress/errors as a floating top mini-toast
+        for line in &snap.active_calls {
+            if let Some(ref xfer) = line.last_transfer_status {
+                if xfer.seq > self.transfer_seen_seq {
+                    self.transfer_seen_seq = xfer.seq;
+                    let kind = match xfer.state {
+                        TransferProgressState::Pending => ToastKind::Warning,
+                        TransferProgressState::Ringing => ToastKind::Info,
+                        TransferProgressState::Succeeded => ToastKind::Success,
+                        TransferProgressState::Failed => ToastKind::Error,
+                    };
+                    self.push_toast(kind, xfer.summary.clone(), Some(xfer.detail.clone()));
+                }
+            }
+        }
+
+        if !snap.active_calls.is_empty()
+            || in_audio_settings
+            || showing_post_call
+            || self.active_toast.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
@@ -545,15 +648,6 @@ impl eframe::App for BmphoneApp {
                 let view_alpha = compute_section_fade(ctx, &mut self.primary_fade_start);
                 ui.set_opacity(view_alpha);
 
-                let mut clear_banner = false;
-                if let Some((msg, is_err)) = &self.status_banner {
-                    clear_banner = toast_banner(ui, &pal, msg, *is_err);
-                    ui.add_space(TOKENS.section_gap);
-                }
-                if clear_banner {
-                    self.status_banner = None;
-                }
-
                 if in_call_screen {
                     self.render_call_view(ui, ctx, &snap);
                 } else if let Some((outcome, hold_secs, elapsed)) = post_call_timing {
@@ -561,12 +655,35 @@ impl eframe::App for BmphoneApp {
                 } else {
                     match self.tab {
                         PrimaryTab::Contacts => self.render_contacts_tab(ui, &snap),
-                        PrimaryTab::Dialpad => self.render_dialpad_tab(ui),
+                        PrimaryTab::Dialpad => self.render_dialpad_tab(ui, &snap),
                         PrimaryTab::Recents => self.render_recents_tab(ui, &snap),
                         PrimaryTab::Settings => self.render_settings_tab(ui, ctx, &snap),
                     }
                 }
             });
+
+        // Floating web-app style mini toast overlay at the top of the window
+        if let Some(toast) = self.active_toast.clone() {
+            let elapsed_ms = now_ms().saturating_sub(toast.shown_at_ms);
+            if elapsed_ms >= toast.duration_ms {
+                self.active_toast = None;
+            } else {
+                let enter_t = (elapsed_ms as f32 / 140.0).clamp(0.0, 1.0);
+                let rem_ms = toast.duration_ms.saturating_sub(elapsed_ms);
+                let exit_t = (rem_ms as f32 / 260.0).clamp(0.0, 1.0);
+                let alpha = enter_t.min(exit_t);
+                if floating_toast_overlay(
+                    ctx,
+                    &pal,
+                    toast.kind,
+                    &toast.title,
+                    toast.detail.as_deref(),
+                    alpha,
+                ) {
+                    self.active_toast = None;
+                }
+            }
+        }
 
         ctx.layer_painter(LayerId::new(
             Order::Foreground,

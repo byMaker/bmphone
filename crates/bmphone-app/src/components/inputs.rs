@@ -242,7 +242,7 @@ pub fn styled_input_with(
         outer_rect,
         CornerRadius::same(box_radius),
         pal.bg_input,
-        Stroke::new(1.0 + 0.5 * focus_t, border_col),
+        Stroke::new(1.0_f32, border_col),
         StrokeKind::Inside,
     );
 

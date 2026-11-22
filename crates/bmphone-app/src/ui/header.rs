@@ -37,17 +37,25 @@ impl BmphoneApp {
                     .or_else(|| snap.accounts.first());
 
                 if let Some(acc) = default_acc {
-                    let c = match acc.status {
-                        AccountRegistrationStatus::Registered { .. } => pal.green_online,
-                        AccountRegistrationStatus::Registering
-                        | AccountRegistrationStatus::Unregistering => pal.amber_warn,
-                        AccountRegistrationStatus::Failed { .. } => pal.red_danger,
-                        AccountRegistrationStatus::Disabled => pal.fg_muted,
+                    let c = if acc.profile.do_not_disturb {
+                        pal.red_danger
+                    } else {
+                        match acc.status {
+                            AccountRegistrationStatus::Registered { .. } => pal.green_online,
+                            AccountRegistrationStatus::Registering
+                            | AccountRegistrationStatus::Unregistering => pal.amber_warn,
+                            AccountRegistrationStatus::Failed { .. } => pal.red_danger,
+                            AccountRegistrationStatus::Disabled => pal.fg_muted,
+                        }
                     };
-                    let txt = format!(
-                        "{} · {} online",
-                        acc.profile.label, snap.online_account_count
-                    );
+                    let txt = if acc.profile.do_not_disturb {
+                        format!("{} · DND", acc.profile.label)
+                    } else {
+                        format!(
+                            "{} · {} online",
+                            acc.profile.label, snap.online_account_count
+                        )
+                    };
                     (c, txt)
                 } else {
                     (pal.fg_muted, "No Active Line".to_string())
@@ -187,69 +195,107 @@ impl BmphoneApp {
                                 }
                                 let multi_accounts = snap.accounts.len() > 1;
                                 for acc in &snap.accounts {
-                                    let status_color = match acc.status {
-                                        AccountRegistrationStatus::Registered { .. } => {
-                                            pal.green_online
+                                    let dnd_on = acc.profile.do_not_disturb
+                                        || snap.preferences.do_not_disturb;
+                                    let status_color = if dnd_on {
+                                        pal.red_danger
+                                    } else {
+                                        match acc.status {
+                                            AccountRegistrationStatus::Registered { .. } => {
+                                                pal.green_online
+                                            }
+                                            AccountRegistrationStatus::Registering
+                                            | AccountRegistrationStatus::Unregistering => {
+                                                pal.amber_warn
+                                            }
+                                            AccountRegistrationStatus::Failed { .. } => {
+                                                pal.red_danger
+                                            }
+                                            AccountRegistrationStatus::Disabled => pal.fg_muted,
                                         }
-                                        AccountRegistrationStatus::Registering
-                                        | AccountRegistrationStatus::Unregistering => {
-                                            pal.amber_warn
-                                        }
-                                        AccountRegistrationStatus::Failed { .. } => pal.red_danger,
-                                        AccountRegistrationStatus::Disabled => pal.fg_muted,
                                     };
                                     let can_switch = multi_accounts && !acc.is_default_outbound;
+                                    let state_str = if dnd_on {
+                                        "DND"
+                                    } else {
+                                        acc.status.short_label()
+                                    };
                                     let label = format!(
                                         "{} ({}) · {}",
-                                        acc.profile.label,
-                                        acc.profile.username,
-                                        acc.status.short_label()
+                                        acc.profile.label, acc.profile.username, state_str
                                     );
-                                    let resp = dropdown_account_row(
-                                        ui,
-                                        ctx,
-                                        &pal,
-                                        status_color,
-                                        label,
-                                        multi_accounts && acc.is_default_outbound,
-                                        can_switch,
-                                    );
-                                    if can_switch && resp.clicked() {
+                                    let mut select_clicked = false;
+                                    let mut toggle_dnd = false;
+                                    let mut reconnect_clicked = false;
+
+                                    ui.horizontal(|ui| {
+                                        let label_w = (ui.available_width() - 68.0).max(90.0);
+                                        let resp = dropdown_account_row(
+                                            ui,
+                                            ctx,
+                                            &pal,
+                                            label_w,
+                                            status_color,
+                                            label,
+                                            multi_accounts && acc.is_default_outbound,
+                                            can_switch,
+                                        );
+                                        if can_switch && resp.clicked() {
+                                            select_clicked = true;
+                                        }
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                if outline_icon_button(
+                                                    ui,
+                                                    &pal,
+                                                    ph::ARROWS_CLOCKWISE,
+                                                    28.0,
+                                                    false,
+                                                    false,
+                                                )
+                                                .on_hover_text("Reconnect this SIP line")
+                                                .clicked()
+                                                {
+                                                    reconnect_clicked = true;
+                                                }
+                                                if outline_icon_button(
+                                                    ui,
+                                                    &pal,
+                                                    ph::BELL_SLASH,
+                                                    28.0,
+                                                    dnd_on,
+                                                    dnd_on,
+                                                )
+                                                .on_hover_text("Do Not Disturb for this line")
+                                                .clicked()
+                                                {
+                                                    toggle_dnd = true;
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    if select_clicked {
                                         self.dispatch(UiCommand::SetDefaultOutboundAccount {
                                             account_id: Some(acc.profile.id.clone()),
                                         });
                                         self.header_menu_open = false;
+                                    } else if toggle_dnd {
+                                        self.dispatch(UiCommand::SetAccountDnd {
+                                            account_id: acc.profile.id.clone(),
+                                            enabled: !dnd_on,
+                                        });
+                                    } else if reconnect_clicked {
+                                        self.dispatch(UiCommand::ReconnectAccount {
+                                            account_id: acc.profile.id.clone(),
+                                        });
                                     }
                                 }
                             });
 
                         ui.separator();
-                        ui.horizontal(|ui| {
-                            let mut dnd = snap.preferences.do_not_disturb;
-                            if ui.checkbox(&mut dnd, "Do Not Disturb").changed() {
-                                self.dispatch(UiCommand::SetDoNotDisturb { enabled: dnd });
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if outline_icon_button(
-                                    ui,
-                                    &pal,
-                                    ph::ARROWS_CLOCKWISE,
-                                    30.0,
-                                    false,
-                                    false,
-                                )
-                                .on_hover_text(
-                                    "Rebind SIP transport sockets and re-REGISTER enabled accounts",
-                                )
-                                .clicked()
-                                {
-                                    self.header_menu_open = false;
-                                    self.dispatch(UiCommand::ReconnectNetwork);
-                                }
-                            });
-                        });
-
-                        ui.add_space(4.0);
                         if outline_pill_button(
                             ui,
                             &pal,

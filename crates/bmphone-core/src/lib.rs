@@ -32,6 +32,7 @@ pub use controller::{ControllerDeps, PhoneController};
 pub use error::CoreError;
 pub use state::{
     AccountRegistrationStatus, AccountRuntimeSummary, ActiveCallLine, AppStateSnapshot,
-    CallLinePhase, LastCallOutcome, TerminalCallState, UiCommand,
+    CallLinePhase, CallTransferProgress, LastCallOutcome, TerminalCallState, TransferProgressState,
+    UiCommand,
 };
 pub use uri_util::{extract_peer_identity, resolve_dial_target_uri};

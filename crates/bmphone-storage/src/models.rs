@@ -163,6 +163,8 @@ pub struct AccountProfile {
     pub preferred_codecs: Vec<CodecChoice>,
     #[serde(default)]
     pub dtmf_mode: DtmfMode,
+    #[serde(default)]
+    pub do_not_disturb: bool,
 }
 
 impl AccountProfile {
@@ -192,6 +194,7 @@ impl AccountProfile {
             expires_secs: 300,
             preferred_codecs: CodecChoice::default_priority(),
             dtmf_mode: DtmfMode::Rfc4733,
+            do_not_disturb: false,
         }
     }
 

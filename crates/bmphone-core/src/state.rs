@@ -94,7 +94,31 @@ pub struct ActiveCallLine {
     pub srtp_active: bool,
     pub has_audio_focus: bool,
     pub dtmf_history: String,
-    pub last_transfer_status: Option<String>,
+    pub last_transfer_status: Option<CallTransferProgress>,
+}
+
+/// Semantic transfer progress state (`REFER` / `NOTIFY` SIPfrag lifecycle) for clear in-call UI feedback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferProgressState {
+    /// `REFER` sent or `100 Trying` / `202 Accepted` received.
+    Pending,
+    /// `180 Ringing` / `183 Session Progress` received via `NOTIFY`.
+    Ringing,
+    /// `200 OK` received — transfer completed.
+    Succeeded,
+    /// `4xx` / `5xx` / `6xx` error received — transfer failed.
+    Failed,
+}
+
+/// Structured snapshot of the most recent blind or attended transfer attempt on a call line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallTransferProgress {
+    pub seq: u64,
+    pub state: TransferProgressState,
+    pub status_code: Option<u16>,
+    pub target: Option<String>,
+    pub summary: String,
+    pub detail: String,
 }
 
 /// Semantic terminal classification of a recently finished call for post-call UI activity screens.
@@ -243,6 +267,13 @@ pub enum UiCommand {
     },
     SetDoNotDisturb {
         enabled: bool,
+    },
+    SetAccountDnd {
+        account_id: AccountId,
+        enabled: bool,
+    },
+    ReconnectAccount {
+        account_id: AccountId,
     },
     SetLogFilterLevel {
         level: LogLevel,

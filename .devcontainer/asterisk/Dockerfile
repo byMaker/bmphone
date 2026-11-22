@@ -1,6 +1,6 @@
 FROM alpine:3.20
 
-RUN apk add --no-cache asterisk asterisk-srtp openssl \
+RUN apk add --no-cache asterisk asterisk-srtp asterisk-sounds-en asterisk-sounds-moh openssl \
     && mkdir -p /etc/asterisk/keys \
     && openssl req -x509 -newkey rsa:2048 -nodes \
        -keyout /etc/asterisk/keys/asterisk.key \
@@ -11,7 +11,7 @@ RUN apk add --no-cache asterisk asterisk-srtp openssl \
     && chown -R asterisk:asterisk /etc/asterisk/keys \
     && chmod 600 /etc/asterisk/keys/asterisk.key
 
-COPY modules.conf pjsip.conf extensions.conf rtp.conf logger.conf /etc/asterisk/
+COPY modules.conf pjsip.conf extensions.conf musiconhold.conf rtp.conf logger.conf /etc/asterisk/
 
 EXPOSE 5060/udp 5060/tcp 5061/tcp 10000-10020/udp
 
