@@ -336,17 +336,16 @@ mod tests {
         let mut prefs = store.load_preferences().unwrap();
         assert!((prefs.ui_scale - 1.0).abs() < 1e-4);
         prefs.ui_scale = 1.25;
-        prefs.audio.visualizer.style = VisualizerStyle::MirrorHorizon;
+        prefs.audio.visualizer.style = VisualizerStyle::CenterWings;
         store.save_preferences(&prefs).unwrap();
         let reloaded = store.load_preferences().unwrap();
         assert_eq!(
             reloaded.audio.visualizer.style,
-            VisualizerStyle::MirrorHorizon
+            VisualizerStyle::CenterWings
         );
         assert!((reloaded.ui_scale - 1.25).abs() < 1e-4);
-        let legacy_fallback: VisualizerStyle =
-            serde_json::from_str("\"silk_particle_flow\"").unwrap();
-        assert_eq!(legacy_fallback, VisualizerStyle::DotMatrixWave);
+        let legacy_fallback: VisualizerStyle = serde_json::from_str("\"dot_matrix_wave\"").unwrap();
+        assert_eq!(legacy_fallback, VisualizerStyle::SpectrumBars);
         let legacy_prefs: crate::models::AppPreferences = serde_json::from_str(
             r#"{"default_outbound_account":null,"close_to_tray":true,"do_not_disturb":false,"audio":{"input_device":null,"output_device":null,"ringtone_id":"yaru_soft_pulse","aec3_enabled":false,"mic_gain_db":6.0,"visualizer":{"enabled":true,"style":"dot_matrix_wave","sensitivity":1.0}}}"#,
         )

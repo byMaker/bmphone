@@ -12,6 +12,7 @@ pub mod uri_util;
 pub use bmphone_audio::{
     find_ringtone_preset, AlertToneMode, AudioDeviceList, AudioEngineSettings, AudioRuntime,
     MicTestPhase, RingtonePreset, SingleFocusAudioHub, VoiceVisSnapshot, RINGTONE_PRESETS,
+    VIS_SPECTRUM_BANDS,
 };
 pub use bmphone_platform::{
     acquire_or_forward_single_instance, format_call_timestamp_compact, format_call_timestamp_full,

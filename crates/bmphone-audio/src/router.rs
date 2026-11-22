@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use bmsip_engine::{AudioPort, PCM_FRAME_SAMPLES_48KHZ_20MS, PCM_FRAME_SAMPLES_8KHZ_20MS};
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::telemetry::{compute_frame_vis_metrics, SharedVoiceTelemetry, VoiceVisSnapshot};
+use crate::telemetry::{
+    compute_frame_vis_metrics, SharedVoiceTelemetry, VoiceVisSnapshot, VIS_SPECTRUM_BANDS,
+};
 use crate::CANONICAL_SAMPLE_RATE_HZ;
 
 /// Capacity of the lock-free `48 kHz` SPSC ring buffers (`160 ms` = `8 x 20 ms` frames).
@@ -187,7 +189,7 @@ impl SingleFocusAudioHub {
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Release);
         if muted {
-            self.telemetry.update_tx(0.0, [0.0; 3]);
+            self.telemetry.update_tx(0.0, [0.0; VIS_SPECTRUM_BANDS]);
         }
     }
 
@@ -200,7 +202,7 @@ impl SingleFocusAudioHub {
     }
 
     /// Publishes live `Settings -> Audio` microphone telemetry only when no active call holds focus.
-    pub fn update_monitor_tx(&self, rms: f32, bands: [f32; 3]) {
+    pub fn update_monitor_tx(&self, rms: f32, bands: [f32; VIS_SPECTRUM_BANDS]) {
         if self.focused_slot_id.load(Ordering::Acquire) == 0 {
             self.telemetry.update_tx(rms, bands);
         }
@@ -282,7 +284,7 @@ impl AudioPort for EngineAudioBridge {
 
         if self.hub.is_muted() {
             frame.fill(0);
-            self.hub.telemetry.update_tx(0.0, [0.0; 3]);
+            self.hub.telemetry.update_tx(0.0, [0.0; VIS_SPECTRUM_BANDS]);
             return frame;
         }
         let (rms, bands) = compute_frame_vis_metrics(&frame);

@@ -34,9 +34,9 @@ When hardware `cpal` streams are active (`AudioRuntime`, introduced in `v0.3.0`)
 
 ---
 
-## 4. 3-Band Spectral Telemetry & 60-FPS Pure-Dot Visualizers
+## 4. 16-Band Logarithmic Spectral Telemetry & Opposing Dot-Matrix Visualizers
 
 `SharedVoiceTelemetry` publishes normalized fixed-point (`Q10000`) atomics every `20 ms` (or `10 ms` while monitoring the live headset microphone in `Settings -> Audio`):
 
-- **3-Band `48 000 Hz` Filterbank & Logarithmic `dBFS` Scaling (`compute_frame_vis_metrics`):** Two-pole cascaded split filters separate energy across `low < 450 Hz` (vocal fundamental), `mid 450..2 800 Hz` (formant core), and `high > 2 800 Hz` (air/sibilants) for both `tx_bands[3]` and `rx_bands[3]`, mapped logarithmically over perceptual `dBFS` ranges (`-51..-8 dBFS` overall RMS, `-53..-10 dBFS` low/mid, `-55..-12 dBFS` high) with a soft quadratic noise-floor knee across the bottom `0..15%` so normal `0 dB` headset levels drive smooth visual articulation without noise-floor jitter.
-- **Bidirectional Packet Pulses & 2-Stage Smooth Background Rendering:** `tx_frame_seq` (`rms > 0.05`) and `rx_frame_seq` advance on active speech frames, driving a 2-stage cascaded envelope filter (`65 ms` attack / `190 ms` release -> `55 ms` glide), $C^1$ sine-squared bell-curve wavefronts, and continuous fractional dot opacity across the 2 full-body ambient background visualizers (`Dot Matrix`, `Mirror Horizon`) at `60 FPS`.
+- **16-Band `48 000 Hz` Resonator Filterbank (`compute_frame_vis_metrics`, `VIS_SPECTRUM_BANDS = 16`):** Precomputed RBJ constant-0dB-peak bandpass biquad resonators (`Q = 2.5`) tile `100 Hz .. 14 000 Hz` logarithmically across both `tx_bands[16]` and `rx_bands[16]`, with spectral-tilt compensation and perceptual `dBFS` mapping (`band_rms_to_perceptual`) so multi-band conversational speech and fullband test tones articulate cleanly without noise-floor jitter or saturation.
+- **Full-Canvas Wave Dot Fabric & Opposing Spectrum Modes (`Spectrum Bars`, `Center Wings`):** `bmphone-app::visualizer` renders an edge-to-edge undulating micro-dot cloth (`70%` global grid opacity) with two-stage envelope smoothing (`24 ms` attack / `150 ms` release -> `20 ms` glide), always-visible left/right baseline markers, and gap-free inward coral-red (`TX`) and blue (`RX`) horizontal dot-bars selectable between bottom-to-top logarithmic `Spectrum Bars` and center-out vocal `Center Wings`.

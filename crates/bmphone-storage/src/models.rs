@@ -349,15 +349,15 @@ impl CallHistoryEntry {
     }
 }
 
-/// User-selectable pure-dot background voice visualizer styles.
+/// User-selectable opposing dot-matrix spectrum visualizer layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VisualizerStyle {
-    /// Structured uniform micro-dot grid with counter-propagating size/color waves.
+    /// Bottom-to-top logarithmic frequency bars (`100 Hz -> 14 kHz`) meeting across a wave dot fabric.
     #[default]
-    DotMatrixWave,
-    /// Minimalist stacked dot columns rippling along a central horizon.
-    MirrorHorizon,
+    SpectrumBars,
+    /// Center-out vocal core (`370..2000 Hz` in middle, bass downward, treble upward) across a wave dot fabric.
+    CenterWings,
 }
 
 impl<'de> serde::Deserialize<'de> for VisualizerStyle {
@@ -367,34 +367,34 @@ impl<'de> serde::Deserialize<'de> for VisualizerStyle {
     {
         let raw = String::deserialize(deserializer)?;
         Ok(match raw.as_str() {
-            "mirror_horizon" => Self::MirrorHorizon,
-            // Fallback cleanly for legacy removed styles (`silk_particle_flow`, `cloud_transfer`).
-            _ => Self::DotMatrixWave,
+            "center_wings" | "mirror_horizon" => Self::CenterWings,
+            // Default & fallback for `spectrum_bars` and legacy removed styles.
+            _ => Self::SpectrumBars,
         })
     }
 }
 
 impl VisualizerStyle {
-    pub const ALL: [Self; 2] = [Self::DotMatrixWave, Self::MirrorHorizon];
+    pub const ALL: [Self; 2] = [Self::SpectrumBars, Self::CenterWings];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::DotMatrixWave => "Dot Matrix",
-            Self::MirrorHorizon => "Mirror Horizon",
+            Self::SpectrumBars => "Spectrum Bars",
+            Self::CenterWings => "Center Wings",
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
-            Self::DotMatrixWave => "Dots",
-            Self::MirrorHorizon => "Mirror",
+            Self::SpectrumBars => "Spectrum",
+            Self::CenterWings => "Wings",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
-            Self::DotMatrixWave => Self::MirrorHorizon,
-            Self::MirrorHorizon => Self::DotMatrixWave,
+            Self::SpectrumBars => Self::CenterWings,
+            Self::CenterWings => Self::SpectrumBars,
         }
     }
 }
@@ -404,15 +404,20 @@ impl VisualizerStyle {
 pub struct VisualizerConfig {
     pub enabled: bool,
     pub style: VisualizerStyle,
-    /// Motion & amplitude sensitivity multiplier (`0.25..=2.5`, default `1.0`).
+    /// Legacy sensitivity multiplier retained for `preferences.json` compatibility.
+    #[serde(default = "default_vis_sensitivity")]
     pub sensitivity: f32,
+}
+
+fn default_vis_sensitivity() -> f32 {
+    1.0
 }
 
 impl Default for VisualizerConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            style: VisualizerStyle::DotMatrixWave,
+            style: VisualizerStyle::SpectrumBars,
             sensitivity: 1.0,
         }
     }

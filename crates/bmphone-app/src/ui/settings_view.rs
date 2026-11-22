@@ -779,11 +779,7 @@ impl BmphoneApp {
 
                 ui.add_space(TOKENS.section_gap);
                 card_frame(&pal).show(ui, |ui| {
-                    section_header(ui, &pal, "Voice Visualizer", TOKENS.font_body, |ui| {
-                        changed |= ui
-                            .checkbox(&mut prefs.audio.visualizer.enabled, "Enabled")
-                            .changed();
-                    });
+                    section_header(ui, &pal, "Voice Visualizer", TOKENS.font_body, |_ui| {});
 
                     ui.columns(2, |cols| {
                         for (i, &style) in VisualizerStyle::ALL.iter().enumerate() {
@@ -797,27 +793,11 @@ impl BmphoneApp {
                             )
                             .clicked()
                             {
+                                prefs.audio.visualizer.enabled = true;
                                 prefs.audio.visualizer.style = style;
                                 changed = true;
                             }
                         }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Sensitivity")
-                                .size(TOKENS.font_sub)
-                                .color(pal.fg_muted),
-                        );
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut prefs.audio.visualizer.sensitivity,
-                                    0.25..=2.5,
-                                )
-                                .show_value(true),
-                            )
-                            .changed();
                     });
                 });
 

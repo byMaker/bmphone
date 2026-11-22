@@ -5,6 +5,12 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.4] - 2026-11-22
+
+### Changed
+- `bmphone-audio::telemetry`: upgraded `SharedVoiceTelemetry` and `compute_frame_vis_metrics` from 3 split bands to a 16-band logarithmic `48 kHz` RBJ biquad resonator filterbank (`100 Hz .. 14 000 Hz`, `Q = 2.5`, `VIS_SPECTRUM_BANDS = 16`) with spectral-tilt compensation and perceptual narrowband scaling.
+- `bmphone-storage` & `bmphone-app`: replaced the previous call visualizers with a full-canvas undulating dot fabric (`70%` grid opacity) and gap-free opposing coral-red (`TX`) / blue (`RX`) horizontal dot-matrix spectrum bars with always-visible edge markers in two selectable modes (`Spectrum Bars` and `Center Wings`), simplifying `Settings -> Audio -> Voice Visualizer` to a 2-mode toggle with backwards-compatible `preferences.json` deserialization.
+
 ## [0.6.3] - 2026-11-22
 
 ### Added

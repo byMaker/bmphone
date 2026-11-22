@@ -21,7 +21,9 @@ pub use router::{
     AudioFocusTarget, EngineAudioBridge, RealtimeAudioEndpoints, SingleFocusAudioHub,
     SPSC_RING_CAPACITY_SAMPLES,
 };
-pub use telemetry::{compute_frame_vis_metrics, SharedVoiceTelemetry, VoiceVisSnapshot};
+pub use telemetry::{
+    compute_frame_vis_metrics, SharedVoiceTelemetry, VoiceVisSnapshot, VIS_SPECTRUM_BANDS,
+};
 pub use tones::{find_ringtone_preset, RingtonePreset, RINGTONE_PRESETS};
 
 /// Canonical internal voice processing sample rate (`48 000 Hz`).

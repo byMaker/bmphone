@@ -626,7 +626,7 @@ impl eframe::App for BmphoneApp {
             .show(ctx, |ui| {
                 let in_call_screen = !snap.active_calls.is_empty() && !self.dismiss_call_overlay;
                 if in_call_screen {
-                    let bg_rect = ui.max_rect();
+                    let bg_rect = ui.clip_rect();
                     let t = ctx.input(|i| i.time);
                     paint_background_visualizer(
                         &ui.painter_at(bg_rect),
