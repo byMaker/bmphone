@@ -201,6 +201,28 @@ impl SingleFocusAudioHub {
         self.telemetry.snapshot()
     }
 
+    /// Publishes an outbound (`TX`) DTMF keypress impulse onto the visualizer telemetry when `account_id` holds focus.
+    pub fn record_tx_dtmf(&self, account_id: &str, digit: char) {
+        let slot_id = {
+            let guard = self.account_slots.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(account_id).copied().unwrap_or(0)
+        };
+        if self.is_slot_focused(slot_id) || self.focused_slot_id.load(Ordering::Acquire) == 0 {
+            self.telemetry.record_tx_dtmf(digit);
+        }
+    }
+
+    /// Publishes an inbound (`RX`) DTMF impulse onto the visualizer telemetry when `account_id` holds focus.
+    pub fn record_rx_dtmf(&self, account_id: &str, digit: char) {
+        let slot_id = {
+            let guard = self.account_slots.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(account_id).copied().unwrap_or(0)
+        };
+        if self.is_slot_focused(slot_id) {
+            self.telemetry.record_rx_dtmf(digit);
+        }
+    }
+
     /// Publishes live `Settings -> Audio` microphone telemetry only when no active call holds focus.
     pub fn update_monitor_tx(&self, rms: f32, bands: [f32; VIS_SPECTRUM_BANDS]) {
         if self.focused_slot_id.load(Ordering::Acquire) == 0 {

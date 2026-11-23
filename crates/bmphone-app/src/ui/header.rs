@@ -2,7 +2,7 @@
 //! INVARIANTS: `#![forbid(unsafe_code)]`; uses standardized `status_dropdown_pill`, `dropdown_account_row`, and `circle_icon_button` components; single-profile rows are non-clickable.
 //! SAFETY_AND_RT: Pure immediate-mode UI rendering; dispatches typed `UiCommand` intents.
 
-use bmphone_core::{AccountRegistrationStatus, AppStateSnapshot, UiCommand};
+use bmphone_core::{truncate_with_dots, AccountRegistrationStatus, AppStateSnapshot, UiCommand};
 use egui::{
     Align, Color32, Context, CornerRadius, Frame, Id, Layout, Margin, Order, RichText, ScrollArea,
     Sense, Shadow, Stroke, Ui, Vec2,
@@ -48,13 +48,11 @@ impl BmphoneApp {
                             AccountRegistrationStatus::Disabled => pal.fg_muted,
                         }
                     };
+                    let short_lbl = truncate_with_dots(&acc.profile.label, 18);
                     let txt = if acc.profile.do_not_disturb {
-                        format!("{} · DND", acc.profile.label)
+                        format!("{short_lbl} · DND")
                     } else {
-                        format!(
-                            "{} · {} online",
-                            acc.profile.label, snap.online_account_count
-                        )
+                        format!("{short_lbl} · {} online", snap.online_account_count)
                     };
                     (c, txt)
                 } else {
@@ -64,7 +62,7 @@ impl BmphoneApp {
 
             let show_return_call = !snap.active_calls.is_empty() && self.dismiss_call_overlay;
             let right_reserve = if show_return_call { 206.0 } else { 120.0 };
-            let max_pill_w = (ui.available_width() - right_reserve - 16.0).max(120.0);
+            let max_pill_w = (ui.available_width() - right_reserve - 20.0).clamp(120.0, 224.0);
             let (raw_rect, pill_resp) = status_dropdown_pill(
                 ui,
                 ctx,
@@ -100,10 +98,10 @@ impl BmphoneApp {
                 if circle_icon_button(ui, &pal, TOKENS.header_btn_size, false, |p, c, col| {
                     paint_close_x(p, c, 13.5, col);
                 })
-                .on_hover_text(if snap.preferences.close_to_tray && snap.tray_available {
-                    "Hide to tray"
+                .on_hover_text(if snap.preferences.close_to_tray {
+                    "Hide to background"
                 } else {
-                    "Close"
+                    "Quit bmphone"
                 })
                 .clicked()
                 {
@@ -220,10 +218,11 @@ impl BmphoneApp {
                                     } else {
                                         acc.status.short_label()
                                     };
-                                    let label = format!(
-                                        "{} ({}) · {}",
-                                        acc.profile.label, acc.profile.username, state_str
+                                    let detail = format!(
+                                        "({}) · {state_str}",
+                                        truncate_with_dots(&acc.profile.username, 16)
                                     );
+                                    let is_active = acc.is_default_outbound && acc.profile.enabled;
                                     let mut select_clicked = false;
                                     let mut toggle_dnd = false;
                                     let mut reconnect_clicked = false;
@@ -236,8 +235,9 @@ impl BmphoneApp {
                                             &pal,
                                             label_w,
                                             status_color,
-                                            label,
-                                            multi_accounts && acc.is_default_outbound,
+                                            &acc.profile.label,
+                                            &detail,
+                                            is_active,
                                             can_switch,
                                         );
                                         if can_switch && resp.clicked() {

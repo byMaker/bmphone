@@ -19,7 +19,7 @@ use bmphone_platform::{
 use bmphone_storage::{
     AccountId, AccountProfile, AppPreferences, CallDirectionRecord, CallHistoryEntry,
     CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, DtmfMode, SipTransportKind,
-    SrtpPolicy, StorageManager,
+    SrtpPolicy, StorageManager, MAX_SIP_ACCOUNTS,
 };
 use bmsip_core::dialog::{RegistrationState, UaConfig};
 use bmsip_core::sdp::{RtpCodec, SrtpMode};
@@ -73,6 +73,7 @@ struct TrackedCall {
     srtp_active: bool,
     locally_declined: bool,
     locally_cancelled: bool,
+    locally_hung_up: bool,
     tx_dtmf: String,
     rx_dtmf: String,
     last_transfer_status: Option<CallTransferProgress>,
@@ -279,8 +280,18 @@ impl PhoneController {
 
     fn dispatch_command(&mut self, command: UiCommand) -> Result<Option<PathBuf>, CoreError> {
         match command {
-            UiCommand::UpsertAccount { profile, password } => {
+            UiCommand::UpsertAccount {
+                mut profile,
+                password,
+            } => {
+                profile.clamp_field_lengths();
                 profile.validate()?;
+                let is_existing = self.accounts.iter().any(|a| a.id == profile.id);
+                if !is_existing && self.accounts.len() >= MAX_SIP_ACCOUNTS {
+                    return Err(CoreError::Validation(format!(
+                        "Maximum of {MAX_SIP_ACCOUNTS} SIP accounts reached"
+                    )));
+                }
                 if let Some(secret) = password {
                     self.logs.register_secret_token(secret.expose_secret());
                     self.credentials
@@ -475,7 +486,9 @@ impl PhoneController {
                     .iter_mut()
                     .find(|c| c.account_id == account_id && c.call_id == call_id)
                 {
-                    if call.connected_at_epoch_ms.is_none() {
+                    if call.connected_at_epoch_ms.is_some() {
+                        call.locally_hung_up = true;
+                    } else {
                         match call.direction {
                             CallDirectionRecord::Inbound => {
                                 call.locally_declined = true;
@@ -627,6 +640,7 @@ impl PhoneController {
                     }
                 }
                 let ch = parsed.to_char();
+                self.audio_hub.record_tx_dtmf(account_id.as_str(), ch);
                 if let Some(rt) = &self.audio_runtime {
                     rt.play_dtmf_tone(ch);
                 }
@@ -896,6 +910,12 @@ impl PhoneController {
                 }
                 Ok(None)
             }
+            UiCommand::StopAudioPreview => {
+                if let Some(rt) = &self.audio_runtime {
+                    rt.stop_tone_preview();
+                }
+                Ok(None)
+            }
             UiCommand::SetAudioMonitorActive { active } => {
                 if let Some(rt) = &self.audio_runtime {
                     rt.set_monitor_active(active);
@@ -981,18 +1001,26 @@ impl PhoneController {
             })
             .collect();
 
-        let (audio_devices, mic_vu_level, mic_test_phase, aec_delay_ms, aec_erle_db) =
+        let (audio_devices, mic_vu_level, mic_test_phase, tone_playing, aec_delay_ms, aec_erle_db) =
             if let Some(rt) = &self.audio_runtime {
                 let metrics = rt.aec_metrics();
                 (
                     rt.devices(),
                     rt.mic_vu_level(),
                     rt.mic_test_phase(),
+                    rt.is_tone_playing(),
                     metrics.delay_ms,
                     (metrics.erle_db_x10 as f32) / 10.0,
                 )
             } else {
-                (AudioDeviceList::default(), 0.0, MicTestPhase::Idle, 0, 0.0)
+                (
+                    AudioDeviceList::default(),
+                    0.0,
+                    MicTestPhase::Idle,
+                    false,
+                    0,
+                    0.0,
+                )
             };
 
         let last_black_box_call = self
@@ -1021,6 +1049,7 @@ impl PhoneController {
             audio_devices,
             mic_vu_level,
             mic_test_phase,
+            tone_playing,
             aec_delay_ms,
             aec_erle_db,
             logs: self.logs.snapshot(self.log_filter_level),
@@ -1326,6 +1355,7 @@ impl PhoneController {
                     srtp_active: srtp_configured,
                     locally_declined: false,
                     locally_cancelled: false,
+                    locally_hung_up: false,
                     tx_dtmf: String::new(),
                     rx_dtmf: String::new(),
                     last_transfer_status: None,
@@ -1351,6 +1381,11 @@ impl PhoneController {
                             call_id: call_id.clone(),
                         });
                     }
+                    let auto_reject_reason = if self.calls.len() >= 2 {
+                        "Busy (2 lines active)"
+                    } else {
+                        "Declined (DND)"
+                    };
                     let entry = CallHistoryEntry {
                         id: format!("rec-{}", self.next_unique_token()),
                         account_id: account_id.clone(),
@@ -1359,6 +1394,7 @@ impl PhoneController {
                         peer_target: peer_target.clone(),
                         direction: CallDirectionRecord::Inbound,
                         outcome: CallOutcomeRecord::Declined,
+                        end_reason: Some(auto_reject_reason.to_string()),
                         started_at_epoch_ms: now_ms,
                         duration_secs: 0,
                         negotiated_codec: None,
@@ -1423,6 +1459,7 @@ impl PhoneController {
                     srtp_active: srtp_configured,
                     locally_declined: false,
                     locally_cancelled: false,
+                    locally_hung_up: false,
                     tx_dtmf: String::new(),
                     rx_dtmf: String::new(),
                     last_transfer_status: None,
@@ -1610,6 +1647,16 @@ impl PhoneController {
                         self.grant_audio_focus(&rem_acc, &rem_cid);
                     }
 
+                    let end_reason = describe_call_end_reason(
+                        was_connected,
+                        finished.direction,
+                        finished.locally_declined,
+                        finished.locally_cancelled,
+                        finished.locally_hung_up,
+                        status_code,
+                        &reason,
+                    );
+
                     let outcome = if was_connected {
                         CallOutcomeRecord::Answered
                     } else if finished.direction == CallDirectionRecord::Inbound {
@@ -1639,6 +1686,7 @@ impl PhoneController {
                         peer_target: finished.peer_target.clone(),
                         direction: finished.direction,
                         outcome,
+                        end_reason: Some(end_reason),
                         started_at_epoch_ms: finished.started_at_epoch_ms,
                         duration_secs,
                         negotiated_codec: finished.negotiated_codec,
@@ -1746,6 +1794,7 @@ impl PhoneController {
             }
             EngineEvent::DtmfReceived { call_id, digit } => {
                 let ch = digit.to_char();
+                self.audio_hub.record_rx_dtmf(account_id.as_str(), ch);
                 if let Some(call) = self
                     .calls
                     .iter_mut()
@@ -2168,9 +2217,117 @@ pub(crate) fn classify_terminal_call_state(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn describe_call_end_reason(
+    was_connected: bool,
+    direction: CallDirectionRecord,
+    locally_declined: bool,
+    locally_cancelled: bool,
+    locally_hung_up: bool,
+    status_code: Option<u16>,
+    reason: &str,
+) -> String {
+    let lower = reason.to_ascii_lowercase();
+    if was_connected {
+        if lower.contains("transfer") {
+            return "Transferred".to_string();
+        }
+        if locally_hung_up {
+            return "Ended by you".to_string();
+        }
+        if let Some(code) = status_code.filter(|&c| c >= 400) {
+            return format!("Disconnected ({code})");
+        }
+        return "Ended by peer".to_string();
+    }
+
+    if direction == CallDirectionRecord::Inbound {
+        return if locally_declined {
+            "Declined".to_string()
+        } else {
+            "Missed".to_string()
+        };
+    }
+
+    if locally_cancelled || status_code == Some(487) || lower == "cancelled" {
+        return "Cancelled".to_string();
+    }
+
+    match status_code {
+        Some(code @ (486 | 600)) => format!("Busy ({code})"),
+        Some(603) => "Declined (603)".to_string(),
+        Some(408) => "No answer (408)".to_string(),
+        Some(code @ (404 | 410 | 484 | 604)) => format!("Not found ({code})"),
+        Some(480) => "Unavailable (480)".to_string(),
+        Some(code @ 502..=504) => format!("Service unavailable ({code})"),
+        Some(code) => format!("Failed ({code})"),
+        None if lower.contains("no answer") => "No answer".to_string(),
+        None => {
+            let trimmed = reason.trim();
+            if trimmed.is_empty() {
+                "Failed".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_end_reason_describes_answered_declined_and_sip_failures() {
+        assert_eq!(
+            describe_call_end_reason(
+                true,
+                CallDirectionRecord::Outbound,
+                false,
+                false,
+                true,
+                Some(200),
+                "BYE"
+            ),
+            "Ended by you"
+        );
+        assert_eq!(
+            describe_call_end_reason(
+                true,
+                CallDirectionRecord::Inbound,
+                false,
+                false,
+                false,
+                Some(200),
+                "Remote BYE"
+            ),
+            "Ended by peer"
+        );
+        assert_eq!(
+            describe_call_end_reason(
+                false,
+                CallDirectionRecord::Outbound,
+                false,
+                false,
+                false,
+                Some(486),
+                "Busy Here"
+            ),
+            "Busy (486)"
+        );
+        assert_eq!(
+            describe_call_end_reason(
+                false,
+                CallDirectionRecord::Outbound,
+                false,
+                true,
+                false,
+                None,
+                "Cancelled"
+            ),
+            "Cancelled"
+        );
+    }
 
     #[test]
     fn terminal_state_classification_covers_post_call_outcomes() {

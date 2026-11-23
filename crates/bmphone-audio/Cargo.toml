@@ -8,4 +8,5 @@ license.workspace = true
 bmsip-engine.workspace = true
 bmsip-media.workspace = true
 cpal.workspace = true
+opus-pure.workspace = true
 rtrb.workspace = true

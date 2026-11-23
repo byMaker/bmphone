@@ -6,6 +6,44 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
 
+/// Maximum number of configured SIP account profiles allowed (`accounts.json`).
+pub const MAX_SIP_ACCOUNTS: usize = 10;
+
+/// Maximum UTF-8 character lengths enforced on user-editable text fields.
+pub const MAX_ACCOUNT_LABEL_CHARS: usize = 24;
+pub const MAX_DISPLAY_NAME_CHARS: usize = 32;
+pub const MAX_SIP_USERNAME_CHARS: usize = 48;
+pub const MAX_SIP_PASSWORD_CHARS: usize = 128;
+pub const MAX_HOST_DOMAIN_CHARS: usize = 96;
+pub const MAX_SIP_TARGET_CHARS: usize = 96;
+
+/// Truncates `text` to at most `max_chars` Unicode scalar values, appending `"..."` if shortened.
+pub fn truncate_with_dots(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars <= 3 {
+        return trimmed.chars().take(max_chars).collect();
+    }
+    let mut out: String = trimmed.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// Clamps `text` in place to at most `max_chars` Unicode scalar values (without ellipsis).
+pub fn clamp_chars_in_place(text: &mut String, max_chars: usize) {
+    if text.chars().count() > max_chars {
+        if let Some((byte_idx, _)) = text.char_indices().nth(max_chars) {
+            text.truncate(byte_idx);
+        }
+    }
+}
+
 /// Stable identifier for a configured SIP account profile.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AccountId(pub String);
@@ -198,27 +236,101 @@ impl AccountProfile {
         }
     }
 
-    /// Validates transport/security invariants before persisting or spawning a `SipEngine`.
+    /// Sanitizes legacy over-length strings when loading existing `accounts.json` files from disk.
+    pub fn clamp_field_lengths(&mut self) {
+        self.label = self
+            .label
+            .trim()
+            .chars()
+            .take(MAX_ACCOUNT_LABEL_CHARS)
+            .collect();
+        if let Some(ref mut disp) = self.display_name {
+            *disp = disp.trim().chars().take(MAX_DISPLAY_NAME_CHARS).collect();
+            if disp.is_empty() {
+                self.display_name = None;
+            }
+        }
+        self.username = self
+            .username
+            .trim()
+            .chars()
+            .take(MAX_SIP_USERNAME_CHARS)
+            .collect();
+        self.domain = self
+            .domain
+            .trim()
+            .chars()
+            .take(MAX_HOST_DOMAIN_CHARS)
+            .collect();
+        self.registrar_host = self
+            .registrar_host
+            .trim()
+            .chars()
+            .take(MAX_HOST_DOMAIN_CHARS)
+            .collect();
+        if let Some(ref mut sni) = self.tls_server_name {
+            *sni = sni.trim().chars().take(MAX_HOST_DOMAIN_CHARS).collect();
+            if sni.is_empty() {
+                self.tls_server_name = None;
+            }
+        }
+    }
+
+    /// Validates transport/security and field-length invariants before persisting or spawning a `SipEngine`.
     pub fn validate(&self) -> Result<(), StorageError> {
         if self.label.trim().is_empty() {
             return Err(StorageError::Validation(
                 "account label must not be empty".to_string(),
             ));
         }
+        if self.label.trim().chars().count() > MAX_ACCOUNT_LABEL_CHARS {
+            return Err(StorageError::Validation(format!(
+                "account label must be at most {MAX_ACCOUNT_LABEL_CHARS} characters"
+            )));
+        }
+        if let Some(ref disp) = self.display_name {
+            if disp.trim().chars().count() > MAX_DISPLAY_NAME_CHARS {
+                return Err(StorageError::Validation(format!(
+                    "display name must be at most {MAX_DISPLAY_NAME_CHARS} characters"
+                )));
+            }
+        }
         if self.username.trim().is_empty() {
             return Err(StorageError::Validation(
                 "SIP username must not be empty".to_string(),
             ));
+        }
+        if self.username.trim().chars().count() > MAX_SIP_USERNAME_CHARS {
+            return Err(StorageError::Validation(format!(
+                "SIP username must be at most {MAX_SIP_USERNAME_CHARS} characters"
+            )));
         }
         if self.domain.trim().is_empty() {
             return Err(StorageError::Validation(
                 "SIP domain must not be empty".to_string(),
             ));
         }
+        if self.domain.trim().chars().count() > MAX_HOST_DOMAIN_CHARS {
+            return Err(StorageError::Validation(format!(
+                "SIP domain must be at most {MAX_HOST_DOMAIN_CHARS} characters"
+            )));
+        }
         if self.registrar_host.trim().is_empty() || self.registrar_port == 0 {
             return Err(StorageError::Validation(
                 "registrar host and non-zero port are required".to_string(),
             ));
+        }
+        if self.registrar_host.trim().chars().count() > MAX_HOST_DOMAIN_CHARS {
+            return Err(StorageError::Validation(format!(
+                "registrar host must be at most {MAX_HOST_DOMAIN_CHARS} characters"
+            )));
+        }
+        if let Some(ref sni) = self.tls_server_name {
+            if sni.trim().chars().count() > MAX_HOST_DOMAIN_CHARS {
+                return Err(StorageError::Validation(format!(
+                    "TLS SNI must be at most {MAX_HOST_DOMAIN_CHARS} characters"
+                )));
+            }
         }
         if self.srtp_policy == SrtpPolicy::SdesRequired
             && self.transport != SipTransportKind::Tls
@@ -254,16 +366,41 @@ pub struct ContactEntry {
 }
 
 impl ContactEntry {
+    pub fn clamp_field_lengths(&mut self) {
+        self.display_name = self
+            .display_name
+            .trim()
+            .chars()
+            .take(MAX_DISPLAY_NAME_CHARS)
+            .collect();
+        self.target = self
+            .target
+            .trim()
+            .chars()
+            .take(MAX_SIP_TARGET_CHARS)
+            .collect();
+    }
+
     pub fn validate(&self) -> Result<(), StorageError> {
         if self.display_name.trim().is_empty() {
             return Err(StorageError::Validation(
                 "contact display name must not be empty".to_string(),
             ));
         }
+        if self.display_name.trim().chars().count() > MAX_DISPLAY_NAME_CHARS {
+            return Err(StorageError::Validation(format!(
+                "contact name must be at most {MAX_DISPLAY_NAME_CHARS} characters"
+            )));
+        }
         if self.target.trim().is_empty() {
             return Err(StorageError::Validation(
                 "contact number or SIP URI must not be empty".to_string(),
             ));
+        }
+        if self.target.trim().chars().count() > MAX_SIP_TARGET_CHARS {
+            return Err(StorageError::Validation(format!(
+                "contact URI must be at most {MAX_SIP_TARGET_CHARS} characters"
+            )));
         }
         Ok(())
     }
@@ -316,6 +453,8 @@ pub struct CallHistoryEntry {
     pub peer_target: String,
     pub direction: CallDirectionRecord,
     pub outcome: CallOutcomeRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
     pub started_at_epoch_ms: u64,
     pub duration_secs: u32,
     pub negotiated_codec: Option<String>,
@@ -349,15 +488,14 @@ impl CallHistoryEntry {
     }
 }
 
-/// User-selectable opposing dot-matrix spectrum visualizer layouts.
+/// Opposing dot-matrix spectrum visualizer layout (`SpectrumBars`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VisualizerStyle {
-    /// Bottom-to-top logarithmic frequency bars (`100 Hz -> 14 kHz`) meeting across a wave dot fabric.
+    /// Bottom-to-top logarithmic frequency bars (`100 Hz -> 14 kHz`) meeting across a wave dot fabric,
+    /// with ITU-T Q.23 dual-band DTMF impulse highlighting.
     #[default]
     SpectrumBars,
-    /// Center-out vocal core (`370..2000 Hz` in middle, bass downward, treble upward) across a wave dot fabric.
-    CenterWings,
 }
 
 impl<'de> serde::Deserialize<'de> for VisualizerStyle {
@@ -365,37 +503,28 @@ impl<'de> serde::Deserialize<'de> for VisualizerStyle {
     where
         D: serde::Deserializer<'de>,
     {
-        let raw = String::deserialize(deserializer)?;
-        Ok(match raw.as_str() {
-            "center_wings" | "mirror_horizon" => Self::CenterWings,
-            // Default & fallback for `spectrum_bars` and legacy removed styles.
-            _ => Self::SpectrumBars,
-        })
+        let _raw = String::deserialize(deserializer)?;
+        Ok(Self::SpectrumBars)
     }
 }
 
 impl VisualizerStyle {
-    pub const ALL: [Self; 2] = [Self::SpectrumBars, Self::CenterWings];
+    pub const ALL: [Self; 1] = [Self::SpectrumBars];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::SpectrumBars => "Spectrum Bars",
-            Self::CenterWings => "Center Wings",
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
             Self::SpectrumBars => "Spectrum",
-            Self::CenterWings => "Wings",
         }
     }
 
     pub fn next(self) -> Self {
-        match self {
-            Self::SpectrumBars => Self::CenterWings,
-            Self::CenterWings => Self::SpectrumBars,
-        }
+        Self::SpectrumBars
     }
 }
 
@@ -450,9 +579,10 @@ impl Default for AudioPreferences {
     }
 }
 
-/// Bounds for the global UI zoom factor (`80%..160%`).
-pub const MIN_UI_SCALE: f32 = 0.80;
-pub const MAX_UI_SCALE: f32 = 1.60;
+/// Bounds and 10%-step options for the global UI zoom factor (`90%..180%`).
+pub const MIN_UI_SCALE: f32 = 0.90;
+pub const MAX_UI_SCALE: f32 = 1.80;
+pub const UI_SCALE_STEPS_PCT: [i32; 10] = [90, 100, 110, 120, 130, 140, 150, 160, 170, 180];
 
 fn default_ui_scale() -> f32 {
     1.0

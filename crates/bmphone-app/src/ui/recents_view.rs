@@ -6,15 +6,16 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bmphone_core::{
-    format_call_timestamp_compact, format_call_timestamp_full, AppStateSnapshot,
-    CallDirectionRecord, CallHistoryEntry, CallOutcomeRecord, RecentsFilter, UiCommand,
+    format_call_timestamp_compact, format_call_timestamp_full, truncate_with_dots,
+    AppStateSnapshot, CallDirectionRecord, CallHistoryEntry, CallOutcomeRecord, RecentsFilter,
+    UiCommand,
 };
-use egui::{Align, Layout, Pos2, RichText, ScrollArea, Sense, Stroke, Ui, Vec2};
+use egui::{Align, Align2, FontId, Layout, Pos2, RichText, ScrollArea, Sense, Stroke, Ui, Vec2};
 use egui_phosphor::regular as ph;
 
 use crate::components::{
-    card_frame, empty_state_card, outline_icon_button, outline_pill_sized, paint_call_arrow,
-    segmented_tabs, solid_button_sized, ToastKind,
+    card_frame, empty_state_card, outline_icon_button, outline_pill_sized, segmented_tabs,
+    solid_button_sized, ToastKind,
 };
 use crate::theme::TOKENS;
 use crate::ui::{BmphoneApp, ContactDraft, PendingConfirm, PrimaryTab};
@@ -41,25 +42,38 @@ fn format_call_duration(secs: u32) -> String {
 }
 
 fn format_compact_outcome(entry: &CallHistoryEntry) -> String {
+    let custom_reason = entry
+        .end_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     match &entry.outcome {
-        CallOutcomeRecord::Answered => format_call_duration(entry.duration_secs),
-        CallOutcomeRecord::Missed => "Missed".to_string(),
-        CallOutcomeRecord::Declined => "Declined".to_string(),
+        CallOutcomeRecord::Answered => {
+            let dur = format_call_duration(entry.duration_secs);
+            let why = custom_reason.unwrap_or("Completed");
+            format!("{dur} · {why}")
+        }
+        CallOutcomeRecord::Missed => custom_reason.unwrap_or("Missed").to_string(),
+        CallOutcomeRecord::Declined => custom_reason.unwrap_or("Declined").to_string(),
         CallOutcomeRecord::Failed {
             status_code,
             reason,
-        } => match status_code {
-            Some(487) => "Cancelled".to_string(),
-            Some(486 | 600) => "Busy".to_string(),
-            Some(603) => "Declined".to_string(),
-            Some(408) => "No answer".to_string(),
-            Some(404 | 410 | 480 | 484 | 604) => {
-                format!("Unavailable ({})", status_code.unwrap_or(404))
+        } => {
+            if let Some(why) = custom_reason {
+                return why.to_string();
             }
-            Some(code) => format!("Failed ({code})"),
-            None if reason.eq_ignore_ascii_case("cancelled") => "Cancelled".to_string(),
-            None => "Failed".to_string(),
-        },
+            match status_code {
+                Some(487) => "Cancelled".to_string(),
+                Some(code @ (486 | 600)) => format!("Busy ({code})"),
+                Some(603) => "Declined (603)".to_string(),
+                Some(408) => "No answer (408)".to_string(),
+                Some(code @ (404 | 410 | 480 | 484 | 604)) => format!("Unavailable ({code})"),
+                Some(code) => format!("Failed ({code})"),
+                None if reason.eq_ignore_ascii_case("cancelled") => "Cancelled".to_string(),
+                None => "Failed".to_string(),
+            }
+        }
     }
 }
 
@@ -144,7 +158,7 @@ impl BmphoneApp {
         if visible_len == 0 {
             ui.add_space(18.0);
             let empty_msg = match self.recents_filter {
-                RecentsFilter::All => "No recent calls",
+                RecentsFilter::All => "No call history",
                 RecentsFilter::Missed => "No missed calls",
             };
             empty_state_card(ui, &pal, empty_msg, None, |_| {});
@@ -199,7 +213,10 @@ impl BmphoneApp {
 
                         let inbound = item.direction == CallDirectionRecord::Inbound;
                         let is_missed = item.outcome.is_missed();
-                        let title = item.peer_display.as_deref().unwrap_or(&item.peer_target);
+                        let title = truncate_with_dots(
+                            item.peer_display.as_deref().unwrap_or(&item.peer_target),
+                            28,
+                        );
                         let already_saved = snap
                             .contacts
                             .iter()
@@ -210,7 +227,8 @@ impl BmphoneApp {
                         let outcome_str = format_compact_outcome(item);
                         let meta_line = format!("{when_str} · {outcome_str}");
 
-                        let line_label = resolve_account_line_label(snap, item);
+                        let line_label_raw = resolve_account_line_label(snap, item);
+                        let line_label = truncate_with_dots(line_label_raw, 20);
                         let line_meta = match item.negotiated_codec.as_deref() {
                             Some(codec) if !codec.is_empty() => {
                                 if item.srtp_active {
@@ -219,7 +237,7 @@ impl BmphoneApp {
                                     format!("{line_label} · {codec}")
                                 }
                             }
-                            _ => line_label.to_string(),
+                            _ => line_label.clone(),
                         };
 
                         let title_col = if is_missed {
@@ -230,22 +248,48 @@ impl BmphoneApp {
                         let actions_w = if already_saved { 76.0 } else { 114.0 };
                         let btn_h = TOKENS.row_btn_height;
 
-                        // 1. Leading direction arrow
-                        let arrow_center = Pos2::new(row_rect.left() + 7.0, row_rect.center().y);
-                        paint_call_arrow(
-                            ui.painter(),
-                            arrow_center,
-                            12.0,
-                            inbound,
-                            if is_missed {
-                                pal.red_danger
-                            } else {
-                                pal.fg_muted
-                            },
+                        // 1. Standalone call state & direction icon synchronized 1:1 with post-call modal states
+                        let (dir_icon, dir_accent) = match &item.outcome {
+                            CallOutcomeRecord::Answered => {
+                                if inbound {
+                                    (ph::PHONE_INCOMING, pal.blue_peer)
+                                } else {
+                                    (ph::PHONE_OUTGOING, pal.green_online)
+                                }
+                            }
+                            CallOutcomeRecord::Missed => (ph::PHONE_INCOMING, pal.red_danger),
+                            CallOutcomeRecord::Declined => (ph::PHONE_X, pal.red_danger),
+                            CallOutcomeRecord::Failed {
+                                status_code,
+                                reason,
+                            } => {
+                                let lower = reason.to_ascii_lowercase();
+                                match status_code {
+                                    Some(487) => (ph::PHONE_SLASH, pal.fg_muted),
+                                    Some(486 | 600) => (ph::PROHIBIT, pal.amber_warn),
+                                    Some(603) => (ph::PHONE_X, pal.red_danger),
+                                    Some(408) => (ph::CLOCK, pal.amber_warn),
+                                    Some(404 | 410 | 480 | 484 | 502..=504 | 604) => {
+                                        (ph::PHONE_SLASH, pal.red_danger)
+                                    }
+                                    None if lower == "cancelled" => (ph::PHONE_SLASH, pal.fg_muted),
+                                    None if lower.contains("no answer") => {
+                                        (ph::CLOCK, pal.amber_warn)
+                                    }
+                                    _ => (ph::WARNING_CIRCLE, pal.red_danger),
+                                }
+                            }
+                        };
+                        ui.painter().text(
+                            Pos2::new(row_rect.left() + 10.0, row_rect.center().y),
+                            Align2::CENTER_CENTER,
+                            dir_icon,
+                            FontId::proportional(18.5),
+                            dir_accent,
                         );
 
                         // 2. Three-line metadata block (Caller, Date/Time + Outcome, SIP Line + Codec)
-                        let text_left = row_rect.left() + 22.0;
+                        let text_left = row_rect.left() + 28.0;
                         let text_right = (row_rect.right() - actions_w - 6.0).max(text_left + 72.0);
                         let text_rect = egui::Rect::from_min_max(
                             Pos2::new(text_left, row_rect.top() + 4.0),
@@ -288,7 +332,7 @@ impl BmphoneApp {
                             let full_ts = format_call_timestamp_full(item.started_at_epoch_ms);
                             let dir_lbl = if inbound { "Inbound" } else { "Outbound" };
                             hover_resp.on_hover_text(format!(
-                                "{full_ts}\n{dir_lbl}: {}\nLine: {line_label}",
+                                "{full_ts}\n{dir_lbl}: {}\nResult: {outcome_str}\nLine: {line_label}",
                                 item.peer_target
                             ));
                         }

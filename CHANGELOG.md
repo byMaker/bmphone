@@ -5,6 +5,19 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.5] - 2026-11-24
+
+### Added
+- `bmphone-audio`: upgraded `cpal` to `0.18` (`pulseaudio` backend) for human-readable PipeWire/PulseAudio device discovery (`AudioDeviceItem`) with `.monitor` loopback source filtering, embedded 4 full-length `48 kHz` Ogg Opus 8-bit ringtones (`ringtones/*.opus`, decoded via pure-Rust `opus-pure`) with 1-click preview/stop, and added lock-free TX/RX ITU-T Q.23 DTMF impulse telemetry (`dtmf_frequencies_hz`, `tx_dtmf_seq`, `rx_dtmf_seq`).
+- `bmphone-storage` & `bmphone-core`: added persisted SIP call termination reason summaries (`CallHistoryEntry::end_reason`), enforced `MAX_SIP_ACCOUNTS = 10` across storage and controller validation, added field length caps (`24..128` chars) with `"..."` truncation helpers, and standardized discrete `90%..180%` (`10%` step) `UI_SCALE_STEPS_PCT`.
+- `bmphone-app::visualizer`: added exact logarithmic ITU-T Q.23 dual-band (`697..941 Hz` + `1209..1633 Hz`) DTMF keypress excitation with elastic dot-fabric waves on `Spectrum Bars`, plus direct physical keyboard (`0–9, *, #`) DTMF input during active calls.
+
+### Changed
+- `bmphone-app`: renamed `Recents` to `History` (and `Contacts` to `Call` during active calls) and `Settings -> Audio` to `Settings -> General`, streamlined `Voice Visualizer` to a toggleable `Spectrum Bars` (`Off | On`) mode, unified inline `Accounts` and `Contacts` editors (grouped sections, single-row edit lock, single-column codec selectors, clear `[×]` inputs, `0%..200%` gain sliders, `Active` badge placement), and aligned `History` outcome icons with terminal call states.
+
+### Fixed
+- `bmphone-app::main` & `bmphone-app::ui`: eliminated Wayland `[×]` close-to-background hangs by running each `eframe` window session on a dedicated `bmphone-gui-window` thread (`with_any_thread(true)`, `vsync: false`) so `EventLoop` and its `wl_display` socket drop immediately on hide, and restored reliable bottom-edge/corner frameless window resize grips (`Order::Tooltip`).
+
 ## [0.6.4] - 2026-11-22
 
 ### Changed

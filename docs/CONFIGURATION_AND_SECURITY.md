@@ -5,11 +5,11 @@
 `bmphone-platform::AppPaths` resolves standard Linux XDG user directories (`com.bymaker.bmphone`):
 
 - **Configuration (`~/.config/bmphone/`):**
-  - `accounts.json` — Secret-free multi-account SIP profiles (`AccountProfile`) including per-account `preferred_codecs` order (`Opus`, `G.722`, `PCMU`, `PCMA`), `dtmf_mode` (`rfc4733`, `sip_info`, `dual`), TLS options (`tls_server_name`, `tls_accept_invalid_certs`), and SRTP policy.
-  - `preferences.json` — Default outbound line, close-to-tray policy, DND flag, persisted `ui_scale` (`0.80..=1.60`), audio/ringtone devices, `mic_gain_db` / `speaker_gain_db`, `AEC3` toggle, and selected `VisualizerStyle`.
+  - `accounts.json` — Secret-free multi-account SIP profiles (`AccountProfile`, capped at `MAX_SIP_ACCOUNTS = 10`) including per-account `preferred_codecs` order (`Opus`, `G.722`, `PCMU`, `PCMA`), `dtmf_mode` (`rfc4733`, `sip_info`, `dual`), TLS options (`tls_server_name`, `tls_accept_invalid_certs`), and SRTP policy.
+  - `preferences.json` — Default outbound line, close-to-background policy, DND flag, persisted `ui_scale` (`0.90..=1.80` in `10%` steps), audio/ringtone devices, `mic_gain_db` / `speaker_gain_db`, `AEC3` toggle, and `Voice Visualizer` (`Spectrum Bars` `enabled` toggle).
 - **Application Data (`~/.local/share/bmphone/`):**
   - `contacts.json` — Directory entries (`ContactEntry`) with optional per-contact preferred outbound account.
-  - `recents.json` — Bounded FIFO call history (`MAX_RECENTS_ENTRIES = 10_000`, compact atomic JSON) storing caller identity, SIP line (`account_id` + `account_label`), direction, outcome/duration, codec/SRTP metadata, and epoch millisecond timestamp rendered in local system timezone (`/etc/localtime` RFC 8536 TZif).
+  - `recents.json` — Bounded FIFO `History` call log (`MAX_RECENTS_ENTRIES = 10_000`, compact atomic JSON) storing caller identity, SIP line (`account_id` + `account_label`), direction, outcome/duration, human-readable SIP termination reason (`end_reason`), codec/SRTP metadata, and epoch millisecond timestamp rendered in local system timezone (`/etc/localtime` RFC 8536 TZif).
   - `diagnostics/call-<epoch_ms>-<call_id>.json` — Exported `bmsip` Flight Recorder Black-Box call snapshots.
 
 Every file update uses `write_atomic_bytes` (temporary sibling file + `sync_all` + `fs::rename`) so power loss or crashes never leave partial JSON files.

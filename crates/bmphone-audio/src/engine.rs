@@ -35,13 +35,23 @@ const TONE_CMD_RING_CAPACITY: usize = 32;
 const TONE_HOLD_GUARD_TICKS: u16 = 25; // 250 ms until RT callback sets `tone_playing`
 const IDLE_CLOSE_HYSTERESIS_TICKS: u16 = 60; // 600 ms
 const REOPEN_BACKOFF_TICKS: u16 = 50; // 500 ms on broken/unplugged device
+const STREAM_BUILD_TIMEOUT: Duration = Duration::from_secs(2);
 const MIC_TEST_DURATION_SAMPLES: usize = CANONICAL_SAMPLE_RATE_HZ as usize * 3; // 3.0s @ 48 kHz
 
-/// Available Linux audio capture and playback device names (virtual ALSA noise plugins filtered).
+/// Selectable audio capture or playback endpoint with a stable backend identifier and human-readable UI label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceItem {
+    /// Backend identifier persisted in `AudioPreferences` (e.g. PipeWire/PulseAudio node name or ALSA PCM ID).
+    pub id: String,
+    /// Human-readable device description displayed in `Settings -> Audio`.
+    pub label: String,
+}
+
+/// Available Linux audio capture and playback endpoints (virtual ALSA noise plugins and `.monitor` loopbacks filtered).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AudioDeviceList {
-    pub inputs: Vec<String>,
-    pub outputs: Vec<String>,
+    pub inputs: Vec<AudioDeviceItem>,
+    pub outputs: Vec<AudioDeviceItem>,
 }
 
 /// Interactive 3-second microphone record/playback test state shown in `Settings -> Audio`.
@@ -105,6 +115,7 @@ enum RuntimeCommand {
     StartMicEchoTest,
     PlaySpeakerTest,
     PreviewRingtone(String),
+    StopPreviewTone,
     PlayDtmfTone(char),
     Shutdown,
 }
@@ -114,6 +125,7 @@ struct SharedAudioState {
     mic_vu_q10000: AtomicU16,
     mic_test_phase_tag: AtomicU8,
     mic_test_remaining_ms: AtomicU16,
+    tone_playing: AtomicBool,
     aec_delay_ms: AtomicU16,
     aec_erle_db_x10: AtomicU16,
     aec_drift_adjustments: AtomicU32,
@@ -259,6 +271,14 @@ impl AudioRuntime {
             .send(RuntimeCommand::PreviewRingtone(ringtone_id.into()));
     }
 
+    pub fn stop_tone_preview(&self) {
+        let _ = self.cmd_tx.send(RuntimeCommand::StopPreviewTone);
+    }
+
+    pub fn is_tone_playing(&self) -> bool {
+        self.shared.tone_playing.load(Ordering::Relaxed)
+    }
+
     pub fn play_dtmf_tone(&self, digit: char) {
         let _ = self.cmd_tx.send(RuntimeCommand::PlayDtmfTone(digit));
     }
@@ -297,6 +317,14 @@ impl Drop for AudioRuntime {
     }
 }
 
+/// Returns `true` when `raw_id` is empty or names a legacy ALSA default-server alias (`default`, `pipewire`, `pulse`).
+pub fn is_system_default_alias(raw_id: &str) -> bool {
+    matches!(
+        raw_id.trim().to_ascii_lowercase().as_str(),
+        "" | "default" | "pipewire" | "pulse"
+    )
+}
+
 /// Filters noisy ALSA virtual plugins (`null`, `lavrate`, `dmix`, `surround51`, etc.) while keeping real hardware & PipeWire/Pulse endpoints.
 pub fn is_usable_linux_device_name(raw_name: &str) -> bool {
     let trimmed = raw_name.trim();
@@ -323,6 +351,8 @@ pub fn is_usable_linux_device_name(raw_name: &str) -> bool {
             | "jack"
             | "dmix"
             | "dsnoop"
+            | "usbstream"
+            | "iec958"
             | "surround21"
             | "surround40"
             | "surround41"
@@ -332,45 +362,134 @@ pub fn is_usable_linux_device_name(raw_name: &str) -> bool {
     )
 }
 
+/// Filters unusable Linux capture/playback endpoints, rejecting virtual ALSA noise plugins,
+/// duplicate default-server aliases, and PulseAudio/PipeWire `.monitor` speaker-loopback sources on input.
+pub fn is_usable_audio_endpoint(backend_id: &str, label: &str, is_input: bool) -> bool {
+    let id_trimmed = backend_id.trim();
+    let label_trimmed = label.trim();
+    if id_trimmed.is_empty() || label_trimmed.is_empty() {
+        return false;
+    }
+    if is_system_default_alias(id_trimmed) {
+        return false;
+    }
+    if !is_usable_linux_device_name(id_trimmed) {
+        return false;
+    }
+    if is_input {
+        let id_lower = id_trimmed.to_ascii_lowercase();
+        let label_lower = label_trimmed.to_ascii_lowercase();
+        if id_lower.ends_with(".monitor") || label_lower.starts_with("monitor of ") {
+            return false;
+        }
+    }
+    true
+}
+
 fn enumerate_devices(host: &Host) -> AudioDeviceList {
-    let mut inputs = collect_filtered_names(host.input_devices().ok());
-    let mut outputs = collect_filtered_names(host.output_devices().ok());
-    sort_device_names(&mut inputs);
-    sort_device_names(&mut outputs);
+    let mut inputs = collect_filtered_devices(host.input_devices().ok(), true);
+    let mut outputs = collect_filtered_devices(host.output_devices().ok(), false);
+    sort_device_items(&mut inputs);
+    sort_device_items(&mut outputs);
     AudioDeviceList { inputs, outputs }
 }
 
-fn collect_filtered_names<I>(iter_opt: Option<I>) -> Vec<String>
+fn collect_filtered_devices<I>(iter_opt: Option<I>, is_input: bool) -> Vec<AudioDeviceItem>
 where
     I: Iterator<Item = Device>,
 {
-    let mut names = Vec::new();
+    let mut items: Vec<(u8, AudioDeviceItem)> = Vec::new();
     let Some(iter) = iter_opt else {
-        return names;
+        return Vec::new();
     };
     for dev in iter {
-        if let Ok(name) = dev.name() {
-            if is_usable_linux_device_name(&name) && !names.iter().any(|n| n == &name) {
-                names.push(name);
+        let Ok(dev_id) = dev.id() else {
+            continue;
+        };
+        let backend_id = dev_id.id().trim().to_string();
+        let is_alsa = dev_id.to_string().starts_with("alsa:");
+        let raw_label = dev
+            .description()
+            .ok()
+            .map(|d| d.name().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| backend_id.clone());
+
+        if !is_usable_audio_endpoint(&backend_id, &raw_label, is_input) {
+            continue;
+        }
+        if items.iter().any(|(_, existing)| existing.id == backend_id) {
+            continue;
+        }
+
+        let alsa_rank = alsa_wrapper_priority(&backend_id);
+        if is_alsa {
+            // Collapse duplicate ALSA wrapper plugins (`sysdefault`, `front`, `plughw`, `hw`)
+            // that describe the exact same physical card/subdevice, keeping the friendliest wrapper.
+            if let Some((existing_rank, existing_item)) = items
+                .iter_mut()
+                .find(|(_, existing)| existing.label.eq_ignore_ascii_case(&raw_label))
+            {
+                if alsa_rank < *existing_rank {
+                    *existing_rank = alsa_rank;
+                    existing_item.id = backend_id;
+                    existing_item.label = raw_label;
+                }
+                continue;
             }
         }
+
+        let mut display_label = raw_label.clone();
+        if items
+            .iter()
+            .any(|(_, existing)| existing.label.eq_ignore_ascii_case(&display_label))
+        {
+            let suffix_num = items
+                .iter()
+                .filter(|(_, existing)| {
+                    existing
+                        .label
+                        .to_ascii_lowercase()
+                        .starts_with(&raw_label.to_ascii_lowercase())
+                })
+                .count()
+                + 1;
+            display_label = format!("{raw_label} ({suffix_num})");
+        }
+
+        items.push((
+            alsa_rank,
+            AudioDeviceItem {
+                id: backend_id,
+                label: display_label,
+            },
+        ));
     }
-    names
+    items.into_iter().map(|(_, item)| item).collect()
 }
 
-fn sort_device_names(names: &mut [String]) {
-    names.sort_by_key(|name| {
-        let lower = name.to_ascii_lowercase();
-        let rank = if lower == "pipewire" || lower.starts_with("pipewire") {
-            0
-        } else if lower == "pulse" || lower.starts_with("pulse") {
-            1
-        } else if lower == "default" {
-            2
-        } else {
-            3
-        };
-        (rank, lower)
+fn alsa_wrapper_priority(backend_id: &str) -> u8 {
+    let prefix = backend_id
+        .split(':')
+        .next()
+        .unwrap_or(backend_id)
+        .to_ascii_lowercase();
+    match prefix.as_str() {
+        "sysdefault" => 0,
+        "plughw" => 1,
+        "front" => 2,
+        "hdmi" => 3,
+        "hw" => 4,
+        _ => 5,
+    }
+}
+
+fn sort_device_items(items: &mut [AudioDeviceItem]) {
+    items.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
     });
 }
 
@@ -625,6 +744,9 @@ fn run_dsp_worker(
     let host = cpal::default_host();
     let enum_in_flight = Arc::new(AtomicBool::new(false));
     spawn_async_device_enum(&shared, &enum_in_flight);
+    let _ = thread::Builder::new()
+        .name("bmphone-ringtone-init".to_string())
+        .spawn(crate::tones::warm_embedded_ringtones);
 
     let mut call_state = AudioCallState::default();
     let mut prev_voice_active = false;
@@ -761,6 +883,15 @@ fn run_dsp_worker(
                         &mut tone_hold_ticks,
                     );
                 }
+                RuntimeCommand::StopPreviewTone => {
+                    dispatch_tone_cmd(
+                        ToneCommand::StopAll,
+                        &mut active_output,
+                        &mut pending_tone_cmd,
+                        &mut tone_hold_ticks,
+                    );
+                    shared.tone_playing.store(false, Ordering::Relaxed);
+                }
                 RuntimeCommand::PlayDtmfTone(digit) => {
                     dispatch_tone_cmd(
                         ToneCommand::StartDtmf(digit),
@@ -807,6 +938,7 @@ fn run_dsp_worker(
             || active_output
                 .as_ref()
                 .is_some_and(|o| o.tone_playing.load(Ordering::Relaxed));
+        shared.tone_playing.store(tone_wanted, Ordering::Relaxed);
         tone_hold_ticks = tone_hold_ticks.saturating_sub(1);
 
         let want_input = call_state.voice_active || monitor_active || is_mic_recording;
@@ -1026,7 +1158,9 @@ fn run_dsp_worker(
                     aec3.process_capture_10ms(&mut block);
                 }
 
-                if (mic_gain_q8 as i32 - 256).abs() > 2 {
+                if mic_gain_q8 == 0 {
+                    block.fill(0);
+                } else if (mic_gain_q8 as i32 - 256).abs() > 2 {
                     condition_mic_frame(&mut block, 0, mic_gain_q8);
                 }
 
@@ -1105,10 +1239,27 @@ fn dispatch_tone_cmd(
     }
 }
 
+fn matches_device_target(dev: &Device, target: &str) -> bool {
+    if let Ok(dev_id) = dev.id() {
+        if dev_id.id() == target || dev_id.to_string() == target {
+            return true;
+        }
+    }
+    if let Ok(desc) = dev.description() {
+        if desc.name().trim() == target {
+            return true;
+        }
+    }
+    false
+}
+
 fn find_input_device(host: &Host, preferred: Option<&str>) -> Option<Device> {
-    if let Some(target_name) = preferred {
+    if let Some(target) = preferred
+        .map(str::trim)
+        .filter(|s| !is_system_default_alias(s))
+    {
         if let Ok(mut devs) = host.input_devices() {
-            if let Some(found) = devs.find(|d| d.name().ok().as_deref() == Some(target_name)) {
+            if let Some(found) = devs.find(|d| matches_device_target(d, target)) {
                 return Some(found);
             }
         }
@@ -1117,9 +1268,12 @@ fn find_input_device(host: &Host, preferred: Option<&str>) -> Option<Device> {
 }
 
 fn find_output_device(host: &Host, preferred: Option<&str>) -> Option<Device> {
-    if let Some(target_name) = preferred {
+    if let Some(target) = preferred
+        .map(str::trim)
+        .filter(|s| !is_system_default_alias(s))
+    {
         if let Ok(mut devs) = host.output_devices() {
-            if let Some(found) = devs.find(|d| d.name().ok().as_deref() == Some(target_name)) {
+            if let Some(found) = devs.find(|d| matches_device_target(d, target)) {
                 return Some(found);
             }
         }
@@ -1128,7 +1282,7 @@ fn find_output_device(host: &Host, preferred: Option<&str>) -> Option<Device> {
 }
 
 fn apply_preferred_buffer_size(cfg: &mut StreamConfig, supported_buf: &SupportedBufferSize) {
-    let target_frames = ((cfg.sample_rate.0 as u64) * (PREFERRED_HW_BUFFER_MS as u64) / 1_000)
+    let target_frames = ((cfg.sample_rate as u64) * (PREFERRED_HW_BUFFER_MS as u64) / 1_000)
         .clamp(240, 8_192) as u32;
     if let SupportedBufferSize::Range { min, max } = supported_buf {
         let clamped = target_frames.clamp(*min, (*max).max(*min));
@@ -1143,13 +1297,13 @@ fn select_preferred_input_config(
     if let Some(def) = &default_cfg {
         let fmt = def.sample_format();
         if def.channels() == 1
-            && def.sample_rate().0 == CANONICAL_SAMPLE_RATE_HZ
+            && def.sample_rate() == CANONICAL_SAMPLE_RATE_HZ
             && matches!(
                 fmt,
                 SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
             )
         {
-            let mut cfg: StreamConfig = def.clone().into();
+            let mut cfg: StreamConfig = (*def).into();
             apply_preferred_buffer_size(&mut cfg, def.buffer_size());
             return Some((cfg, fmt));
         }
@@ -1165,11 +1319,11 @@ fn select_preferred_input_config(
                 continue;
             }
             if range.channels() == target_ch
-                && range.min_sample_rate().0 <= CANONICAL_SAMPLE_RATE_HZ
-                && range.max_sample_rate().0 >= CANONICAL_SAMPLE_RATE_HZ
+                && range.min_sample_rate() <= CANONICAL_SAMPLE_RATE_HZ
+                && range.max_sample_rate() >= CANONICAL_SAMPLE_RATE_HZ
             {
-                let chosen = range.with_sample_rate(cpal::SampleRate(CANONICAL_SAMPLE_RATE_HZ));
-                let mut cfg: StreamConfig = chosen.clone().into();
+                let chosen = range.with_sample_rate(CANONICAL_SAMPLE_RATE_HZ);
+                let mut cfg: StreamConfig = chosen.into();
                 apply_preferred_buffer_size(&mut cfg, chosen.buffer_size());
                 return Some((cfg, fmt));
             }
@@ -1185,13 +1339,13 @@ fn select_preferred_output_config(
 ) -> Option<(StreamConfig, SampleFormat)> {
     if let Some(def) = &default_cfg {
         let fmt = def.sample_format();
-        if def.sample_rate().0 == CANONICAL_SAMPLE_RATE_HZ
+        if def.sample_rate() == CANONICAL_SAMPLE_RATE_HZ
             && matches!(
                 fmt,
                 SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
             )
         {
-            let mut cfg: StreamConfig = def.clone().into();
+            let mut cfg: StreamConfig = (*def).into();
             apply_preferred_buffer_size(&mut cfg, def.buffer_size());
             return Some((cfg, fmt));
         }
@@ -1206,11 +1360,11 @@ fn select_preferred_output_config(
             continue;
         }
         if range.channels() <= 2
-            && range.min_sample_rate().0 <= CANONICAL_SAMPLE_RATE_HZ
-            && range.max_sample_rate().0 >= CANONICAL_SAMPLE_RATE_HZ
+            && range.min_sample_rate() <= CANONICAL_SAMPLE_RATE_HZ
+            && range.max_sample_rate() >= CANONICAL_SAMPLE_RATE_HZ
         {
-            let chosen = range.with_sample_rate(cpal::SampleRate(CANONICAL_SAMPLE_RATE_HZ));
-            let mut cfg: StreamConfig = chosen.clone().into();
+            let chosen = range.with_sample_rate(CANONICAL_SAMPLE_RATE_HZ);
+            let mut cfg: StreamConfig = chosen.into();
             apply_preferred_buffer_size(&mut cfg, chosen.buffer_size());
             return Some((cfg, fmt));
         }
@@ -1230,7 +1384,7 @@ fn open_input_stream(host: &Host, preferred: Option<&str>) -> Option<ActiveInput
     let default_cfg = device.default_input_config().ok();
     let fast_match = default_cfg.as_ref().is_some_and(|def| {
         def.channels() == 1
-            && def.sample_rate().0 == CANONICAL_SAMPLE_RATE_HZ
+            && def.sample_rate() == CANONICAL_SAMPLE_RATE_HZ
             && matches!(
                 def.sample_format(),
                 SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
@@ -1255,7 +1409,7 @@ fn open_input_stream(host: &Host, preferred: Option<&str>) -> Option<ActiveInput
             stream_cfg.buffer_size = BufferSize::Default;
         }
         let channels = (stream_cfg.channels as usize).max(1);
-        let sample_rate_hz = stream_cfg.sample_rate.0;
+        let sample_rate_hz = stream_cfg.sample_rate;
         let (mut hw_in_tx, hw_in_rx) = RingBuffer::new(HW_IN_RING_CAPACITY);
         let broken = Arc::new(AtomicBool::new(false));
         let broken_err = Arc::clone(&broken);
@@ -1265,28 +1419,28 @@ fn open_input_stream(host: &Host, preferred: Option<&str>) -> Option<ActiveInput
 
         let built = match sample_format {
             SampleFormat::F32 => device.build_input_stream(
-                &stream_cfg,
+                stream_cfg,
                 move |data: &[f32], _| {
                     push_mono_f32(&mut hw_in_tx, data, channels);
                 },
                 err_fn,
-                None,
+                Some(STREAM_BUILD_TIMEOUT),
             ),
             SampleFormat::I16 => device.build_input_stream(
-                &stream_cfg,
+                stream_cfg,
                 move |data: &[i16], _| {
                     push_mono_i16(&mut hw_in_tx, data, channels);
                 },
                 err_fn,
-                None,
+                Some(STREAM_BUILD_TIMEOUT),
             ),
             SampleFormat::U16 => device.build_input_stream(
-                &stream_cfg,
+                stream_cfg,
                 move |data: &[u16], _| {
                     push_mono_u16(&mut hw_in_tx, data, channels);
                 },
                 err_fn,
-                None,
+                Some(STREAM_BUILD_TIMEOUT),
             ),
             _ => return None,
         };
@@ -1313,7 +1467,7 @@ fn open_output_stream(
     let device = find_output_device(host, preferred)?;
     let default_cfg = device.default_output_config().ok();
     let fast_match = default_cfg.as_ref().is_some_and(|def| {
-        def.sample_rate().0 == CANONICAL_SAMPLE_RATE_HZ
+        def.sample_rate() == CANONICAL_SAMPLE_RATE_HZ
             && matches!(
                 def.sample_format(),
                 SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
@@ -1338,7 +1492,7 @@ fn open_output_stream(
             stream_cfg.buffer_size = BufferSize::Default;
         }
         let channels = (stream_cfg.channels as usize).max(1);
-        let out_rate_hz = stream_cfg.sample_rate.0;
+        let out_rate_hz = stream_cfg.sample_rate;
 
         let (voice_tx, voice_rx) = RingBuffer::new(VOICE_OUT_RING_CAPACITY);
         let voice_active = Arc::new(AtomicBool::new(false));
@@ -1369,28 +1523,28 @@ fn open_output_stream(
 
         let built = match sample_format {
             SampleFormat::F32 => device.build_output_stream(
-                &stream_cfg,
+                stream_cfg,
                 move |out: &mut [f32], _| {
                     fill_output_slice_f32(out, channels, &mut mixer);
                 },
                 err_fn,
-                None,
+                Some(STREAM_BUILD_TIMEOUT),
             ),
             SampleFormat::I16 => device.build_output_stream(
-                &stream_cfg,
+                stream_cfg,
                 move |out: &mut [i16], _| {
                     fill_output_slice_i16(out, channels, &mut mixer);
                 },
                 err_fn,
-                None,
+                Some(STREAM_BUILD_TIMEOUT),
             ),
             SampleFormat::U16 => device.build_output_stream(
-                &stream_cfg,
+                stream_cfg,
                 move |out: &mut [u16], _| {
                     fill_output_slice_u16(out, channels, &mut mixer);
                 },
                 err_fn,
-                None,
+                Some(STREAM_BUILD_TIMEOUT),
             ),
             _ => return None,
         };
@@ -1629,21 +1783,25 @@ fn drain_consumer(rx: &mut Consumer<i16>) {
 }
 
 fn alert_gain_q1000_from_db(db: f32) -> u16 {
-    let clamped = if db.is_finite() {
-        db.clamp(-12.0, 6.0)
-    } else {
-        0.0
-    };
+    if !db.is_finite() {
+        return 1_000;
+    }
+    if db <= -55.0 {
+        return 0;
+    }
+    let clamped = db.clamp(-24.0, 6.0);
     let linear = 10.0_f32.powf(clamped / 20.0);
-    (linear * 1_000.0).round().clamp(200.0, 2_000.0) as u16
+    (linear * 1_000.0).round().clamp(50.0, 2_000.0) as u16
 }
 
 fn db_to_gain_q8(db: f32, max_db: f32) -> u16 {
-    let clamped = if db.is_finite() {
-        db.clamp(-12.0, max_db)
-    } else {
-        0.0
-    };
+    if !db.is_finite() {
+        return 256;
+    }
+    if db <= -55.0 {
+        return 0;
+    }
+    let clamped = db.clamp(-24.0, max_db);
     let linear = 10.0_f32.powf(clamped / 20.0);
     (linear * 256.0).round().clamp(1.0, 4096.0) as u16
 }
@@ -1666,7 +1824,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filters_virtual_alsa_noise_plugins_and_preserves_hardware_endpoints() {
+    fn filters_virtual_alsa_noise_plugins_and_pulse_monitor_loopbacks() {
         assert!(!is_usable_linux_device_name("null"));
         assert!(!is_usable_linux_device_name("lavrate"));
         assert!(!is_usable_linux_device_name("samplerate"));
@@ -1680,28 +1838,69 @@ mod tests {
         assert!(!is_usable_linux_device_name("dsnoop:CARD=PCH,DEV=0"));
         assert!(!is_usable_linux_device_name("surround51:CARD=PCH,DEV=0"));
 
-        assert!(is_usable_linux_device_name("pipewire"));
-        assert!(is_usable_linux_device_name("pulse"));
-        assert!(is_usable_linux_device_name("default"));
         assert!(is_usable_linux_device_name("sysdefault:CARD=PCH"));
         assert!(is_usable_linux_device_name("hw:CARD=USB,DEV=0"));
         assert!(is_usable_linux_device_name("plughw:CARD=Headset,DEV=0"));
         assert!(is_usable_linux_device_name("Jabra EVOLVE 20 Analog Mono"));
+
+        // Default server aliases are covered by the top "System Default (PipeWire)" option.
+        assert!(is_system_default_alias("pipewire"));
+        assert!(is_system_default_alias("pulse"));
+        assert!(is_system_default_alias("default"));
+        assert!(!is_usable_audio_endpoint(
+            "pipewire",
+            "PipeWire Sound Server",
+            true
+        ));
+        assert!(!is_usable_audio_endpoint(
+            "pulse",
+            "PulseAudio Sound Server",
+            false
+        ));
+        assert!(!is_usable_audio_endpoint(
+            "default",
+            "Default Audio Device",
+            true
+        ));
+
+        // PulseAudio / PipeWire speaker `.monitor` loopbacks must never appear as microphones.
+        assert!(!is_usable_audio_endpoint(
+            "alsa_output.pci-0000_00_1f.3.hdmi-stereo.monitor",
+            "Monitor of 800 Series ACE Digital Stereo (HDMI)",
+            true,
+        ));
+        assert!(is_usable_audio_endpoint(
+            "alsa_input.usb-Plantronics_Poly_Blackwire_3310_Series-00.mono-fallback",
+            "Poly Blackwire 3310 Series Mono",
+            true,
+        ));
+        assert!(is_usable_audio_endpoint(
+            "alsa_output.pci-0000_00_1f.3.hdmi-stereo",
+            "800 Series ACE Digital Stereo (HDMI)",
+            false,
+        ));
     }
 
     #[test]
-    fn sort_prioritizes_pipewire_pulse_default_before_hw_cards() {
+    fn sort_orders_human_readable_device_labels_alphabetically() {
         let mut devs = vec![
-            "hw:CARD=USB,DEV=0".to_string(),
-            "default".to_string(),
-            "pulse".to_string(),
-            "pipewire".to_string(),
+            AudioDeviceItem {
+                id: "alsa_input.usb-Webcam_C270".to_string(),
+                label: "Webcam C270 Mono".to_string(),
+            },
+            AudioDeviceItem {
+                id: "alsa_input.pci-0000_00_1f.3".to_string(),
+                label: "800 Series ACE Analogue Stereo".to_string(),
+            },
+            AudioDeviceItem {
+                id: "alsa_input.usb-Poly_Blackwire_3310".to_string(),
+                label: "Poly Blackwire 3310 Series Mono".to_string(),
+            },
         ];
-        sort_device_names(&mut devs);
-        assert_eq!(devs[0], "pipewire");
-        assert_eq!(devs[1], "pulse");
-        assert_eq!(devs[2], "default");
-        assert_eq!(devs[3], "hw:CARD=USB,DEV=0");
+        sort_device_items(&mut devs);
+        assert_eq!(devs[0].label, "800 Series ACE Analogue Stereo");
+        assert_eq!(devs[1].label, "Poly Blackwire 3310 Series Mono");
+        assert_eq!(devs[2].label, "Webcam C270 Mono");
     }
 
     #[test]

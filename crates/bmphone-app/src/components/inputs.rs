@@ -2,6 +2,7 @@
 //! INVARIANTS: `#![forbid(unsafe_code)]`; single-line inputs center text vertically via font row-height metrics and use layer-aware `.on_hover_cursor(CursorIcon::Text)`.
 //! SAFETY_AND_RT: Pure immediate-mode UI rendering; zero blocking operations.
 
+use bmphone_core::{clamp_chars_in_place, MAX_SIP_TARGET_CHARS};
 use egui::emath::GuiRounding as _;
 use egui::epaint::RectShape;
 use egui::{
@@ -10,8 +11,13 @@ use egui::{
 };
 
 use crate::components::buttons::{control_radius, lerp_color, tint_surface};
-use crate::components::icons::paint_lock_badge;
+use crate::components::icons::{paint_close_x, paint_lock_badge};
 use crate::theme::{GnomeYaruPalette, TOKENS};
+
+/// Standard left label column width in two-column form/setting rows.
+pub const FORM_LABEL_WIDTH: f32 = 104.0;
+/// Standard single-line form control height (`38 px`) matching Audio Settings controls & ComboBoxes.
+pub const COMPACT_INPUT_HEIGHT: f32 = 38.0;
 
 /// Libadwaita-style segmented tab track (`42px` tall) with an elevated active card pill.
 pub fn segmented_tabs<T: Copy + PartialEq>(
@@ -46,16 +52,22 @@ pub fn inline_pill_selector<T: Copy + PartialEq>(
     current: &mut T,
 ) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(14.0).color(pal.fg_muted));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let group_w = (items.len() as f32 * 68.0).min(ui.available_width().max(140.0));
-            let (track_rect, _) =
-                ui.allocate_exact_size(Vec2::new(group_w, TOKENS.header_btn_size), Sense::hover());
-            changed =
-                paint_segmented_track(ui, pal, id_salt, track_rect, 10, 7, 13.5, items, current);
-        });
-    });
+    let row_h = COMPACT_INPUT_HEIGHT;
+    let total_w = ui.available_width();
+    let (_, row_rect) = ui.allocate_space(Vec2::new(total_w, row_h));
+    let label_w = FORM_LABEL_WIDTH.min((total_w * 0.38).max(68.0));
+
+    let label_rect = Rect::from_min_size(row_rect.min, Vec2::new(label_w, row_h));
+    let mut lbl_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(label_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    lbl_ui.add(egui::Label::new(RichText::new(label).size(13.5).color(pal.fg_muted)).truncate());
+
+    let ctrl_left = row_rect.left() + label_w + 8.0;
+    let track_rect = Rect::from_min_max(Pos2::new(ctrl_left, row_rect.top()), row_rect.max);
+    changed |= paint_segmented_track(ui, pal, id_salt, track_rect, 10, 8, 13.5, items, current);
     changed
 }
 
@@ -165,48 +177,194 @@ fn paint_segmented_track<T: Copy + PartialEq>(
     changed
 }
 
-/// Clean rounded input field (`TOKENS.input_height` tall) with focus-reactive Yaru border and optional trailing Keyring lock icon.
-pub fn styled_input(
+/// Phone/URI/search input field (`TOKENS.input_height` tall) with an inline `[×]` clear button when non-empty.
+pub fn styled_input_clearable(
     ui: &mut Ui,
     pal: &GnomeYaruPalette,
     value: &mut String,
     hint: &str,
-    password: bool,
-    trailing_lock: bool,
+    monospace: bool,
+    width: f32,
 ) -> Response {
-    styled_input_with(
+    styled_input_clearable_max(ui, pal, value, hint, monospace, width, MAX_SIP_TARGET_CHARS)
+}
+
+/// Variant of [`styled_input_clearable`] with an explicit maximum character count.
+pub fn styled_input_clearable_max(
+    ui: &mut Ui,
+    pal: &GnomeYaruPalette,
+    value: &mut String,
+    hint: &str,
+    monospace: bool,
+    width: f32,
+    max_chars: usize,
+) -> Response {
+    styled_input_custom(
         ui,
         pal,
         value,
         hint,
-        password,
+        hint,
         false,
-        trailing_lock,
-        ui.available_width(),
+        monospace,
+        false,
+        true,
+        max_chars,
+        width,
+        TOKENS.input_height,
     )
 }
 
-/// Configurable width/monospace variant of [`styled_input`].
+/// Compact labeled form row (`label` on the left, arbitrary `COMPACT_INPUT_HEIGHT` control on the right)
+/// whose control column aligns to the exact same X-origin and width as [`labeled_input_row`] and [`inline_pill_selector`].
+pub fn labeled_control_row<R>(
+    ui: &mut Ui,
+    pal: &GnomeYaruPalette,
+    label: &str,
+    enabled: bool,
+    add_control: impl FnOnce(&mut Ui, f32) -> R,
+) -> R {
+    let row_h = COMPACT_INPUT_HEIGHT;
+    let total_w = ui.available_width();
+    let label_w = FORM_LABEL_WIDTH.min((total_w * 0.38).max(68.0));
+    let ctrl_w = (total_w - label_w - 8.0).max(68.0);
+    let lbl_col = if enabled {
+        pal.fg_muted
+    } else {
+        pal.fg_muted.gamma_multiply(0.55)
+    };
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (lbl_rect, _) = ui.allocate_exact_size(Vec2::new(label_w, row_h), Sense::hover());
+        ui.painter().text(
+            Pos2::new(lbl_rect.left(), lbl_rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.5),
+            lbl_col,
+        );
+        ui.spacing_mut().interact_size.y = row_h;
+        ui.add_enabled_ui(enabled, |ui| add_control(ui, ctrl_w))
+            .inner
+    })
+    .inner
+}
+
+/// Compact labeled form input row (`label` on the left, `COMPACT_INPUT_HEIGHT` input box on the right).
 #[allow(clippy::too_many_arguments)]
-pub fn styled_input_with(
+pub fn labeled_input_row(
+    ui: &mut Ui,
+    pal: &GnomeYaruPalette,
+    id_salt: &str,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+    password: bool,
+    trailing_lock: bool,
+    clearable: bool,
+    max_chars: usize,
+) -> Response {
+    let row_h = COMPACT_INPUT_HEIGHT;
+    let total_w = ui.available_width();
+    let (_, row_rect) = ui.allocate_space(Vec2::new(total_w, row_h));
+    let label_w = FORM_LABEL_WIDTH.min((total_w * 0.38).max(68.0));
+
+    let label_rect = Rect::from_min_size(row_rect.min, Vec2::new(label_w, row_h));
+    let mut lbl_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(label_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    lbl_ui.add(egui::Label::new(RichText::new(label).size(13.5).color(pal.fg_muted)).truncate());
+
+    let ctrl_left = row_rect.left() + label_w + 8.0;
+    let ctrl_rect = Rect::from_min_max(Pos2::new(ctrl_left, row_rect.top()), row_rect.max);
+    let mut ctrl_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(ctrl_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    styled_input_custom(
+        &mut ctrl_ui,
+        pal,
+        value,
+        id_salt,
+        hint,
+        password,
+        false,
+        trailing_lock,
+        clearable,
+        max_chars,
+        ctrl_rect.width(),
+        row_h,
+    )
+}
+
+/// Compact standalone input box (`COMPACT_INPUT_HEIGHT` tall) for custom multi-input rows (e.g. `Registrar Host : Port`).
+#[allow(clippy::too_many_arguments)]
+pub fn compact_input_with(
+    ui: &mut Ui,
+    pal: &GnomeYaruPalette,
+    id_salt: &str,
+    value: &mut String,
+    hint: &str,
+    monospace: bool,
+    clearable: bool,
+    max_chars: usize,
+    width: f32,
+) -> Response {
+    styled_input_custom(
+        ui,
+        pal,
+        value,
+        id_salt,
+        hint,
+        false,
+        monospace,
+        false,
+        clearable,
+        max_chars,
+        width,
+        COMPACT_INPUT_HEIGHT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn styled_input_custom(
     ui: &mut Ui,
     pal: &GnomeYaruPalette,
     value: &mut String,
+    id_salt: &str,
     hint: &str,
     password: bool,
     monospace: bool,
     trailing_lock: bool,
+    clearable: bool,
+    max_chars: usize,
     width: f32,
+    height: f32,
 ) -> Response {
-    let edit_id: Id = ui.make_persistent_id(("bmphone_input", hint));
+    let cap = max_chars.max(1);
+    clamp_chars_in_place(value, cap);
+    let edit_id: Id = ui.make_persistent_id(("bmphone_input", id_salt));
     let has_focus = ui.ctx().memory(|m| m.has_focus(edit_id));
     let ppp = ui.painter().pixels_per_point();
-    let h = TOKENS.input_height;
+    let h = height;
 
-    let (raw_outer_rect, _) = ui.allocate_exact_size(Vec2::new(width.max(48.0), h), Sense::hover());
+    let (raw_outer_rect, _) = ui.allocate_exact_size(Vec2::new(width.max(44.0), h), Sense::hover());
     let outer_rect = raw_outer_rect.round_to_pixels(ppp);
+    let show_clear = clearable && !password && !value.is_empty();
+    let clear_hit_w = if show_clear { 26.0 } else { 0.0 };
+    let bg_hit_rect = Rect::from_min_max(
+        outer_rect.min,
+        Pos2::new(
+            (outer_rect.right() - clear_hit_w).max(outer_rect.left() + 12.0),
+            outer_rect.bottom(),
+        ),
+    );
     let bg_click = ui
-        .interact(outer_rect, edit_id.with("bg"), Sense::click())
+        .interact(bg_hit_rect, edit_id.with("bg"), Sense::click())
         .on_hover_cursor(CursorIcon::Text);
     if bg_click.clicked() {
         ui.memory_mut(|m| m.request_focus(edit_id));
@@ -253,11 +411,16 @@ pub fn styled_input_with(
     };
     let font_id = font_style.resolve(ui.style());
     let row_h = ui.fonts(|f| f.row_height(&font_id)).max(14.0);
-    let box_h = (row_h + 2.0).min(outer_rect.height() - 6.0);
+    let box_h = (row_h + 2.0).min(outer_rect.height() - 4.0);
 
-    let lock_pad = if trailing_lock { 28.0 } else { 0.0 };
-    let left_x = outer_rect.left() + 13.0;
-    let right_x = (outer_rect.right() - 13.0 - lock_pad).max(left_x + 24.0);
+    let trailing_pad = if trailing_lock || show_clear {
+        26.0
+    } else {
+        0.0
+    };
+    let horiz_pad = if h < 36.0 { 10.0 } else { 13.0 };
+    let left_x = outer_rect.left() + horiz_pad;
+    let right_x = (outer_rect.right() - horiz_pad - trailing_pad).max(left_x + 20.0);
     let cy = outer_rect.center().y;
     let text_rect = Rect::from_min_max(
         Pos2::new(left_x, cy - box_h * 0.5),
@@ -269,10 +432,11 @@ pub fn styled_input_with(
             .max_rect(text_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    let text_resp = child_ui
+    let mut text_resp = child_ui
         .add(
             TextEdit::singleline(value)
                 .id(edit_id)
+                .char_limit(cap)
                 .frame(false)
                 .margin(Margin::ZERO)
                 .vertical_align(Align::Center)
@@ -283,10 +447,35 @@ pub fn styled_input_with(
                 .desired_width(text_rect.width()),
         )
         .on_hover_cursor(CursorIcon::Text);
+    clamp_chars_in_place(value, cap);
 
-    if trailing_lock {
-        let lock_center = Pos2::new(outer_rect.right() - 18.0, outer_rect.center().y);
-        paint_lock_badge(ui.painter(), lock_center, 17.0, pal.fg_muted);
+    if show_clear {
+        let btn_center = Pos2::new(outer_rect.right() - 15.0, cy);
+        let clear_rect = Rect::from_center_size(btn_center, Vec2::splat(20.0));
+        let clear_resp = ui
+            .interact(clear_rect, edit_id.with("clear_btn"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Clear");
+        let ch_hover = ui
+            .ctx()
+            .animate_bool_responsive(edit_id.with("clear_h"), clear_resp.hovered());
+        if ch_hover > 0.02 {
+            ui.painter().circle_filled(
+                btn_center,
+                9.0,
+                pal.fg_muted.gamma_multiply(0.18 * ch_hover),
+            );
+        }
+        let x_col = lerp_color(pal.fg_muted, pal.fg_primary, ch_hover);
+        paint_close_x(ui.painter(), btn_center, 8.5, x_col);
+        if clear_resp.clicked() {
+            value.clear();
+            text_resp.mark_changed();
+            ui.memory_mut(|m| m.request_focus(edit_id));
+        }
+    } else if trailing_lock {
+        let lock_center = Pos2::new(outer_rect.right() - 16.0, cy);
+        paint_lock_badge(ui.painter(), lock_center, 15.5, pal.fg_muted);
     }
 
     text_resp
@@ -345,9 +534,20 @@ pub fn bottom_nav_bar<T: Copy + PartialEq>(
             );
         }
 
+        // Inset click hit-zone away from the outer window bottom edge (`7 px`) and rounded corners (`12 px`)
+        // so frameless window edge/corner resize grips always receive clean hover cursors and drags.
+        let left_inset = if idx == 0 { 12.0 } else { 0.0 };
+        let right_inset = if idx + 1 == items.len() { 12.0 } else { 0.0 };
+        let hit_rect = Rect::from_min_max(
+            Pos2::new(col_rect.left() + left_inset, col_rect.top()),
+            Pos2::new(
+                (col_rect.right() - right_inset).max(col_rect.left() + left_inset + 16.0),
+                (col_rect.bottom() - 7.0).max(col_rect.top() + 12.0),
+            ),
+        );
         let nav_id = ui.id().with(("bottom_nav", idx));
         let resp = ui
-            .interact(col_rect, nav_id, Sense::click())
+            .interact(hit_rect, nav_id, Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         let is_selected = *tab_val == current;
         let hover_t = ui

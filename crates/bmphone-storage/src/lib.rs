@@ -11,9 +11,11 @@ pub mod store;
 
 pub use error::StorageError;
 pub use models::{
-    AccountId, AccountProfile, AppPreferences, AudioPreferences, CallDirectionRecord,
-    CallHistoryEntry, CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, DtmfMode,
-    RecentsFilter, SipTransportKind, SrtpPolicy, VisualizerConfig, VisualizerStyle, MAX_UI_SCALE,
-    MIN_UI_SCALE,
+    clamp_chars_in_place, truncate_with_dots, AccountId, AccountProfile, AppPreferences,
+    AudioPreferences, CallDirectionRecord, CallHistoryEntry, CallOutcomeRecord, CodecChoice,
+    ContactEntry, ContactId, DtmfMode, RecentsFilter, SipTransportKind, SrtpPolicy,
+    VisualizerConfig, VisualizerStyle, MAX_ACCOUNT_LABEL_CHARS, MAX_DISPLAY_NAME_CHARS,
+    MAX_HOST_DOMAIN_CHARS, MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS, MAX_SIP_TARGET_CHARS,
+    MAX_SIP_USERNAME_CHARS, MAX_UI_SCALE, MIN_UI_SCALE, UI_SCALE_STEPS_PCT,
 };
 pub use store::{StorageManager, MAX_RECENTS_ENTRIES};

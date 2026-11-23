@@ -1,15 +1,18 @@
-//! MODULE_CONTRACT: Contacts directory view (`render_contacts_tab`) and contact create/edit form (`render_contact_editor`).
-//! INVARIANTS: `#![forbid(unsafe_code)]`; uses standardized `list_row`, `empty_state_card`, `outline_icon_button`, and `solid_button_sized` components.
+//! MODULE_CONTRACT: Contacts directory view (`render_contacts_tab`) and compact contact create/edit form (`render_contact_editor_fields`).
+//! INVARIANTS: `#![forbid(unsafe_code)]`; uses standardized `list_row`, `empty_state_card`, `labeled_input_row`, `styled_input_clearable`, `outline_icon_button`, and `solid_button_sized` components; never renders an empty `card_frame` when search returns zero matches.
 //! SAFETY_AND_RT: Pure immediate-mode UI rendering; dispatches typed `UiCommand` intents.
 
-use bmphone_core::{AppStateSnapshot, ContactEntry, ContactId, StorageManager, UiCommand};
-use egui::{Align, Layout, RichText, ScrollArea, Ui, Vec2};
+use bmphone_core::{
+    truncate_with_dots, AppStateSnapshot, ContactEntry, ContactId, StorageManager, UiCommand,
+    MAX_DISPLAY_NAME_CHARS, MAX_SIP_TARGET_CHARS,
+};
+use egui::{RichText, ScrollArea, Ui, Vec2};
 use egui_phosphor::regular as ph;
 
 use crate::components::{
-    animated_collapsible, card_frame, empty_state_card, list_row, outline_icon_button,
-    outline_pill_button, solid_button, solid_button_sized, styled_input, styled_input_with,
-    ToastKind,
+    animated_collapsible, card_frame, empty_state_card, labeled_control_row, labeled_input_row,
+    list_row, outline_icon_button_enabled, outline_pill_button, solid_button, solid_button_sized,
+    solid_button_sized_enabled, styled_input_clearable, ToastKind,
 };
 use crate::theme::TOKENS;
 use crate::ui::{now_ms, BmphoneApp, ContactDraft, PendingConfirm, PrimaryTab, SettingsSection};
@@ -17,16 +20,23 @@ use crate::ui::{now_ms, BmphoneApp, ContactDraft, PendingConfirm, PrimaryTab, Se
 impl BmphoneApp {
     pub(super) fn render_contacts_tab(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
         let pal = self.palette;
+        let filtered = StorageManager::search_contacts(&snap.contacts, &self.search_or_uri);
+        if let Some(ref edit_id) = self.contact_draft.editing_id {
+            if self.contact_form_open && !filtered.iter().any(|c| &c.id == edit_id) {
+                self.contact_form_open = false;
+            }
+        }
+        let editing_existing = self.contact_form_open && self.contact_draft.editing_id.is_some();
+        let can_toggle_add = !editing_existing;
+
         ui.horizontal(|ui| {
             let gap = ui.spacing().item_spacing.x;
             let search_w = (ui.available_width() - 78.0 - gap - 2.0).max(130.0);
-            let search_resp = styled_input_with(
+            let search_resp = styled_input_clearable(
                 ui,
                 &pal,
                 &mut self.search_or_uri,
                 "Search or enter SIP URI…",
-                false,
-                false,
                 false,
                 search_w,
             );
@@ -50,14 +60,17 @@ impl BmphoneApp {
                 }
             }
 
-            if solid_button_sized(
+            let add_resp = solid_button_sized_enabled(
                 ui,
+                &pal,
                 &format!("{} Add", ph::PLUS),
                 pal.accent_yaru,
                 Vec2::new(78.0, TOKENS.input_height),
-            )
-            .clicked()
-            {
+                can_toggle_add,
+            );
+            if !can_toggle_add {
+                add_resp.on_hover_text("Save or cancel current edit first");
+            } else if add_resp.clicked() {
                 let adding_new = self.contact_form_open && self.contact_draft.editing_id.is_none();
                 if adding_new {
                     self.contact_form_open = false;
@@ -73,44 +86,47 @@ impl BmphoneApp {
             }
         });
 
-        let filtered = StorageManager::search_contacts(&snap.contacts, &self.search_or_uri);
         if !self.search_or_uri.trim().is_empty() && filtered.is_empty() {
+            let quick_target = self.search_or_uri.trim().to_string();
+            let mut dial_quick = false;
             ui.add_space(4.0);
             card_frame(&pal).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Dial '{}'", self.search_or_uri.trim()))
-                            .monospace()
-                            .size(TOKENS.font_sub)
-                            .color(pal.fg_primary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                list_row(
+                    ui,
+                    &pal,
+                    &format!("Dial {}", truncate_with_dots(&quick_target, 28)),
+                    "Quick SIP call",
+                    false,
+                    80.0,
+                    |ui| {
                         if solid_button_sized(
                             ui,
-                            "Call",
+                            &format!("{} Call", ph::PHONE),
                             pal.green_online,
-                            Vec2::new(64.0, TOKENS.row_btn_height),
+                            Vec2::new(74.0, TOKENS.row_btn_height),
                         )
                         .clicked()
                         {
-                            if snap.active_calls.len() >= 2 {
-                                self.push_toast(
-                                    ToastKind::Error,
-                                    "Maximum of 2 call lines reached",
-                                    Some("End or transfer one active call first".to_string()),
-                                );
-                            } else {
-                                let target = self.search_or_uri.trim().to_string();
-                                self.dismiss_call_overlay = false;
-                                self.dispatch(UiCommand::Dial {
-                                    account_id: None,
-                                    target,
-                                });
-                            }
+                            dial_quick = true;
                         }
-                    });
-                });
+                    },
+                );
             });
+            if dial_quick {
+                if snap.active_calls.len() >= 2 {
+                    self.push_toast(
+                        ToastKind::Error,
+                        "Maximum of 2 call lines reached",
+                        Some("End or transfer one active call first".to_string()),
+                    );
+                } else {
+                    self.dismiss_call_overlay = false;
+                    self.dispatch(UiCommand::Dial {
+                        account_id: None,
+                        target: quick_target,
+                    });
+                }
+            }
         }
 
         let adding_new = self.contact_form_open && self.contact_draft.editing_id.is_none();
@@ -121,8 +137,9 @@ impl BmphoneApp {
                     RichText::new("New Directory Contact")
                         .color(pal.fg_primary)
                         .strong()
-                        .size(13.0),
+                        .size(TOKENS.font_body),
                 );
+                ui.add_space(2.0);
                 self.render_contact_editor_fields(ui, snap);
             });
         });
@@ -139,7 +156,7 @@ impl BmphoneApp {
                         ui,
                         &pal,
                         "Your directory is empty",
-                        Some("Save contacts here or directly from Recents."),
+                        Some("Save contacts here or directly from History."),
                         |ui| {
                             if has_no_accounts {
                                 ui.add_space(8.0);
@@ -164,6 +181,10 @@ impl BmphoneApp {
                     return;
                 }
 
+                if filtered.is_empty() {
+                    return;
+                }
+
                 card_frame(&pal).show(ui, |ui| {
                     for (idx, contact) in filtered.iter().enumerate() {
                         if idx > 0 {
@@ -171,6 +192,7 @@ impl BmphoneApp {
                         }
                         let is_editing_this = self.contact_form_open
                             && self.contact_draft.editing_id.as_ref() == Some(&contact.id);
+                        let can_edit_this = !self.contact_form_open || is_editing_this;
                         let mut call_clicked = false;
                         let mut delete_clicked = false;
                         let mut edit_clicked = false;
@@ -179,37 +201,65 @@ impl BmphoneApp {
                         list_row(
                             ui,
                             &pal,
-                            &contact.display_name,
-                            &contact.target,
+                            &truncate_with_dots(&contact.display_name, 30),
+                            &truncate_with_dots(&contact.target, 38),
                             true,
                             156.0,
                             |ui| {
-                                if solid_button_sized(
+                                let call_resp = solid_button_sized_enabled(
                                     ui,
+                                    &pal,
                                     &format!("{} Call", ph::PHONE),
                                     pal.green_online,
                                     Vec2::new(74.0, btn_h),
-                                )
-                                .clicked()
-                                {
+                                    can_edit_this,
+                                );
+                                if !can_edit_this {
+                                    call_resp.on_hover_text("Save or cancel current edit first");
+                                } else if call_resp.clicked() {
                                     call_clicked = true;
                                 }
-                                if outline_icon_button(ui, &pal, ph::TRASH, btn_h, false, true)
-                                    .on_hover_text("Delete contact")
-                                    .clicked()
+
+                                let del_tip = if can_edit_this {
+                                    "Delete contact"
+                                } else {
+                                    "Save or cancel current edit first"
+                                };
+                                if outline_icon_button_enabled(
+                                    ui,
+                                    &pal,
+                                    ph::TRASH,
+                                    btn_h,
+                                    false,
+                                    true,
+                                    can_edit_this,
+                                )
+                                .on_hover_text(del_tip)
+                                .clicked()
+                                    && can_edit_this
                                 {
                                     delete_clicked = true;
                                 }
-                                if outline_icon_button(
+
+                                let edit_tip = if is_editing_this {
+                                    "Close editor"
+                                } else if can_edit_this {
+                                    "Edit contact"
+                                } else {
+                                    "Save or cancel current edit first"
+                                };
+                                if outline_icon_button_enabled(
                                     ui,
                                     &pal,
                                     ph::PENCIL_SIMPLE,
                                     btn_h,
                                     is_editing_this,
                                     false,
+                                    can_edit_this,
                                 )
-                                .on_hover_text("Edit contact")
+                                .on_hover_text(edit_tip)
                                 .clicked()
+                                    && can_edit_this
                                 {
                                     edit_clicked = true;
                                 }
@@ -258,9 +308,10 @@ impl BmphoneApp {
                             ("inline_contact_edit", &contact.id.0),
                             row_open,
                             |ui| {
-                                ui.add_space(6.0);
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(4.0);
                                 self.render_contact_editor_fields(ui, snap);
-                                ui.add_space(2.0);
                             },
                         );
                     }
@@ -270,21 +321,29 @@ impl BmphoneApp {
 
     fn render_contact_editor_fields(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
         let pal = self.palette;
-        styled_input(
+        labeled_input_row(
             ui,
             &pal,
+            "contact_display_name",
+            "Name",
             &mut self.contact_draft.display_name,
-            "Display Name (e.g. Alexey Kovalev)",
+            "e.g. Alexey Kovalev",
             false,
             false,
+            true,
+            MAX_DISPLAY_NAME_CHARS,
         );
-        styled_input(
+        labeled_input_row(
             ui,
             &pal,
+            "contact_target_uri",
+            "Number / URI",
             &mut self.contact_draft.target,
-            "Extension or SIP URI (e.g. 1004@pbx.lan)",
+            "e.g. 1004 or user@pbx.lan",
             false,
             false,
+            true,
+            MAX_SIP_TARGET_CHARS,
         );
 
         if !snap.accounts.is_empty() {
@@ -293,32 +352,38 @@ impl BmphoneApp {
                 .preferred_account
                 .as_ref()
                 .and_then(|id| snap.accounts.iter().find(|a| &a.profile.id == id))
-                .map(|a| a.profile.label.as_str())
-                .unwrap_or("Default Outbound Line");
-            egui::ComboBox::from_id_salt("contact-pref-acc")
-                .selected_text(format!("Line: {selected_lbl}"))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.contact_draft.preferred_account,
-                        None,
-                        "Default Outbound Line",
-                    );
-                    for acc in &snap.accounts {
+                .map(|a| truncate_with_dots(&a.profile.label, 24))
+                .unwrap_or_else(|| "Default Outbound Line".to_string());
+            labeled_control_row(ui, &pal, "SIP Line", true, |ui, ctrl_w| {
+                egui::ComboBox::from_id_salt("contact-pref-acc")
+                    .width(ctrl_w)
+                    .selected_text(selected_lbl)
+                    .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut self.contact_draft.preferred_account,
-                            Some(acc.profile.id.clone()),
-                            &acc.profile.label,
+                            None,
+                            "Default Outbound Line",
                         );
-                    }
-                });
+                        for acc in &snap.accounts {
+                            ui.selectable_value(
+                                &mut self.contact_draft.preferred_account,
+                                Some(acc.profile.id.clone()),
+                                truncate_with_dots(&acc.profile.label, 24),
+                            );
+                        }
+                    });
+            });
         }
 
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
         ui.columns(2, |cols| {
             if solid_button(
                 &mut cols[0],
                 &format!("{}  Save", ph::FLOPPY_DISK),
                 pal.accent_yaru,
-                36.0,
+                TOKENS.form_btn_height,
             )
             .clicked()
             {
@@ -343,7 +408,7 @@ impl BmphoneApp {
                 &pal,
                 &format!("{}  Cancel", ph::X),
                 false,
-                36.0,
+                TOKENS.form_btn_height,
             )
             .clicked()
             {

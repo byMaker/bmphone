@@ -1,6 +1,6 @@
-//! MODULE_CONTRACT: Linux desktop binary entrypoint (`bmphone`) wiring single-instance D-Bus activation, `OsKeyringCredentialStore`, `LinuxTrayBackend` (SNI/AppIndicator), `LinuxNotificationBackend`, `LinuxThemeDetector`, `PhoneController`, Linux UI fonts, and the frameless rounded Ubuntu GNOME `eframe` window.
-//! INVARIANTS: `#![forbid(unsafe_code)]`; zero `.unwrap()`/`.expect()` in production paths; background repaint heartbeat keeps SIP/tray/notification polling responsive even when the window is hidden on Wayland.
-//! SAFETY_AND_RT: Main thread drives `eframe::run_native`; all network, keyring, and D-Bus IPC run asynchronously off the render path.
+//! MODULE_CONTRACT: Linux desktop binary entrypoint (`bmphone`) wiring single-instance D-Bus activation, `OsKeyringCredentialStore`, `LinuxTrayBackend` (SNI/AppIndicator), `LinuxNotificationBackend`, `LinuxThemeDetector`, `PhoneController`, Linux UI fonts, and re-openable Wayland/X11 `eframe` window sessions for background tray mode.
+//! INVARIANTS: `#![forbid(unsafe_code)]`; zero `.unwrap()`/`.expect()` in production paths; closing `[×]` with `close_to_tray` destroys the Wayland/X11 surface cleanly (`0%` background GPU) while keeping SIP/tray/single-instance polling alive to reopen on demand.
+//! SAFETY_AND_RT: Main thread drives `eframe::run_native` (`run_and_return`) and background idle sleep; all network, keyring, and D-Bus IPC run asynchronously off the render path.
 
 #![forbid(unsafe_code)]
 
@@ -12,7 +12,7 @@ mod visualizer;
 use std::env;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -25,6 +25,22 @@ use bmphone_core::{
 };
 
 use crate::ui::BmphoneApp;
+
+struct EframeWindowShell {
+    app: Arc<Mutex<BmphoneApp>>,
+}
+
+impl eframe::App for EframeWindowShell {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Ok(mut app) = self.app.lock() {
+            eframe::App::update(&mut *app, ctx, frame);
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -83,68 +99,137 @@ fn main() -> ExitCode {
         }
     };
 
-    let boot_scale = controller
-        .snapshot()
-        .preferences
-        .ui_scale
-        .clamp(bmphone_core::MIN_UI_SCALE, bmphone_core::MAX_UI_SCALE);
-
     let theme_detector = Arc::new(LinuxThemeDetector::new());
     let system_fonts = load_linux_ui_fonts();
+    let window_icon = Arc::new(theme::build_window_icon());
+    let shared_app = Arc::new(Mutex::new(BmphoneApp::new(
+        controller,
+        theme_detector,
+        single_instance,
+    )));
 
-    let viewport = egui::ViewportBuilder::default()
-        .with_title("bmphone")
-        .with_app_id("bmphone")
-        .with_decorations(false)
-        .with_transparent(true)
-        .with_resizable(true)
-        .with_inner_size([420.0 * boot_scale, 640.0 * boot_scale])
-        .with_min_inner_size([384.0 * boot_scale, 560.0 * boot_scale])
-        .with_max_inner_size([840.0 * boot_scale, 1280.0 * boot_scale])
-        .with_icon(Arc::new(theme::build_window_icon()));
+    loop {
+        let (logical_size, scale) = match shared_app.lock() {
+            Ok(guard) => {
+                if guard.should_quit() {
+                    break;
+                }
+                guard.viewport_geometry()
+            }
+            Err(_) => return ExitCode::FAILURE,
+        };
 
-    let native_options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
+        let viewport = egui::ViewportBuilder::default()
+            .with_title("bmphone")
+            .with_app_id("bmphone")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(true)
+            .with_inner_size([logical_size.x * scale, logical_size.y * scale])
+            .with_min_inner_size([384.0 * scale, 560.0 * scale])
+            .with_max_inner_size([840.0 * scale, 1280.0 * scale])
+            .with_icon(Arc::clone(&window_icon));
 
-    let stop_heartbeat = Arc::new(AtomicBool::new(false));
-    let stop_hb_worker = Arc::clone(&stop_heartbeat);
+        let fonts_for_session = system_fonts.clone();
+        let app_for_session = Arc::clone(&shared_app);
 
-    let res = eframe::run_native(
-        "bmphone",
-        native_options,
-        Box::new(move |cc| {
-            theme::install_ui_fonts(&cc.egui_ctx, system_fonts);
-            cc.egui_ctx.set_zoom_factor(boot_scale);
+        // Run each window session on its own dedicated thread with `with_any_thread(true)` and
+        // non-blocking `vsync: false`. When the window closes (`[×]`), the thread exits and drops
+        // `eframe`'s thread-local `EventLoop`, closing the Wayland/X11 display socket FD in the OS
+        // kernel immediately so GNOME Shell / X11 unmaps the surface with zero hang.
+        let gui_join = thread::Builder::new()
+            .name("bmphone-gui-window".to_string())
+            .spawn(move || -> Result<(), String> {
+                let native_options = eframe::NativeOptions {
+                    viewport,
+                    vsync: false,
+                    run_and_return: true,
+                    event_loop_builder: Some(Box::new(|builder| {
+                        winit::platform::wayland::EventLoopBuilderExtWayland::with_any_thread(
+                            builder, true,
+                        );
+                        winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(
+                            builder, true,
+                        );
+                    })),
+                    ..Default::default()
+                };
 
-            let egui_ctx = cc.egui_ctx.clone();
-            let _ = thread::Builder::new()
-                .name("bmphone-ui-heartbeat".to_string())
-                .spawn(move || {
-                    while !stop_hb_worker.load(Ordering::Acquire) {
-                        thread::sleep(Duration::from_millis(250));
-                        egui_ctx.request_repaint();
-                    }
-                });
+                let stop_heartbeat = Arc::new(AtomicBool::new(false));
+                let stop_hb_worker = Arc::clone(&stop_heartbeat);
 
-            Ok(Box::new(BmphoneApp::new(
-                &cc.egui_ctx,
-                controller,
-                theme_detector,
-                single_instance,
-            )))
-        }),
-    );
+                let res = eframe::run_native(
+                    "bmphone",
+                    native_options,
+                    Box::new(move |cc| {
+                        theme::install_ui_fonts(&cc.egui_ctx, fonts_for_session);
+                        if let Ok(mut app) = app_for_session.lock() {
+                            app.prepare_for_window(&cc.egui_ctx);
+                        }
 
-    stop_heartbeat.store(true, Ordering::Release);
-    match res {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("bmphone GUI error: {err}");
-            ExitCode::FAILURE
+                        let egui_ctx = cc.egui_ctx.clone();
+                        let _ = thread::Builder::new()
+                            .name("bmphone-ui-heartbeat".to_string())
+                            .spawn(move || {
+                                while !stop_hb_worker.load(Ordering::Acquire) {
+                                    thread::sleep(Duration::from_millis(250));
+                                    if !stop_hb_worker.load(Ordering::Acquire) {
+                                        egui_ctx.request_repaint();
+                                    }
+                                }
+                            });
+
+                        Ok(Box::new(EframeWindowShell {
+                            app: app_for_session,
+                        }))
+                    }),
+                );
+
+                stop_heartbeat.store(true, Ordering::Release);
+                res.map_err(|e| e.to_string())
+            });
+
+        match gui_join {
+            Ok(handle) => match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    eprintln!("bmphone GUI error: {err}");
+                    return ExitCode::FAILURE;
+                }
+                Err(_) => {
+                    eprintln!("bmphone GUI thread panicked");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Err(err) => {
+                eprintln!("bmphone error spawning GUI thread: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+
+        let already_quitting = match shared_app.lock() {
+            Ok(guard) => guard.should_quit(),
+            Err(_) => true,
+        };
+        if already_quitting {
+            break;
+        }
+
+        // Window closed with `close_to_tray == true`: stay alive in background until tray `Show`,
+        // GNOME Dash launch (`SingleInstance`), incoming SIP call, or tray `Quit`.
+        loop {
+            thread::sleep(Duration::from_millis(40));
+            let wake_or_quit = match shared_app.lock() {
+                Ok(mut app) => app.poll_while_hidden(),
+                Err(_) => return ExitCode::FAILURE,
+            };
+            if wake_or_quit {
+                break;
+            }
         }
     }
+
+    ExitCode::SUCCESS
 }
 
 fn run_headless_check(paths: &AppPaths) -> ExitCode {

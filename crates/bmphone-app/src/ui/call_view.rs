@@ -3,7 +3,8 @@
 //! SAFETY_AND_RT: Pure immediate-mode UI rendering; dispatches typed `UiCommand` intents.
 
 use bmphone_core::{
-    ActiveCallLine, AppStateSnapshot, CallLinePhase, LastCallOutcome, TerminalCallState, UiCommand,
+    truncate_with_dots, ActiveCallLine, AppStateSnapshot, CallDirectionRecord, CallLinePhase,
+    LastCallOutcome, TerminalCallState, UiCommand, MAX_SIP_TARGET_CHARS,
 };
 use egui::{
     Align, Color32, Context, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, Sense,
@@ -13,7 +14,7 @@ use egui_phosphor::regular as ph;
 
 use crate::components::{
     card_frame, icon_badge, outline_icon_button, outline_pill_button, outline_pill_sized,
-    solid_button, solid_button_enabled, styled_input_with,
+    solid_button, solid_button_enabled, styled_input_clearable,
 };
 use crate::theme::TOKENS;
 use crate::ui::{now_ms, BmphoneApp};
@@ -181,24 +182,40 @@ impl BmphoneApp {
 
         // Top Call Details Header: Row 1 = Peer identity on left + AEC toggle on right
         ui.horizontal(|ui| {
-            let name = selected
-                .peer_display
-                .as_deref()
-                .unwrap_or(&selected.peer_target);
-            ui.label(
-                RichText::new(name)
-                    .size(TOKENS.font_hero)
-                    .color(pal.fg_primary)
-                    .strong(),
+            let name = truncate_with_dots(
+                selected
+                    .peer_display
+                    .as_deref()
+                    .unwrap_or(&selected.peer_target),
+                24,
             );
-            if show_target_sub {
-                ui.label(
-                    RichText::new(&selected.peer_target)
-                        .monospace()
-                        .size(12.0)
-                        .color(pal.fg_muted),
-                );
-            }
+            let identity_max_w = (ui.available_width() - 86.0).max(120.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(identity_max_w, 28.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(name)
+                                .size(TOKENS.font_hero)
+                                .color(pal.fg_primary)
+                                .strong(),
+                        )
+                        .truncate(),
+                    );
+                    if show_target_sub {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(truncate_with_dots(&selected.peer_target, 28))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(pal.fg_muted),
+                            )
+                            .truncate(),
+                        );
+                    }
+                },
+            );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let aec_on = snap.preferences.audio.aec3_enabled;
@@ -211,9 +228,7 @@ impl BmphoneApp {
                     Vec2::new(76.0, TOKENS.chip_height),
                     11.5,
                 )
-                .on_hover_text(
-                    "Toggle internal AEC3 echo cancellation live (OFF = clean direct audio)",
-                )
+                .on_hover_text("Toggle echo cancellation")
                 .clicked()
                 {
                     self.dispatch(UiCommand::SetAecEnabled { enabled: !aec_on });
@@ -244,7 +259,10 @@ impl BmphoneApp {
                 .as_deref()
                 .unwrap_or("Negotiating");
             let sec_str = if selected.srtp_active { " · SRTP" } else { "" };
-            let meta = format!("· {} · {codec_str}{sec_str}", selected.account_label);
+            let meta = format!(
+                "· {} · {codec_str}{sec_str}",
+                truncate_with_dots(&selected.account_label, 18)
+            );
             ui.add(
                 egui::Label::new(
                     RichText::new(meta)
@@ -255,8 +273,8 @@ impl BmphoneApp {
             );
         });
 
-        // Keyboard DTMF input when DTMF drawer is open
-        if self.show_incall_dtmf && !ctx.wants_keyboard_input() {
+        // Keyboard DTMF input (`0-9, *, #`) during an active call whenever no text box holds focus
+        if !ctx.wants_keyboard_input() {
             let events = ctx.input(|i| i.events.clone());
             for ev in events {
                 if let egui::Event::Text(text) = ev {
@@ -505,13 +523,11 @@ impl BmphoneApp {
                             let input_w =
                                 (full_w - btn_sz * extra_btns - gap * extra_btns).max(110.0);
 
-                            let inp_resp = styled_input_with(
+                            let inp_resp = styled_input_clearable(
                                 ui,
                                 &pal,
                                 &mut self.transfer_target,
                                 "Enter or dial number to transfer…",
-                                false,
-                                false,
                                 false,
                                 input_w,
                             );
@@ -582,7 +598,11 @@ impl BmphoneApp {
                                             )
                                             .clicked()
                                             {
-                                                self.transfer_target.push(ch);
+                                                if self.transfer_target.chars().count()
+                                                    < MAX_SIP_TARGET_CHARS
+                                                {
+                                                    self.transfer_target.push(ch);
+                                                }
                                                 self.dispatch(UiCommand::PlayDtmfFeedback {
                                                     digit: ch,
                                                 });
@@ -663,30 +683,42 @@ impl BmphoneApp {
                     .inner_margin(Margin::symmetric(12, 4))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new(format!("Incoming Call · {}", call.account_label))
-                                .size(12.0)
-                                .color(pal.fg_muted),
+                            RichText::new(format!(
+                                "Incoming Call · {}",
+                                truncate_with_dots(&call.account_label, 20)
+                            ))
+                            .size(12.0)
+                            .color(pal.fg_muted),
                         );
                     });
 
                 ui.add_space(18.0);
-                let title = call.peer_display.as_deref().unwrap_or(&call.peer_target);
-                ui.label(
-                    RichText::new(title)
-                        .size(TOKENS.font_heading)
-                        .color(pal.fg_primary)
-                        .strong(),
+                let title = truncate_with_dots(
+                    call.peer_display.as_deref().unwrap_or(&call.peer_target),
+                    28,
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .size(TOKENS.font_heading)
+                            .color(pal.fg_primary)
+                            .strong(),
+                    )
+                    .truncate(),
                 );
                 if call
                     .peer_display
                     .as_deref()
                     .is_some_and(|disp| !disp.eq_ignore_ascii_case(&call.peer_target))
                 {
-                    ui.label(
-                        RichText::new(&call.peer_target)
-                            .monospace()
-                            .size(TOKENS.font_sub)
-                            .color(pal.fg_muted),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(truncate_with_dots(&call.peer_target, 36))
+                                .monospace()
+                                .size(TOKENS.font_sub)
+                                .color(pal.fg_muted),
+                        )
+                        .truncate(),
                     );
                 }
                 ui.add_space(24.0);
@@ -736,17 +768,24 @@ impl BmphoneApp {
         ui.multiply_opacity(fade_out);
 
         let (icon, accent, heading, detail) = match outcome.state {
-            TerminalCallState::Ended => (
-                ph::CHECK_CIRCLE,
-                pal.green_online,
-                "Call Ended",
-                format!(
-                    "Duration {:02}:{:02} · {}",
-                    outcome.duration_secs / 60,
-                    outcome.duration_secs % 60,
-                    outcome.account_label
-                ),
-            ),
+            TerminalCallState::Ended => {
+                let (ended_icon, ended_col) = if outcome.direction == CallDirectionRecord::Inbound {
+                    (ph::PHONE_INCOMING, pal.blue_peer)
+                } else {
+                    (ph::PHONE_OUTGOING, pal.green_online)
+                };
+                (
+                    ended_icon,
+                    ended_col,
+                    "Call Ended",
+                    format!(
+                        "Duration {:02}:{:02} · {}",
+                        outcome.duration_secs / 60,
+                        outcome.duration_secs % 60,
+                        outcome.account_label
+                    ),
+                )
+            }
             TerminalCallState::Cancelled => (
                 ph::PHONE_SLASH,
                 pal.fg_muted,
@@ -809,26 +848,35 @@ impl BmphoneApp {
                 );
 
                 ui.add_space(10.0);
-                let title = outcome
-                    .peer_display
-                    .as_deref()
-                    .unwrap_or(&outcome.peer_target);
-                ui.label(
-                    RichText::new(title)
-                        .size(TOKENS.font_heading)
-                        .color(pal.fg_primary)
-                        .strong(),
+                let title = truncate_with_dots(
+                    outcome
+                        .peer_display
+                        .as_deref()
+                        .unwrap_or(&outcome.peer_target),
+                    28,
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .size(TOKENS.font_heading)
+                            .color(pal.fg_primary)
+                            .strong(),
+                    )
+                    .truncate(),
                 );
                 if outcome
                     .peer_display
                     .as_deref()
                     .is_some_and(|disp| !disp.eq_ignore_ascii_case(&outcome.peer_target))
                 {
-                    ui.label(
-                        RichText::new(&outcome.peer_target)
-                            .monospace()
-                            .size(TOKENS.font_sub)
-                            .color(pal.fg_muted),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(truncate_with_dots(&outcome.peer_target, 36))
+                                .monospace()
+                                .size(TOKENS.font_sub)
+                                .color(pal.fg_muted),
+                        )
+                        .truncate(),
                     );
                 }
 

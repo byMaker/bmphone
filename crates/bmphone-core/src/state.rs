@@ -177,6 +177,7 @@ pub struct AppStateSnapshot {
     pub audio_devices: AudioDeviceList,
     pub mic_vu_level: f32,
     pub mic_test_phase: MicTestPhase,
+    pub tone_playing: bool,
     pub aec_delay_ms: u16,
     pub aec_erle_db: f32,
     pub logs: Vec<LogEntry>,
@@ -286,6 +287,7 @@ pub enum UiCommand {
     PreviewRingtone {
         ringtone_id: String,
     },
+    StopAudioPreview,
     SetAudioMonitorActive {
         active: bool,
     },

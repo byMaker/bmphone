@@ -1,10 +1,10 @@
-//! MODULE_CONTRACT: Full-canvas `egui::Painter` background voice visualizer rendering a dense edge-to-edge undulating dot fabric overlaid with gap-free opposing 16-band horizontal dot-matrix frequency bars (`SpectrumBars` and `CenterWings`) and always-visible baseline edge markers.
+//! MODULE_CONTRACT: Full-canvas `egui::Painter` background voice visualizer rendering a dense edge-to-edge undulating dot fabric overlaid with gap-free opposing 16-band horizontal dot-matrix `SpectrumBars` (`100 Hz -> 14 kHz`), always-visible baseline edge markers, and exact ITU-T Q.23 dual-band DTMF keypress impulses (`697..941 Hz` + `1209..1633 Hz`).
 //! INVARIANTS: `#![forbid(unsafe_code)]`; renders strictly using crisp micro-dots (`painter.circle_filled`) without frame borders or text labels; every row across 100% of the grid height always renders at least a 1-dot minimum marker on both left (`TX`) and right (`RX`) edges with strictly contiguous inward bar fill (zero horizontal or vertical gaps).
 //! SAFETY_AND_RT: Immediate-mode UI painter operating on pre-allocated `VisualizerMotionState` + lock-free `VoiceVisSnapshot`; zero heap allocations per rendered frame or dot.
 
 use std::f32::consts::PI;
 
-use bmphone_core::{VisualizerConfig, VisualizerStyle, VoiceVisSnapshot, VIS_SPECTRUM_BANDS};
+use bmphone_core::{dtmf_frequencies_hz, VisualizerConfig, VoiceVisSnapshot, VIS_SPECTRUM_BANDS};
 use egui::{Color32, Pos2, Rect};
 
 use crate::theme::GnomeYaruPalette;
@@ -12,11 +12,30 @@ use crate::theme::GnomeYaruPalette;
 const MAX_GRID_COLS: usize = 88;
 const MAX_GRID_ROWS: usize = 128;
 const MAX_PULSES: usize = 8;
+const MAX_DTMF_IMPULSES: usize = 6;
+const DTMF_IMPULSE_LIFETIME_SECS: f32 = 0.52;
+const DTMF_BAND_SIGMA_V: f32 = 0.0175;
 const DOT_PITCH_PX: f32 = 10.5;
 /// Global 70% opacity (30% transparency) applied uniformly across the entire dot grid.
 const GRID_OPACITY: f32 = 0.70;
 
-/// Persistent 60-FPS animation state for 16-band opposing spectrum bars and directional wave motion.
+#[derive(Debug, Clone, Copy, Default)]
+struct DtmfImpulse {
+    active: bool,
+    inbound: bool,
+    v_low: f32,
+    v_high: f32,
+    age: f32,
+}
+
+/// Maps an exact frequency `freq_hz` (`100 Hz .. 14 000 Hz`) onto the normalized `SpectrumBars`
+/// logarithmic vertical axis `v_up` (`0.0` at bottom `100 Hz` -> `1.0` at top `14 000 Hz`).
+pub fn freq_hz_to_vertical_pos(freq_hz: f32) -> f32 {
+    let clamped = freq_hz.clamp(100.0, 14_000.0);
+    ((clamped / 100.0).ln() / 140.0_f32.ln()).clamp(0.0, 1.0)
+}
+
+/// Persistent 60-FPS animation state for 16-band opposing spectrum bars, directional wave motion, and ITU-T Q.23 DTMF impulses.
 #[derive(Debug, Clone)]
 pub struct VisualizerMotionState {
     last_time: Option<f64>,
@@ -30,12 +49,16 @@ pub struct VisualizerMotionState {
     pub rx_bands: [f32; VIS_SPECTRUM_BANDS],
     last_tx_seq: u64,
     last_rx_seq: u64,
+    last_tx_dtmf_seq: u64,
+    last_rx_dtmf_seq: u64,
     tx_pulses: [(f32, f32); MAX_PULSES],
     tx_cursor: usize,
     tx_since_spawn: f32,
     rx_pulses: [(f32, f32); MAX_PULSES],
     rx_cursor: usize,
     rx_since_spawn: f32,
+    dtmf_impulses: [DtmfImpulse; MAX_DTMF_IMPULSES],
+    dtmf_cursor: usize,
 }
 
 impl Default for VisualizerMotionState {
@@ -52,19 +75,54 @@ impl Default for VisualizerMotionState {
             rx_bands: [0.0; VIS_SPECTRUM_BANDS],
             last_tx_seq: 0,
             last_rx_seq: 0,
+            last_tx_dtmf_seq: 0,
+            last_rx_dtmf_seq: 0,
             tx_pulses: [(2.0, 0.0); MAX_PULSES],
             tx_cursor: 0,
             tx_since_spawn: 0.25,
             rx_pulses: [(2.0, 0.0); MAX_PULSES],
             rx_cursor: 0,
             rx_since_spawn: 0.25,
+            dtmf_impulses: [DtmfImpulse::default(); MAX_DTMF_IMPULSES],
+            dtmf_cursor: 0,
         }
     }
 }
 
 impl VisualizerMotionState {
-    /// Advances fast two-stage 16-band envelopes (`24 ms` attack, `150 ms` release, `20 ms` glide)
-    /// and directional cloth wave pulses to `time_secs`.
+    /// Returns `true` while any ITU-T Q.23 DTMF keypress animation is still decaying on the canvas.
+    pub fn has_active_dtmf(&self) -> bool {
+        self.dtmf_impulses.iter().any(|imp| imp.active)
+    }
+
+    fn spawn_dtmf_impulse(&mut self, digit: char, inbound: bool) {
+        let Some((low_hz, high_hz)) = dtmf_frequencies_hz(digit) else {
+            return;
+        };
+        let v_low = freq_hz_to_vertical_pos(low_hz);
+        let v_high = freq_hz_to_vertical_pos(high_hz);
+        self.dtmf_impulses[self.dtmf_cursor] = DtmfImpulse {
+            active: true,
+            inbound,
+            v_low,
+            v_high,
+            age: 0.0,
+        };
+        self.dtmf_cursor = (self.dtmf_cursor + 1) % MAX_DTMF_IMPULSES;
+
+        if inbound {
+            self.rx_pulses[self.rx_cursor] = (0.0, 0.92);
+            self.rx_cursor = (self.rx_cursor + 1) % MAX_PULSES;
+            self.rx_since_spawn = 0.0;
+        } else {
+            self.tx_pulses[self.tx_cursor] = (0.0, 0.92);
+            self.tx_cursor = (self.tx_cursor + 1) % MAX_PULSES;
+            self.tx_since_spawn = 0.0;
+        }
+    }
+
+    /// Advances fast two-stage 16-band envelopes (`24 ms` attack, `150 ms` release, `20 ms` glide),
+    /// directional cloth wave pulses, and ITU-T Q.23 dual-band DTMF impulses to `time_secs`.
     pub fn step(&mut self, time_secs: f64, vis: &VoiceVisSnapshot, gain: f32) {
         let first_step = self.last_time.is_none();
         let dt = self
@@ -104,6 +162,14 @@ impl VisualizerMotionState {
                 pulse.0 += dt * 1.20;
             }
         }
+        for imp in &mut self.dtmf_impulses {
+            if imp.active {
+                imp.age += dt;
+                if imp.age >= DTMF_IMPULSE_LIFETIME_SECS {
+                    imp.active = false;
+                }
+            }
+        }
 
         self.tx_since_spawn = (self.tx_since_spawn + dt).min(1.0);
         self.rx_since_spawn = (self.rx_since_spawn + dt).min(1.0);
@@ -111,6 +177,8 @@ impl VisualizerMotionState {
         if first_step {
             self.last_tx_seq = vis.tx_frame_seq;
             self.last_rx_seq = vis.rx_frame_seq;
+            self.last_tx_dtmf_seq = vis.tx_dtmf_seq;
+            self.last_rx_dtmf_seq = vis.rx_dtmf_seq;
         } else {
             if vis.tx_frame_seq != self.last_tx_seq {
                 self.last_tx_seq = vis.tx_frame_seq;
@@ -128,7 +196,79 @@ impl VisualizerMotionState {
                     self.rx_since_spawn = 0.0;
                 }
             }
+            if vis.tx_dtmf_seq != self.last_tx_dtmf_seq {
+                self.last_tx_dtmf_seq = vis.tx_dtmf_seq;
+                if vis.tx_dtmf_digit != 0 {
+                    self.spawn_dtmf_impulse(vis.tx_dtmf_digit as char, false);
+                }
+            }
+            if vis.rx_dtmf_seq != self.last_rx_dtmf_seq {
+                self.last_rx_dtmf_seq = vis.rx_dtmf_seq;
+                if vis.rx_dtmf_digit != 0 {
+                    self.spawn_dtmf_impulse(vis.rx_dtmf_digit as char, true);
+                }
+            }
         }
+    }
+
+    /// Evaluates narrow-band ITU-T Q.23 dual-frequency bar excitation `(tx_dtmf_level, rx_dtmf_level)`
+    /// at normalized vertical coordinate `v_up` (`0.0..=1.0`).
+    fn sample_dtmf_bands_at_row(&self, v_up: f32) -> (f32, f32) {
+        let mut tx = 0.0_f32;
+        let mut rx = 0.0_f32;
+        let inv_two_sigma_sq = 1.0 / (2.0 * DTMF_BAND_SIGMA_V * DTMF_BAND_SIGMA_V);
+
+        for imp in &self.dtmf_impulses {
+            if !imp.active {
+                continue;
+            }
+            let env = dtmf_bar_envelope(imp.age);
+            if env <= 0.001 {
+                continue;
+            }
+            let d_low = v_up - imp.v_low;
+            let d_high = v_up - imp.v_high;
+            let g_low = (-d_low * d_low * inv_two_sigma_sq).exp();
+            let g_high = (-d_high * d_high * inv_two_sigma_sq).exp();
+            let level = (g_low.max(g_high) * env).clamp(0.0, 1.0);
+            if imp.inbound {
+                rx = rx.max(level);
+            } else {
+                tx = tx.max(level);
+            }
+        }
+        (tx, rx)
+    }
+
+    /// Computes elastic spring displacement `(dx, dy, glow)` across the dot fabric produced by active DTMF keypresses.
+    fn dtmf_elastic_cloth_ripple(&self, u: f32, v_up: f32) -> (f32, f32, f32) {
+        let mut dx = 0.0_f32;
+        let mut dy = 0.0_f32;
+        let mut glow = 0.0_f32;
+
+        for imp in &self.dtmf_impulses {
+            if !imp.active {
+                continue;
+            }
+            let progress = (imp.age / DTMF_IMPULSE_LIFETIME_SECS).clamp(0.0, 1.0);
+            let life_fade = (1.0 - progress).powi(2);
+            let travel_u = if imp.inbound { 1.0 - u } else { u };
+            let front = imp.age * 2.45;
+            let dist = travel_u - front;
+            let wave_packet = (-(dist * dist) * 26.0).exp();
+            // Underdamped spring oscillation around the wavefront + vertical focus near the two Q.23 bands
+            let spring = (dist * 22.0 - imp.age * 34.0).sin() * wave_packet * life_fade;
+            let band_focus = 0.42
+                + 0.58
+                    * ((-(v_up - imp.v_low).powi(2) * 140.0).exp()
+                        + (-(v_up - imp.v_high).powi(2) * 140.0).exp())
+                    .min(1.0);
+            let dir_sign = if imp.inbound { -1.0 } else { 1.0 };
+            dx += dir_sign * spring * band_focus * 2.1;
+            dy += spring * (0.75 + 0.85 * band_focus) * 3.4;
+            glow = glow.max((wave_packet * life_fade * band_focus).clamp(0.0, 1.0));
+        }
+        (dx, dy, glow)
     }
 
     fn pulse_field_left_to_right(&self, u: f32) -> f32 {
@@ -180,32 +320,30 @@ fn couple_bands(bands: &[f32; VIS_SPECTRUM_BANDS]) -> [f32; VIS_SPECTRUM_BANDS] 
     out
 }
 
-/// Maps normalized vertical stage height `v_up` (`0.0` at stage bottom -> `1.0` at stage top)
-/// onto a continuous band coordinate in `0.0..=15.0` according to `style`.
-fn band_coord_for_vertical(style: VisualizerStyle, v_up: f32) -> f32 {
-    let v = v_up.clamp(0.0, 1.0);
-    match style {
-        VisualizerStyle::SpectrumBars => v * ((VIS_SPECTRUM_BANDS - 1) as f32),
-        VisualizerStyle::CenterWings => {
-            // Stage equator (`v_up = 0.5`) anchors vocal core (`~850 Hz`, band 6.5);
-            // upper wing fans smoothly to `14 kHz` (`15.0`), lower wing fans to `100 Hz` (`0.0`).
-            if v >= 0.5 {
-                6.5 + (v - 0.5) * 2.0 * 8.5
-            } else {
-                6.5 - (0.5 - v) * 2.0 * 6.5
-            }
-        }
+fn dtmf_bar_envelope(age: f32) -> f32 {
+    if !(0.0..DTMF_IMPULSE_LIFETIME_SECS).contains(&age) {
+        return 0.0;
+    }
+    if age < 0.024 {
+        // Immediate zero-latency tactile onset (0.82) rising to an elastic 0.96 crest
+        let r = age / 0.024;
+        0.82 + 0.14 * (0.5 * (1.0 - (PI * r).cos()))
+    } else if age < 0.150 {
+        // Sustained ITU-T Q.23 tone burst plateau (110..150 ms)
+        let settle = (age - 0.024) / 0.126;
+        0.96 - 0.10 * settle
+    } else {
+        let rem = ((DTMF_IMPULSE_LIFETIME_SECS - age) / (DTMF_IMPULSE_LIFETIME_SECS - 0.150))
+            .clamp(0.0, 1.0);
+        0.86 * rem * rem
     }
 }
 
-/// Smoothly interpolates a 16-band spectrum at normalized vertical position `v_up` (`0.0..=1.0`)
+/// Smoothly interpolates a 16-band `SpectrumBars` array at normalized vertical position `v_up` (`0.0..=1.0`)
 /// without inter-row notches so adjacent rows form a continuous, gap-free bar contour.
-fn sample_row_spectrum(
-    bands: &[f32; VIS_SPECTRUM_BANDS],
-    style: VisualizerStyle,
-    v_up: f32,
-) -> f32 {
-    let coord = band_coord_for_vertical(style, v_up).clamp(0.0, (VIS_SPECTRUM_BANDS - 1) as f32);
+fn sample_row_spectrum(bands: &[f32; VIS_SPECTRUM_BANDS], v_up: f32) -> f32 {
+    let coord = (v_up.clamp(0.0, 1.0) * ((VIS_SPECTRUM_BANDS - 1) as f32))
+        .clamp(0.0, (VIS_SPECTRUM_BANDS - 1) as f32);
     let idx = (coord.floor() as usize).min(VIS_SPECTRUM_BANDS - 1);
     let next = (idx + 1).min(VIS_SPECTRUM_BANDS - 1);
     let t = coord - (idx as f32);
@@ -223,8 +361,8 @@ fn bar_dot_fill(dist_cols: usize, val: f32, max_extra_dots: f32) -> f32 {
     (len_dots - (dist_cols as f32)).clamp(0.0, 1.0)
 }
 
-/// Paints the full-canvas wave dot fabric and gap-free opposing horizontal 16-band dot-matrix spectrum
-/// across 100% of the call background height and width.
+/// Paints the full-canvas wave dot fabric, gap-free opposing horizontal 16-band `SpectrumBars` (`100 Hz -> 14 kHz`),
+/// and exact ITU-T Q.23 dual-band DTMF keypress impulses across 100% of the call background.
 pub fn paint_background_visualizer(
     painter: &egui::Painter,
     rect: Rect,
@@ -234,6 +372,9 @@ pub fn paint_background_visualizer(
     motion: &mut VisualizerMotionState,
     pal: &GnomeYaruPalette,
 ) {
+    if !cfg.enabled {
+        return;
+    }
     // Always use calibrated unity gain so legacy persisted sensitivity values cannot saturate bars.
     motion.step(time_secs, vis, 1.0);
     if rect.width() < 40.0 || rect.height() < 40.0 {
@@ -248,9 +389,11 @@ pub fn paint_background_visualizer(
     let step_u = 1.0 / ((cols - 1) as f32).max(1.0);
     let inv_all_rows = 1.0 / ((rows - 1) as f32).max(1.0);
     let max_extra_dots = ((cols as f32) * 0.52).max(4.0);
+    let dtmf_extra_dots = ((cols as f32) * 0.68).max(6.0);
 
     let tx_coupled = couple_bands(&motion.tx_bands);
     let rx_coupled = couple_bands(&motion.rx_bands);
+    let has_dtmf = motion.has_active_dtmf();
 
     let t = time_secs as f32;
     let tx_e = motion.tx_env;
@@ -267,31 +410,54 @@ pub fn paint_background_visualizer(
     for iy in 0..rows {
         let v_up = 1.0 - (iy as f32) * inv_all_rows;
         let py = area.top() + (iy as f32) * step_y;
-        let tx_val = sample_row_spectrum(&tx_coupled, cfg.style, v_up);
-        let rx_val = sample_row_spectrum(&rx_coupled, cfg.style, v_up);
+        let voice_tx = sample_row_spectrum(&tx_coupled, v_up);
+        let voice_rx = sample_row_spectrum(&rx_coupled, v_up);
+        let (dtmf_tx, dtmf_rx) = if has_dtmf {
+            motion.sample_dtmf_bands_at_row(v_up)
+        } else {
+            (0.0, 0.0)
+        };
+        let tx_val = voice_tx.max(dtmf_tx);
+        let rx_val = voice_rx.max(dtmf_rx);
 
         for ix in 0..cols {
             let u = (ix as f32) * step_u;
             let from_right = 1.0 - u;
             let px = area.left() + (ix as f32) * step_x;
 
-            // Continuous living wave cloth across 100% of the panel + directional voice ripples.
+            // Continuous living wave cloth across 100% of the panel + directional voice & DTMF ripples.
             let ambient = (u * 5.4 - t * 1.15 + v_up * 3.2).sin() * 0.55
                 + (v_up * 4.6 + t * 0.82 + u * 2.1).cos() * 0.45;
             let tx_train = (u * 16.0 - t * 4.8 + v_up * 2.0).sin();
             let rx_train = (from_right * 16.0 - t * 4.8 + v_up * 2.0).sin();
             let p_tx = pulse_tx_cols[ix];
             let p_rx = pulse_rx_cols[ix];
+            let (dtmf_dx, dtmf_dy, dtmf_glow) = if has_dtmf {
+                motion.dtmf_elastic_cloth_ripple(u, v_up)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
 
             // Keep outer baseline marker columns horizontally anchored for a crisp vertical scale
             // while still riding the vertical wave undulation of the cloth.
             let edge_pin = if ix == 0 || ix + 1 == cols { 0.25 } else { 1.0 };
-            let dx = (ambient * 0.55 + (tx_train * tx_e - rx_train * rx_e) * 1.25) * edge_pin;
-            let dy =
-                ambient * 1.40 + (tx_train * tx_e + rx_train * rx_e) * 2.20 + (p_tx - p_rx) * 1.80;
+            let dx =
+                (ambient * 0.55 + (tx_train * tx_e - rx_train * rx_e) * 1.25 + dtmf_dx) * edge_pin;
+            let dy = ambient * 1.40
+                + (tx_train * tx_e + rx_train * rx_e) * 2.20
+                + (p_tx - p_rx) * 1.80
+                + dtmf_dy;
 
-            let tx_fill = bar_dot_fill(ix, tx_val, max_extra_dots);
-            let rx_fill = bar_dot_fill(cols - 1 - ix, rx_val, max_extra_dots);
+            let tx_fill = bar_dot_fill(ix, voice_tx, max_extra_dots).max(bar_dot_fill(
+                ix,
+                dtmf_tx,
+                dtmf_extra_dots,
+            ));
+            let rx_fill = bar_dot_fill(cols - 1 - ix, voice_rx, max_extra_dots).max(bar_dot_fill(
+                cols - 1 - ix,
+                dtmf_rx,
+                dtmf_extra_dots,
+            ));
 
             let (radius, color) = if tx_fill > 0.01 || rx_fill > 0.01 {
                 let tx_w = tx_fill * (0.45 + 0.55 * tx_val);
@@ -300,23 +466,51 @@ pub fn paint_background_visualizer(
                 let mix = rx_w / sum_w;
                 let fill_max = tx_fill.max(rx_fill);
                 let level_boost = (tx_val * tx_fill).max(rx_val * rx_fill);
+                let dtmf_boost = (dtmf_tx * tx_fill).max(dtmf_rx * rx_fill);
 
-                let r = 1.25 + fill_max * 0.40 + level_boost * 1.15;
-                let alpha = (0.14 + fill_max * 0.32 + level_boost * 0.38).min(0.84) * GRID_OPACITY;
-                (r, blend_tx_rx(pal, mix, alpha))
+                let r = 1.25 + fill_max * 0.40 + level_boost * 1.15 + dtmf_boost * 0.45;
+                let alpha = (0.14 + fill_max * 0.32 + level_boost * 0.38 + dtmf_boost * 0.12)
+                    .min(0.92)
+                    * GRID_OPACITY;
+                let base_col = blend_tx_rx(pal, mix, alpha);
+                let final_col = if dtmf_boost > 0.08 {
+                    highlight_dtmf_color(base_col, pal, dtmf_boost * 0.55)
+                } else {
+                    base_col
+                };
+                (r, final_col)
             } else {
                 let wave_glow = ((p_tx + p_rx) * 0.5
-                    + (tx_train.max(0.0) * tx_e + rx_train.max(0.0) * rx_e) * 0.28)
+                    + (tx_train.max(0.0) * tx_e + rx_train.max(0.0) * rx_e) * 0.28
+                    + dtmf_glow * 0.85)
                     .min(1.0);
                 let breath = 0.5 + 0.5 * ambient;
-                let r = 1.20 + breath * 0.20 + wave_glow * 0.45;
-                let base_alpha = (0.21 + breath * 0.08 + wave_glow * 0.16).min(0.46) * GRID_OPACITY;
-                (r, pal.fg_muted.gamma_multiply(base_alpha))
+                let r = 1.20 + breath * 0.20 + wave_glow * 0.50;
+                let base_alpha = (0.21 + breath * 0.08 + wave_glow * 0.22).min(0.56) * GRID_OPACITY;
+                let dot_col = if dtmf_glow > 0.12 {
+                    highlight_dtmf_color(
+                        pal.fg_muted.gamma_multiply(base_alpha),
+                        pal,
+                        (dtmf_glow * 0.45).min(0.45),
+                    )
+                } else {
+                    pal.fg_muted.gamma_multiply(base_alpha)
+                };
+                (r, dot_col)
             };
 
             painter.circle_filled(Pos2::new(px + dx, py + dy), radius, color);
         }
     }
+}
+
+fn highlight_dtmf_color(base: Color32, pal: &GnomeYaruPalette, amount: f32) -> Color32 {
+    let t = amount.clamp(0.0, 1.0);
+    let target = pal.amber_warn;
+    let r = base.r() as f32 + (target.r() as f32 - base.r() as f32) * t;
+    let g = base.g() as f32 + (target.g() as f32 - base.g() as f32) * t;
+    let b = base.b() as f32 + (target.b() as f32 - base.b() as f32) * t;
+    Color32::from_rgba_unmultiplied(r.round() as u8, g.round() as u8, b.round() as u8, base.a())
 }
 
 fn blend_tx_rx(pal: &GnomeYaruPalette, mix: f32, alpha: f32) -> Color32 {
@@ -357,6 +551,7 @@ mod tests {
             rx_rms: 0.52,
             rx_bands,
             rx_frame_seq: 1,
+            ..Default::default()
         };
 
         for i in 1..=6 {
@@ -378,9 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn spectrum_bars_and_center_wings_have_always_on_minimum_markers_and_zero_gaps() {
-        // Minimum baseline marker (`dist_cols == 0`) is always 1.0 even in complete silence (`val == 0.0`),
-        // and bar fill is monotonically non-increasing across columns (zero horizontal holes).
+    fn spectrum_bars_have_always_on_minimum_markers_and_zero_gaps() {
         assert_eq!(bar_dot_fill(0, 0.0, 18.0), 1.0);
         assert_eq!(bar_dot_fill(1, 0.0, 18.0), 0.0);
         for step in 0..=10 {
@@ -396,24 +589,76 @@ mod tests {
             }
         }
 
-        // Comb-like harmonic excitation (bands 5 and 7 active, band 6 weaker) remains strictly
-        // positive between harmonics thanks to positive neighbor coupling (zero vertical holes).
         let mut harmonics = [0.0_f32; VIS_SPECTRUM_BANDS];
         harmonics[5] = 0.80;
         harmonics[7] = 0.80;
         let coupled = couple_bands(&harmonics);
         assert!(coupled[6] > 0.25);
 
-        let center_val = sample_row_spectrum(&coupled, VisualizerStyle::CenterWings, 0.5);
-        assert!(center_val > 0.40);
-
         let mut bass = [0.0_f32; VIS_SPECTRUM_BANDS];
         bass[0] = 0.85;
         let coupled_bass = couple_bands(&bass);
-        assert!(sample_row_spectrum(&coupled_bass, VisualizerStyle::SpectrumBars, 0.0) > 0.50);
-        assert_eq!(
-            sample_row_spectrum(&coupled_bass, VisualizerStyle::SpectrumBars, 1.0),
-            0.0
+        assert!(sample_row_spectrum(&coupled_bass, 0.0) > 0.50);
+        assert_eq!(sample_row_spectrum(&coupled_bass, 1.0), 0.0);
+    }
+
+    #[test]
+    fn itu_t_q23_dtmf_keypress_lights_two_distinct_logarithmic_bands_and_ripples() {
+        // Verify strict row/column frequency ordering on the logarithmic vertical grid.
+        let (r1, c1) = dtmf_frequencies_hz('1').unwrap();
+        let (r2, c2) = dtmf_frequencies_hz('5').unwrap();
+        let (r3, c3) = dtmf_frequencies_hz('9').unwrap();
+        let (r4, _) = dtmf_frequencies_hz('*').unwrap();
+        assert!(freq_hz_to_vertical_pos(r1) < freq_hz_to_vertical_pos(r2));
+        assert!(freq_hz_to_vertical_pos(r2) < freq_hz_to_vertical_pos(r3));
+        assert!(freq_hz_to_vertical_pos(r3) < freq_hz_to_vertical_pos(r4));
+        assert!(freq_hz_to_vertical_pos(r4) < freq_hz_to_vertical_pos(c1));
+        assert!(freq_hz_to_vertical_pos(c1) < freq_hz_to_vertical_pos(c2));
+        assert!(freq_hz_to_vertical_pos(c2) < freq_hz_to_vertical_pos(c3));
+
+        // Trigger DTMF '5' (770 Hz + 1336 Hz) and check dual-peak localization + elastic cloth ripple.
+        let mut motion = VisualizerMotionState::default();
+        motion.step(1.0, &VoiceVisSnapshot::default(), 1.0);
+        let dtmf_snap = VoiceVisSnapshot {
+            tx_dtmf_seq: 1,
+            tx_dtmf_digit: b'5',
+            ..VoiceVisSnapshot::default()
+        };
+        motion.step(1.03, &dtmf_snap, 1.0);
+        assert!(motion.has_active_dtmf());
+
+        let v_770 = freq_hz_to_vertical_pos(770.0);
+        let v_1336 = freq_hz_to_vertical_pos(1336.0);
+        let v_mid = 0.5 * (v_770 + v_1336);
+
+        let (peak_low, rx_zero) = motion.sample_dtmf_bands_at_row(v_770);
+        let (peak_high, _) = motion.sample_dtmf_bands_at_row(v_1336);
+        let (valley_mid, _) = motion.sample_dtmf_bands_at_row(v_mid);
+        let (far_bass, _) = motion.sample_dtmf_bands_at_row(0.10);
+        let (far_treble, _) = motion.sample_dtmf_bands_at_row(0.85);
+
+        assert_eq!(rx_zero, 0.0);
+        assert!(
+            peak_low > 0.80,
+            "expected strong 770 Hz peak, got {peak_low}"
         );
+        assert!(
+            peak_high > 0.80,
+            "expected strong 1336 Hz peak, got {peak_high}"
+        );
+        assert!(
+            valley_mid < peak_low * 0.45,
+            "expected clear separation valley between Q.23 bands: valley={valley_mid} peak={peak_low}"
+        );
+        assert!(far_bass < 0.01 && far_treble < 0.01);
+
+        let (_dx, dy, glow) = motion.dtmf_elastic_cloth_ripple(0.08, v_770);
+        assert!(dy.abs() > 0.1 || glow > 0.1);
+
+        // After 0.6s, impulse decays cleanly to inactive.
+        for step in 1..=12 {
+            motion.step(1.03 + (step as f64) * 0.05, &dtmf_snap, 1.0);
+        }
+        assert!(!motion.has_active_dtmf());
     }
 }

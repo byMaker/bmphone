@@ -1,10 +1,128 @@
-//! MODULE_CONTRACT: Procedural `48 000 Hz` ringtone catalog (`RINGTONE_PRESETS`), ETSI `425 Hz` ringback generator, and speaker test chime synthesizer (`TonePlayer`).
-//! INVARIANTS: `#![forbid(unsafe_code)]`; zero heap allocations or file I/O during real-time `10 ms` (`480`-sample) frame synthesis; amplitudes strictly bounded within `[-32767, 32767]` with smooth fade envelopes to prevent speaker clicks.
-//! SAFETY_AND_RT: Pure oscillator/envelope math executing on fixed `480`-sample slices inside the audio worker loop.
+//! MODULE_CONTRACT: Procedural & embedded 8-bit `48 000 Hz` Opus ringtone catalog (`RINGTONE_PRESETS`), ETSI `425 Hz` ringback generator, and speaker test chime synthesizer (`TonePlayer`).
+//! INVARIANTS: `#![forbid(unsafe_code)]`; zero heap allocations, mutexes, or file I/O during real-time `cpal` frame synthesis (embedded `.opus` tracks are pre-decoded once into `'static` `OnceLock` `48 kHz` PCM slices on worker startup); amplitudes strictly bounded within `[-32767, 32767]` with smooth fade envelopes to prevent speaker clicks.
+//! SAFETY_AND_RT: Pure oscillator/envelope math and `'static` slice indexing executing on fixed stack buffers inside the real-time audio mixer.
 
 use std::f32::consts::{PI, TAU};
+use std::io::Cursor;
+use std::sync::OnceLock;
+
+use opus_pure::{OggOpusReader, Trim, MAX_PACKET_SAMPLES};
 
 use crate::{AEC3_SUBBLOCK_SAMPLES_10MS, CANONICAL_SAMPLE_RATE_HZ};
+
+const RAW_OPUS_HIGH_SCORE_CALL: &[u8] = include_bytes!("../../../ringtones/High_Score_Call.opus");
+const RAW_OPUS_PRESS_START_AGAIN: &[u8] =
+    include_bytes!("../../../ringtones/Press_Start_Again.opus");
+const RAW_OPUS_REST_BEFORE_QUEST: &[u8] =
+    include_bytes!("../../../ringtones/Rest_Before_the_Quest.opus");
+const RAW_OPUS_SUNNY_SIDE_QUEST: &[u8] = include_bytes!("../../../ringtones/Sunny_Side_Quest.opus");
+
+const EMBEDDED_PREVIEW_MAX_SAMPLES_48K: u64 = (CANONICAL_SAMPLE_RATE_HZ as u64) * 9; // 9.0 s preview phrase
+const EMBEDDED_PREVIEW_FADEOUT_SAMPLES_48K: u64 = (CANONICAL_SAMPLE_RATE_HZ as u64 * 35) / 100; // 350 ms smooth release
+
+static EMBEDDED_8BIT_PCM_48K: OnceLock<[Box<[i16]>; 4]> = OnceLock::new();
+
+/// Pre-decodes all embedded `./ringtones/*.opus` tracks into `'static` `48 kHz` mono PCM on a background thread
+/// so real-time `cpal` callbacks never allocate or decode on the audio thread.
+pub fn warm_embedded_ringtones() {
+    let _ = embedded_8bit_tracks();
+}
+
+fn embedded_8bit_tracks() -> &'static [Box<[i16]>; 4] {
+    EMBEDDED_8BIT_PCM_48K.get_or_init(|| {
+        [
+            decode_and_condition_opus_to_48k(RAW_OPUS_HIGH_SCORE_CALL),
+            decode_and_condition_opus_to_48k(RAW_OPUS_PRESS_START_AGAIN),
+            decode_and_condition_opus_to_48k(RAW_OPUS_SUNNY_SIDE_QUEST),
+            decode_and_condition_opus_to_48k(RAW_OPUS_REST_BEFORE_QUEST),
+        ]
+    })
+}
+
+fn decode_and_condition_opus_to_48k(opus_bytes: &[u8]) -> Box<[i16]> {
+    let Ok(mut reader) = OggOpusReader::new(Cursor::new(opus_bytes)) else {
+        return Vec::new().into_boxed_slice();
+    };
+    let head = reader.head().clone();
+    let channels = (head.channel_count as usize).max(1);
+    let Ok(mut decoder) = head.decoder(CANONICAL_SAMPLE_RATE_HZ as i32) else {
+        return Vec::new().into_boxed_slice();
+    };
+    let Ok(mut trim) = Trim::new(&head, CANONICAL_SAMPLE_RATE_HZ as i32, channels) else {
+        return Vec::new().into_boxed_slice();
+    };
+
+    let mut block = vec![0.0_f32; MAX_PACKET_SAMPLES * channels];
+    let mut mono_48k: Vec<f32> = Vec::with_capacity(CANONICAL_SAMPLE_RATE_HZ as usize * 64);
+
+    for pkt_res in reader.packets() {
+        let Ok(pkt) = pkt_res else {
+            break;
+        };
+        let Ok(n_frames) = decoder.decode(&pkt.data, MAX_PACKET_SAMPLES, &mut block) else {
+            continue;
+        };
+        let kept = trim.keep(&pkt, &block[..n_frames * channels]);
+        if channels == 1 {
+            for &s in kept {
+                mono_48k.push(if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                });
+            }
+        } else {
+            let inv_ch = 1.0 / (channels as f32);
+            for frame in kept.chunks_exact(channels) {
+                let sum: f32 = frame.iter().copied().sum();
+                let m = sum * inv_ch;
+                mono_48k.push(if m.is_finite() {
+                    m.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                });
+            }
+        }
+    }
+
+    // Trim leading silence so incoming calls and previews start right on the first note.
+    if let Some(first_active) = mono_48k.iter().position(|&v| v.abs() > 0.003) {
+        let keep_from = first_active.saturating_sub(240);
+        if keep_from > 0 {
+            mono_48k.drain(0..keep_from);
+        }
+    }
+    if mono_48k.len() < 1_024 {
+        return Vec::new().into_boxed_slice();
+    }
+
+    // Gentle 1-pole low-pass at ~11 kHz (`alpha = 0.58` @ 48 kHz) tames harsh square-wave edges
+    // while keeping crisp 8-bit chiptune character.
+    let mut lp = 0.0_f32;
+    for s in &mut mono_48k {
+        lp += 0.58 * (*s - lp);
+        *s = lp;
+    }
+
+    // Normalize loudness to match built-in softphone ringtones comfortably on headsets (`peak <= 0.18`).
+    let sum_sq: f64 = mono_48k.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    let rms = (sum_sq / (mono_48k.len() as f64)).sqrt() as f32;
+    let peak = mono_48k.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+    let target_rms_gain = if rms > 1e-4 { 0.062 / rms } else { 1.0 };
+    let peak_cap_gain = if peak > 1e-4 { 0.180 / peak } else { 1.0 };
+    let scale = target_rms_gain.min(peak_cap_gain).clamp(0.02, 1.5);
+
+    let total = mono_48k.len() as u64;
+    let fade_in = 1_440u64.min(total / 8); // 30 ms smooth attack
+    let fade_out = 7_200u64.min(total / 6); // 150 ms smooth loop tail
+    let mut pcm = Vec::with_capacity(mono_48k.len());
+    for (idx, &v) in mono_48k.iter().enumerate() {
+        let env = raised_cosine_edge(idx as u64, total, fade_in, fade_out);
+        let scaled = (v * scale * env).clamp(-0.20, 0.20);
+        pcm.push((scaled * 32_767.0).round() as i16);
+    }
+    pcm.into_boxed_slice()
+}
 
 /// Copyable preset identifier safe to pass through lock-free real-time command queues.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -14,6 +132,10 @@ pub enum RingtonePresetId {
     NordicMarimba,
     ClassicDesk,
     MinimalDroplet,
+    EightBitArcadeBoss,
+    EightBitCoinContinue,
+    EightBitSunnyQuest,
+    EightBitCampfireSave,
 }
 
 impl RingtonePresetId {
@@ -22,6 +144,10 @@ impl RingtonePresetId {
             "nordic_marimba" => Self::NordicMarimba,
             "classic_desk" => Self::ClassicDesk,
             "minimal_droplet" => Self::MinimalDroplet,
+            "8bit_high_score" => Self::EightBitArcadeBoss,
+            "8bit_press_start" => Self::EightBitCoinContinue,
+            "8bit_sunny_quest" => Self::EightBitSunnyQuest,
+            "8bit_campfire_rest" => Self::EightBitCampfireSave,
             _ => Self::YaruSoftPulse,
         }
     }
@@ -32,6 +158,23 @@ impl RingtonePresetId {
             Self::NordicMarimba => "nordic_marimba",
             Self::ClassicDesk => "classic_desk",
             Self::MinimalDroplet => "minimal_droplet",
+            Self::EightBitArcadeBoss => "8bit_high_score",
+            Self::EightBitCoinContinue => "8bit_press_start",
+            Self::EightBitSunnyQuest => "8bit_sunny_quest",
+            Self::EightBitCampfireSave => "8bit_campfire_rest",
+        }
+    }
+
+    fn embedded_track_index(self) -> Option<usize> {
+        match self {
+            Self::EightBitArcadeBoss => Some(0),
+            Self::EightBitCoinContinue => Some(1),
+            Self::EightBitSunnyQuest => Some(2),
+            Self::EightBitCampfireSave => Some(3),
+            Self::YaruSoftPulse
+            | Self::NordicMarimba
+            | Self::ClassicDesk
+            | Self::MinimalDroplet => None,
         }
     }
 }
@@ -48,15 +191,15 @@ pub enum ToneCommand {
     StopAll,
 }
 
-/// Metadata for a built-in procedural ringtone preset.
+/// Metadata for a built-in procedural or embedded 8-bit ringtone preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RingtonePreset {
     pub id: &'static str,
     pub label: &'static str,
 }
 
-/// Built-in ringtone catalog selectable in `Settings -> Audio`.
-pub const RINGTONE_PRESETS: [RingtonePreset; 4] = [
+/// Built-in ringtone catalog selectable in `Settings -> General`.
+pub const RINGTONE_PRESETS: [RingtonePreset; 8] = [
     RingtonePreset {
         id: "yaru_soft_pulse",
         label: "Yaru Soft Pulse",
@@ -72,6 +215,22 @@ pub const RINGTONE_PRESETS: [RingtonePreset; 4] = [
     RingtonePreset {
         id: "minimal_droplet",
         label: "Minimal Droplet",
+    },
+    RingtonePreset {
+        id: "8bit_high_score",
+        label: "8bit · Arcade High Score",
+    },
+    RingtonePreset {
+        id: "8bit_press_start",
+        label: "8bit · Turbo Coin-Op",
+    },
+    RingtonePreset {
+        id: "8bit_sunny_quest",
+        label: "8bit · Sunny Overworld",
+    },
+    RingtonePreset {
+        id: "8bit_campfire_rest",
+        label: "8bit · Campfire Lullaby",
     },
 ];
 
@@ -226,14 +385,18 @@ impl TonePlayer {
     }
 
     fn begin_tone(&mut self, kind: ActiveToneKind, preset: Option<RingtonePresetId>) {
+        if let Some(p) = preset {
+            if p.embedded_track_index().is_some() {
+                // Ensure `'static` PCM cache is initialized if `TonePlayer` was constructed directly in tests.
+                warm_embedded_ringtones();
+            }
+            self.preset = p;
+        }
         if self.last_sample_f.abs() > 1e-5 {
             self.declick_offset_f = (self.declick_offset_f + self.last_sample_f).clamp(-0.5, 0.5);
             self.last_sample_f = 0.0;
         }
         self.kind = kind;
-        if let Some(p) = preset {
-            self.preset = p;
-        }
         self.sample_cursor = 0;
         self.phase_a = 0.0;
         self.phase_b = 0.0;
@@ -330,24 +493,59 @@ impl TonePlayer {
                     }
                     ActiveToneKind::IncomingRingtone | ActiveToneKind::RingtonePreview => {
                         let one_shot = self.kind == ActiveToneKind::RingtonePreview;
-                        let cycle_samples = (CANONICAL_SAMPLE_RATE_HZ as u64) * 3; // 3.0 s motif
-                        if one_shot && self.sample_cursor >= cycle_samples {
-                            self.stop();
-                            0.0
+                        if let Some(track_idx) = self.preset.embedded_track_index() {
+                            let track = EMBEDDED_8BIT_PCM_48K
+                                .get()
+                                .map(|all| all[track_idx].as_ref())
+                                .unwrap_or(&[]);
+                            if track.is_empty() {
+                                self.stop();
+                                0.0
+                            } else {
+                                let track_len = track.len() as u64;
+                                let preview_cap = track_len.min(EMBEDDED_PREVIEW_MAX_SAMPLES_48K);
+                                if one_shot && self.sample_cursor >= preview_cap {
+                                    self.stop();
+                                    0.0
+                                } else {
+                                    let pos = (self.sample_cursor % track_len) as usize;
+                                    let mut v = (track[pos] as f32) / 32_768.0;
+                                    if one_shot {
+                                        let fade = raised_cosine_edge(
+                                            self.sample_cursor,
+                                            preview_cap,
+                                            0,
+                                            EMBEDDED_PREVIEW_FADEOUT_SAMPLES_48K,
+                                        );
+                                        v *= fade;
+                                    }
+                                    self.sample_cursor += 1;
+                                    if one_shot && self.sample_cursor >= preview_cap {
+                                        self.stop();
+                                    }
+                                    v
+                                }
+                            }
                         } else {
-                            let pos = self.sample_cursor % cycle_samples;
-                            let v = synthesize_preset_sample(
-                                self.preset,
-                                pos,
-                                sr,
-                                &mut self.phase_a,
-                                &mut self.phase_b,
-                            );
-                            self.sample_cursor += 1;
+                            let cycle_samples = (CANONICAL_SAMPLE_RATE_HZ as u64) * 3; // 3.0 s motif
                             if one_shot && self.sample_cursor >= cycle_samples {
                                 self.stop();
+                                0.0
+                            } else {
+                                let pos = self.sample_cursor % cycle_samples;
+                                let v = synthesize_preset_sample(
+                                    self.preset,
+                                    pos,
+                                    sr,
+                                    &mut self.phase_a,
+                                    &mut self.phase_b,
+                                );
+                                self.sample_cursor += 1;
+                                if one_shot && self.sample_cursor >= cycle_samples {
+                                    self.stop();
+                                }
+                                v
                             }
-                            v
                         }
                     }
                 };
@@ -459,7 +657,11 @@ fn synthesize_preset_sample(
                 0.0
             }
         }
-        RingtonePresetId::YaruSoftPulse => {
+        RingtonePresetId::YaruSoftPulse
+        | RingtonePresetId::EightBitArcadeBoss
+        | RingtonePresetId::EightBitCoinContinue
+        | RingtonePresetId::EightBitSunnyQuest
+        | RingtonePresetId::EightBitCampfireSave => {
             // Two soft warm harmonic pulses (E4+B4 -> G#4+E5)
             let active_a = pos < 26_000;
             let active_b = (31_000..66_000).contains(&pos);
@@ -567,15 +769,23 @@ mod tests {
             let mut player = TonePlayer::new();
             player.start_ringtone_preview(preset.id);
             let mut max_abs = 0i32;
-            for _ in 0..310 {
+            for _ in 0..950 {
                 if player.next_block_10ms(&mut buf) {
                     for &s in &buf {
                         max_abs = max_abs.max((s as i32).abs());
                     }
                 }
             }
-            assert!(max_abs > 1_000 && max_abs < 32_767);
-            assert!(!player.is_active());
+            assert!(
+                max_abs > 1_000 && max_abs < 32_767,
+                "preset {} max_abs={max_abs}",
+                preset.id
+            );
+            assert!(
+                !player.is_active(),
+                "preset {} remained active after preview window",
+                preset.id
+            );
         }
 
         let mut player = TonePlayer::new();
@@ -639,12 +849,18 @@ mod tests {
             peak
         }
 
-        let mut buf = [0i16; 148_800]; // 3.1 s @ 48 kHz
+        let mut buf = vec![0i16; 440_000]; // 9.16 s @ 48 kHz
         for preset in RINGTONE_PRESETS {
+            buf.fill(0);
             let mut player = TonePlayer::new();
             player.start_ringtone_preview(preset.id);
             assert!(player.fill_samples_48k(&mut buf, 1.0));
-            scan_continuity(&buf, 6_500, 900);
+            let step_limit = if preset.id.starts_with("8bit_") {
+                3_600
+            } else {
+                900
+            };
+            scan_continuity(&buf, 7_000, step_limit);
             assert!(!player.is_active());
         }
 
@@ -685,5 +901,48 @@ mod tests {
         rp.apply_command(ToneCommand::StartPreview(RingtonePresetId::MinimalDroplet));
         rp.fill_samples_48k(&mut retrigger_preview[12_000..], 1.0);
         scan_continuity(&retrigger_preview, 6_500, 900);
+    }
+
+    #[test]
+    fn embedded_8bit_opus_ringtones_decode_full_length_and_report_character() {
+        let tracks = embedded_8bit_tracks();
+        let names = [
+            "High_Score_Call.opus",
+            "Press_Start_Again.opus",
+            "Sunny_Side_Quest.opus",
+            "Rest_Before_the_Quest.opus",
+        ];
+        for (idx, pcm) in tracks.iter().enumerate() {
+            let dur_s = (pcm.len() as f64) / (CANONICAL_SAMPLE_RATE_HZ as f64);
+            assert!(
+                dur_s > 40.0 && dur_s < 75.0,
+                "unexpected decoded duration for {}: {dur_s:.2}s",
+                names[idx]
+            );
+            let mut zc = 0usize;
+            for w in pcm.windows(2) {
+                if (w[0] >= 0) != (w[1] >= 0) {
+                    zc += 1;
+                }
+            }
+            let zcr_hz = (zc as f64 / dur_s) * 0.5;
+            let hop = 2_400; // 50 ms @ 48 kHz
+            let envs: Vec<f32> = pcm
+                .chunks(hop)
+                .map(|c| {
+                    let sq: f64 = c.iter().map(|&s| (s as f64) * (s as f64)).sum();
+                    ((sq / c.len() as f64).sqrt() / 32768.0) as f32
+                })
+                .collect();
+            let onsets = envs
+                .windows(2)
+                .filter(|w| w[1] > w[0] * 1.28 && w[1] > 0.015)
+                .count();
+            println!(
+                "8BIT_ANALYSIS {}: dur={dur_s:.1}s centroid_proxy={zcr_hz:.0}Hz onsets_per_min={:.0}",
+                names[idx],
+                (onsets as f64 / dur_s) * 60.0
+            );
+        }
     }
 }

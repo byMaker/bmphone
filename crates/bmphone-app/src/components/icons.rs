@@ -185,21 +185,3 @@ pub fn paint_lock_badge(painter: &Painter, center: Pos2, size: f32, color: Color
     ];
     painter.add(egui::Shape::line(pts, Stroke::new(1.4_f32, color)));
 }
-
-/// Paints an inbound (`↙`) or outbound (`↗`) diagonal call direction arrow.
-pub fn paint_call_arrow(painter: &Painter, center: Pos2, size: f32, inbound: bool, color: Color32) {
-    let d = size * 0.34;
-    let stroke = Stroke::new(1.6_f32, color);
-    let tr = Pos2::new(center.x + d, center.y - d);
-    let bl = Pos2::new(center.x - d, center.y + d);
-    painter.line_segment([tr, bl], stroke);
-
-    let head = size * 0.30;
-    if inbound {
-        painter.line_segment([bl, Pos2::new(bl.x + head, bl.y)], stroke);
-        painter.line_segment([bl, Pos2::new(bl.x, bl.y - head)], stroke);
-    } else {
-        painter.line_segment([tr, Pos2::new(tr.x - head, tr.y)], stroke);
-        painter.line_segment([tr, Pos2::new(tr.x, tr.y + head)], stroke);
-    }
-}

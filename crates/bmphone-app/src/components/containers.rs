@@ -133,26 +133,41 @@ pub fn card_frame(pal: &GnomeYaruPalette) -> Frame {
         })
 }
 
-/// Standard horizontal section title bar with a right-aligned action slot.
+/// Standard horizontal section title bar with an explicit `row_height` so both the left title
+/// and optional right-aligned action button sit vertically centered without consuming panel height.
 pub fn section_header(
     ui: &mut Ui,
     pal: &GnomeYaruPalette,
     title: &str,
     font_size: f32,
+    row_height: f32,
     right_slot: impl FnOnce(&mut Ui),
 ) {
-    ui.horizontal(|ui| {
-        ui.label(
+    let avail_w = ui.available_width();
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, row_height), Sense::hover());
+    let mut row_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(row_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    row_ui.spacing_mut().item_spacing.x = TOKENS.row_action_gap;
+    right_slot(&mut row_ui);
+
+    let rem_rect = row_ui.available_rect_before_wrap();
+    let mut left_ui = row_ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rem_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    left_ui.add(
+        egui::Label::new(
             RichText::new(title)
                 .size(font_size)
                 .color(pal.fg_primary)
                 .strong(),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = TOKENS.row_action_gap;
-            right_slot(ui);
-        });
-    });
+        )
+        .truncate(),
+    );
 }
 
 /// Standardized 2-line directory/account row with automatic left text truncation and a right-to-left action button slot.

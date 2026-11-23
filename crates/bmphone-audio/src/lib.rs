@@ -13,8 +13,9 @@ pub mod tones;
 
 pub use aec3::{Aec3Metrics, Aec3Pipeline};
 pub use engine::{
-    is_usable_linux_device_name, AlertToneMode, AudioCallState, AudioDeviceList,
-    AudioEngineSettings, AudioRuntime, MicTestPhase,
+    is_system_default_alias, is_usable_audio_endpoint, is_usable_linux_device_name, AlertToneMode,
+    AudioCallState, AudioDeviceItem, AudioDeviceList, AudioEngineSettings, AudioRuntime,
+    MicTestPhase,
 };
 pub use resample::{DriftCompensator, LinearResampler};
 pub use router::{
@@ -24,7 +25,7 @@ pub use router::{
 pub use telemetry::{
     compute_frame_vis_metrics, SharedVoiceTelemetry, VoiceVisSnapshot, VIS_SPECTRUM_BANDS,
 };
-pub use tones::{find_ringtone_preset, RingtonePreset, RINGTONE_PRESETS};
+pub use tones::{dtmf_frequencies_hz, find_ringtone_preset, RingtonePreset, RINGTONE_PRESETS};
 
 /// Canonical internal voice processing sample rate (`48 000 Hz`).
 pub const CANONICAL_SAMPLE_RATE_HZ: u32 = 48_000;

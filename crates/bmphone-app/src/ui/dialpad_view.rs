@@ -2,13 +2,13 @@
 //! INVARIANTS: `#![forbid(unsafe_code)]`; uses standardized `styled_input_with`, `circle_icon_button`, `outline_pill_button`, and `solid_button` components.
 //! SAFETY_AND_RT: Pure immediate-mode UI rendering; dispatches typed `UiCommand` intents.
 
-use bmphone_core::{AppStateSnapshot, UiCommand};
+use bmphone_core::{AppStateSnapshot, UiCommand, MAX_SIP_TARGET_CHARS};
 use egui::Ui;
 use egui_phosphor::regular as ph;
 
 use crate::components::{
     circle_icon_button, outline_pill_button, paint_backspace_icon, solid_button_enabled,
-    styled_input_with,
+    styled_input_clearable_max,
 };
 use crate::theme::TOKENS;
 use crate::ui::BmphoneApp;
@@ -19,15 +19,14 @@ impl BmphoneApp {
         ui.horizontal(|ui| {
             let gap = ui.spacing().item_spacing.x;
             let inp_w = (ui.available_width() - TOKENS.input_height - gap - 2.0).max(130.0);
-            styled_input_with(
+            styled_input_clearable_max(
                 ui,
                 &pal,
                 &mut self.dialpad_input,
                 "Number or SIP URI",
-                false,
                 true,
-                false,
                 inp_w,
+                MAX_SIP_TARGET_CHARS,
             );
             if circle_icon_button(ui, &pal, TOKENS.input_height, false, |p, c, col| {
                 paint_backspace_icon(p, c, 17.0, col);
@@ -58,7 +57,9 @@ impl BmphoneApp {
                     )
                     .clicked()
                     {
-                        self.dialpad_input.push(ch);
+                        if self.dialpad_input.chars().count() < MAX_SIP_TARGET_CHARS {
+                            self.dialpad_input.push(ch);
+                        }
                         self.dispatch(UiCommand::PlayDtmfFeedback { digit: ch });
                     }
                 }

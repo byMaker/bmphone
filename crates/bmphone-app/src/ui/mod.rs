@@ -13,14 +13,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bmphone_core::{
-    AccountId, AppStateSnapshot, CodecChoice, ContactId, DtmfMode, InstanceWakeEvent,
-    LastCallOutcome, LogLevel, PhoneController, RecentsFilter, SingleInstanceHandle,
-    SipTransportKind, SrtpPolicy, TerminalCallState, ThemeDetector, ThemeMode,
-    TransferProgressState, UiCommand, MAX_UI_SCALE, MIN_UI_SCALE,
+    truncate_with_dots, AccountId, AppStateSnapshot, CodecChoice, ContactId, DtmfMode,
+    InstanceWakeEvent, LastCallOutcome, LogLevel, PhoneController, RecentsFilter,
+    SingleInstanceHandle, SipTransportKind, SrtpPolicy, TerminalCallState, ThemeDetector,
+    ThemeMode, TransferProgressState, UiCommand, MAX_UI_SCALE, MIN_UI_SCALE,
 };
 use egui::{
-    CornerRadius, CursorIcon, Frame, Id, LayerId, Margin, Order, ResizeDirection, Stroke,
-    StrokeKind, Vec2,
+    CornerRadius, CursorIcon, Frame, Id, LayerId, Margin, Order, Pos2, Rect, ResizeDirection,
+    Sense, Stroke, StrokeKind, Vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -42,7 +42,7 @@ pub(super) enum PrimaryTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSection {
     Accounts,
-    Audio,
+    General,
     Logs,
 }
 
@@ -170,17 +170,16 @@ pub struct BmphoneApp {
     pub(super) active_toast: Option<ActiveToast>,
     last_dispatch_ms: u64,
     pub(super) allow_close_now: bool,
+    last_logical_size: Vec2,
 }
 
 impl BmphoneApp {
     pub fn new(
-        ctx: &egui::Context,
         controller: PhoneController,
         theme_detector: Arc<dyn ThemeDetector>,
         single_instance: SingleInstanceHandle,
     ) -> Self {
         let initial_mode = theme_detector.current_theme();
-        let palette = apply_gnome_yaru_theme(ctx, initial_mode);
         let initial_scale = controller
             .snapshot()
             .preferences
@@ -190,8 +189,8 @@ impl BmphoneApp {
             controller,
             theme_detector,
             single_instance,
-            applied_theme: Some(initial_mode),
-            palette,
+            applied_theme: None,
+            palette: GnomeYaruPalette::for_mode(initial_mode),
             tab: PrimaryTab::Contacts,
             settings_section: SettingsSection::Accounts,
             was_in_audio_settings: false,
@@ -226,7 +225,66 @@ impl BmphoneApp {
             active_toast: None,
             last_dispatch_ms: 0,
             allow_close_now: false,
+            last_logical_size: Vec2::new(420.0, 640.0),
         }
+    }
+
+    /// Re-initializes window-bound state before attaching to a newly opened `eframe` viewport.
+    pub fn prepare_for_window(&mut self, ctx: &egui::Context) {
+        self.allow_close_now = false;
+        self.applied_theme = None;
+        let scale = self
+            .controller
+            .snapshot()
+            .preferences
+            .ui_scale
+            .clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+        self.applied_ui_scale = scale;
+        ctx.set_zoom_factor(scale);
+    }
+
+    /// Returns `(logical_window_size, ui_scale)` for recreating the viewport after background hide.
+    pub fn viewport_geometry(&self) -> (Vec2, f32) {
+        let scale = self
+            .controller
+            .snapshot()
+            .preferences
+            .ui_scale
+            .clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+        (self.last_logical_size, scale)
+    }
+
+    /// Returns `true` when a permanent application exit (`Shutdown` / `Quit`) was requested.
+    pub fn should_quit(&self) -> bool {
+        self.controller.should_quit()
+    }
+
+    /// Ticks SIP engines, tray actions, and D-Bus single-instance wakeups while the GUI window is closed to background.
+    /// Returns `true` when the window should reopen or the process should terminate.
+    pub fn poll_while_hidden(&mut self) -> bool {
+        let mut should_reopen = false;
+        while let Some(wake) = self.single_instance.poll_event() {
+            match wake {
+                InstanceWakeEvent::ShowWindow => {
+                    should_reopen = true;
+                }
+                InstanceWakeEvent::DialUri(uri) => {
+                    self.dismiss_call_overlay = false;
+                    self.dispatch(UiCommand::Dial {
+                        account_id: None,
+                        target: uri,
+                    });
+                    should_reopen = true;
+                }
+            }
+        }
+
+        self.controller.tick();
+        if self.controller.take_window_raise_request() {
+            self.dismiss_call_overlay = false;
+            should_reopen = true;
+        }
+        should_reopen || self.controller.should_quit()
     }
 
     pub(super) fn push_toast(
@@ -273,9 +331,9 @@ impl BmphoneApp {
             }
         });
         if ctrl_wheel.abs() > 4.0 {
-            let step = if ctrl_wheel > 0.0 { 0.05 } else { -0.05 };
+            let step = if ctrl_wheel > 0.0 { 0.10 } else { -0.10 };
             let next = (self.applied_ui_scale + step).clamp(MIN_UI_SCALE, MAX_UI_SCALE);
-            let rounded = (next * 100.0).round() / 100.0;
+            let rounded = (next * 10.0).round() / 10.0;
             if (rounded - self.applied_ui_scale).abs() > 0.005 {
                 self.pending_viewport_rescale = Some(ctx.screen_rect().size());
                 self.applied_ui_scale = rounded;
@@ -329,14 +387,20 @@ impl BmphoneApp {
     }
 
     pub(super) fn handle_close_action(&mut self, ctx: &egui::Context, snap: &AppStateSnapshot) {
-        if snap.preferences.close_to_tray && snap.tray_available {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        } else {
-            self.allow_close_now = true;
-            let _ = self.controller.handle_command(UiCommand::Shutdown);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if self.was_in_audio_settings {
+            self.was_in_audio_settings = false;
+            self.dispatch(UiCommand::SetAudioMonitorActive { active: false });
         }
+        if snap.tone_playing {
+            self.dispatch(UiCommand::StopAudioPreview);
+        }
+        self.header_menu_open = false;
+        self.allow_close_now = true;
+        if !snap.preferences.close_to_tray {
+            let _ = self.controller.handle_command(UiCommand::Shutdown);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
     }
 
     fn render_confirm_modal_overlay(&mut self, ctx: &egui::Context) {
@@ -346,17 +410,25 @@ impl BmphoneApp {
         let (title, detail, confirm_label) = match &pending {
             PendingConfirm::DeleteContact { title, target, .. } => (
                 "Delete Contact?",
-                format!("{title} ({target})"),
+                format!(
+                    "{} ({})",
+                    truncate_with_dots(title, 26),
+                    truncate_with_dots(target, 32)
+                ),
                 format!("{}  Delete", ph::TRASH),
             ),
             PendingConfirm::RemoveAccount { label, aor, .. } => (
-                "Remove SIP Line?",
-                format!("{label} ({aor})"),
+                "Remove SIP Account?",
+                format!(
+                    "{} ({})",
+                    truncate_with_dots(label, 24),
+                    truncate_with_dots(aor, 32)
+                ),
                 format!("{}  Remove", ph::TRASH),
             ),
             PendingConfirm::ClearRecents { count } => (
                 "Clear Call History?",
-                format!("Remove {count} recent call entries?"),
+                format!("Remove {count} call history entries?"),
                 format!("{}  Clear", ph::TRASH),
             ),
         };
@@ -366,9 +438,15 @@ impl BmphoneApp {
                 self.confirm_modal = None;
                 match pending {
                     PendingConfirm::DeleteContact { contact_id, .. } => {
+                        if self.contact_draft.editing_id.as_ref() == Some(&contact_id) {
+                            self.contact_form_open = false;
+                        }
                         self.dispatch(UiCommand::DeleteContact { contact_id });
                     }
                     PendingConfirm::RemoveAccount { account_id, .. } => {
+                        if self.account_draft.editing_id.as_ref() == Some(&account_id) {
+                            self.account_form_open = false;
+                        }
                         self.dispatch(UiCommand::RemoveAccount { account_id });
                     }
                     PendingConfirm::ClearRecents { .. } => {
@@ -421,11 +499,17 @@ impl eframe::App for BmphoneApp {
         if self.controller.should_quit() {
             self.allow_close_now = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
             return;
         }
 
         let snap = self.controller.snapshot();
         self.apply_or_sync_ui_scale(ctx, &snap);
+        let cur_sz = ctx.screen_rect().size();
+        if cur_sz.x >= 320.0 && cur_sz.y >= 480.0 {
+            self.last_logical_size =
+                Vec2::new(cur_sz.x.clamp(384.0, 840.0), cur_sz.y.clamp(560.0, 1280.0));
+        }
         if snap.active_calls.is_empty() {
             self.dismiss_call_overlay = false;
             self.show_incall_dtmf = false;
@@ -438,7 +522,7 @@ impl eframe::App for BmphoneApp {
 
         let in_audio_settings = (snap.active_calls.is_empty() || self.dismiss_call_overlay)
             && self.tab == PrimaryTab::Settings
-            && self.settings_section == SettingsSection::Audio;
+            && self.settings_section == SettingsSection::General;
         if in_audio_settings != self.was_in_audio_settings {
             self.was_in_audio_settings = in_audio_settings;
             if in_audio_settings {
@@ -473,10 +557,13 @@ impl eframe::App for BmphoneApp {
                 // A 2nd line failed while 1st line is still active (e.g. Consult call to invalid number):
                 // surface it immediately as a top floating mini-toast!
                 self.post_call_seen_seq = outcome.seq;
-                let peer = outcome
-                    .peer_display
-                    .as_deref()
-                    .unwrap_or(&outcome.peer_target);
+                let peer = truncate_with_dots(
+                    outcome
+                        .peer_display
+                        .as_deref()
+                        .unwrap_or(&outcome.peer_target),
+                    24,
+                );
                 let (title, detail) = match outcome.state {
                     TerminalCallState::Busy => (
                         format!("Consult failed: {peer} is busy"),
@@ -545,7 +632,6 @@ impl eframe::App for BmphoneApp {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
-        handle_window_resize_edges(ctx);
         let pal = self.palette;
 
         egui::TopBottomPanel::top("header-bar")
@@ -582,9 +668,9 @@ impl eframe::App for BmphoneApp {
                 let contacts_label = if snap.active_calls.is_empty() {
                     format!("{} Contacts", ph::ADDRESS_BOOK)
                 } else {
-                    format!("{} Call / Contacts", ph::PHONE_CALL)
+                    format!("{} Call", ph::PHONE_CALL)
                 };
-                let recents_label = format!("{} Recents", ph::CLOCK_COUNTER_CLOCKWISE);
+                let history_label = format!("{} History", ph::CLOCK_COUNTER_CLOCKWISE);
                 let settings_label = format!("{} Settings", ph::GEAR_SIX);
                 let active_nav = if (!snap.active_calls.is_empty() && !self.dismiss_call_overlay)
                     || showing_post_call
@@ -600,7 +686,7 @@ impl eframe::App for BmphoneApp {
                     &pal,
                     &[
                         (PrimaryTab::Contacts, contacts_label.as_str()),
-                        (PrimaryTab::Recents, recents_label.as_str()),
+                        (PrimaryTab::Recents, history_label.as_str()),
                         (PrimaryTab::Settings, settings_label.as_str()),
                     ],
                     active_nav,
@@ -625,7 +711,7 @@ impl eframe::App for BmphoneApp {
             )
             .show(ctx, |ui| {
                 let in_call_screen = !snap.active_calls.is_empty() && !self.dismiss_call_overlay;
-                if in_call_screen {
+                if in_call_screen && snap.preferences.audio.visualizer.enabled {
                     let bg_rect = ui.clip_rect();
                     let t = ctx.input(|i| i.time);
                     paint_background_visualizer(
@@ -712,6 +798,8 @@ impl eframe::App for BmphoneApp {
         } else if self.header_menu_open {
             self.render_account_dropdown_overlay(ctx, &snap);
         }
+
+        install_window_resize_grips(ctx);
     }
 }
 
@@ -737,55 +825,112 @@ pub(super) fn compute_section_fade(ctx: &egui::Context, fade_start: &mut Option<
     (0.18 + 0.82 * eased) as f32
 }
 
-fn handle_window_resize_edges(ctx: &egui::Context) {
+/// Foreground 8-direction resize grip overlay rendered after all panels so bottom corners and edges
+/// always capture resize cursors and drag initiation cleanly over rounded CSD borders.
+fn install_window_resize_grips(ctx: &egui::Context) {
     let rect = ctx.screen_rect();
-    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+    else {
         return;
     };
-    let edge = 6.0_f32;
-    let corner = 12.0_f32;
+    let edge = 7.0_f32;
+    let corner = 16.0_f32;
     let on_left = pos.x <= rect.left() + edge;
     let on_right = pos.x >= rect.right() - edge;
     let on_top = pos.y <= rect.top() + edge;
     let on_bottom = pos.y >= rect.bottom() - edge;
+    let in_nw =
+        pos.x <= rect.left() + corner && pos.y <= rect.top() + corner && (on_left || on_top);
+    let in_ne =
+        pos.x >= rect.right() - corner && pos.y <= rect.top() + corner && (on_right || on_top);
+    let in_sw =
+        pos.x <= rect.left() + corner && pos.y >= rect.bottom() - corner && (on_left || on_bottom);
+    let in_se = pos.x >= rect.right() - corner
+        && pos.y >= rect.bottom() - corner
+        && (on_right || on_bottom);
 
-    let dir =
-        if (on_left && pos.y <= rect.top() + corner) || (on_top && pos.x <= rect.left() + corner) {
-            Some(ResizeDirection::NorthWest)
-        } else if (on_right && pos.y <= rect.top() + corner)
-            || (on_top && pos.x >= rect.right() - corner)
-        {
-            Some(ResizeDirection::NorthEast)
-        } else if (on_left && pos.y >= rect.bottom() - corner)
-            || (on_bottom && pos.x <= rect.left() + corner)
-        {
-            Some(ResizeDirection::SouthWest)
-        } else if (on_right && pos.y >= rect.bottom() - corner)
-            || (on_bottom && pos.x >= rect.right() - corner)
-        {
-            Some(ResizeDirection::SouthEast)
-        } else if on_top {
-            Some(ResizeDirection::North)
-        } else if on_bottom {
-            Some(ResizeDirection::South)
-        } else if on_left {
-            Some(ResizeDirection::West)
-        } else if on_right {
-            Some(ResizeDirection::East)
-        } else {
-            None
-        };
+    let (dir, grip_rect) = if in_nw {
+        (
+            ResizeDirection::NorthWest,
+            Rect::from_min_size(rect.min, Vec2::splat(corner)),
+        )
+    } else if in_ne {
+        (
+            ResizeDirection::NorthEast,
+            Rect::from_min_size(
+                Pos2::new(rect.right() - corner, rect.top()),
+                Vec2::splat(corner),
+            ),
+        )
+    } else if in_sw {
+        (
+            ResizeDirection::SouthWest,
+            Rect::from_min_size(
+                Pos2::new(rect.left(), rect.bottom() - corner),
+                Vec2::splat(corner),
+            ),
+        )
+    } else if in_se {
+        (
+            ResizeDirection::SouthEast,
+            Rect::from_min_size(
+                Pos2::new(rect.right() - corner, rect.bottom() - corner),
+                Vec2::splat(corner),
+            ),
+        )
+    } else if on_top {
+        (
+            ResizeDirection::North,
+            Rect::from_min_max(
+                Pos2::new(rect.left() + corner, rect.top()),
+                Pos2::new(rect.right() - corner, rect.top() + edge),
+            ),
+        )
+    } else if on_bottom {
+        (
+            ResizeDirection::South,
+            Rect::from_min_max(
+                Pos2::new(rect.left() + corner, rect.bottom() - edge),
+                Pos2::new(rect.right() - corner, rect.bottom()),
+            ),
+        )
+    } else if on_left {
+        (
+            ResizeDirection::West,
+            Rect::from_min_max(
+                Pos2::new(rect.left(), rect.top() + corner),
+                Pos2::new(rect.left() + edge, rect.bottom() - corner),
+            ),
+        )
+    } else if on_right {
+        (
+            ResizeDirection::East,
+            Rect::from_min_max(
+                Pos2::new(rect.right() - edge, rect.top() + corner),
+                Pos2::new(rect.right(), rect.bottom() - corner),
+            ),
+        )
+    } else {
+        return;
+    };
 
-    if let Some(dir) = dir {
-        let cursor = match dir {
-            ResizeDirection::North | ResizeDirection::South => CursorIcon::ResizeVertical,
-            ResizeDirection::East | ResizeDirection::West => CursorIcon::ResizeHorizontal,
-            ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::ResizeNwSe,
-            ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::ResizeNeSw,
-        };
-        ctx.set_cursor_icon(cursor);
-        if ctx.input(|i| i.pointer.primary_pressed()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
-        }
-    }
+    let cursor = match dir {
+        ResizeDirection::North | ResizeDirection::South => CursorIcon::ResizeVertical,
+        ResizeDirection::East | ResizeDirection::West => CursorIcon::ResizeHorizontal,
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::ResizeNwSe,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::ResizeNeSw,
+    };
+
+    egui::Area::new(Id::new(("window-resize-grip", dir as u8)))
+        .order(Order::Tooltip)
+        .fixed_pos(grip_rect.min)
+        .show(ctx, |ui| {
+            let (_, resp) = ui.allocate_exact_size(grip_rect.size(), Sense::click_and_drag());
+            let resp = resp.on_hover_cursor(cursor);
+            if (resp.hovered() && ctx.input(|i| i.pointer.primary_pressed())) || resp.drag_started()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+            }
+        });
+    ctx.set_cursor_icon(cursor);
 }

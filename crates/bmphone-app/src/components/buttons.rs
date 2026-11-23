@@ -31,10 +31,28 @@ pub fn solid_button_enabled(
     height: f32,
     enabled: bool,
 ) -> Response {
+    solid_button_sized_enabled(
+        ui,
+        pal,
+        label,
+        fill,
+        Vec2::new(ui.available_width(), height),
+        enabled,
+    )
+}
+
+/// Explicit-size solid rounded button that renders muted and non-clickable when `enabled == false`.
+pub fn solid_button_sized_enabled(
+    ui: &mut Ui,
+    pal: &GnomeYaruPalette,
+    label: &str,
+    fill: Color32,
+    size: Vec2,
+    enabled: bool,
+) -> Response {
     if enabled {
-        solid_button(ui, label, fill, height)
+        solid_button_sized(ui, label, fill, size)
     } else {
-        let size = Vec2::new(ui.available_width(), height);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
         let ppp = ui.painter().pixels_per_point();
         let draw_rect = rect.round_to_pixels(ppp);
@@ -225,7 +243,43 @@ pub fn outline_icon_button(
     active: bool,
     danger_hover: bool,
 ) -> Response {
+    outline_icon_button_enabled(ui, pal, icon, size, active, danger_hover, true)
+}
+
+/// Variant of [`outline_icon_button`] that renders non-clickable and dimmed when `enabled == false`.
+pub fn outline_icon_button_enabled(
+    ui: &mut Ui,
+    pal: &GnomeYaruPalette,
+    icon: &str,
+    size: f32,
+    active: bool,
+    danger_hover: bool,
+    enabled: bool,
+) -> Response {
     let ppp = ui.painter().pixels_per_point();
+    if !enabled {
+        let (raw_rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+        let draw_rect = raw_rect.round_to_pixels(ppp);
+        let radius = control_radius(size);
+        let painter = ui.painter();
+        painter.rect(
+            draw_rect,
+            CornerRadius::same(radius),
+            pal.bg_subtle.gamma_multiply(0.65),
+            Stroke::new(1.0_f32, pal.border.gamma_multiply(0.55)),
+            StrokeKind::Inside,
+        );
+        let font_size = (size * 0.48).clamp(13.0, 18.0);
+        painter.text(
+            draw_rect.center(),
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::proportional(font_size),
+            pal.fg_muted.gamma_multiply(0.45),
+        );
+        return resp;
+    }
+
     let (raw_rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let hover_t = ui
@@ -349,7 +403,43 @@ pub fn circle_icon_button(
     resp
 }
 
-/// HeaderBar account status selector button with leading status dot, clipped label, and trailing chevron.
+/// Lays out `text` on a single line, shortening with `"..."` if it exceeds `max_width` pixels.
+fn fit_galley_with_dots(
+    ui: &Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let full = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font.clone(), color));
+    if full.size().x <= max_width || max_width <= 8.0 {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return full;
+    }
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = ui.fonts(|f| f.layout_no_wrap("...".to_string(), font.clone(), color));
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push_str("...");
+        let g = ui.fonts(|f| f.layout_no_wrap(candidate, font.clone(), color));
+        if g.size().x <= max_width {
+            best = g;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+/// HeaderBar account status selector button with leading status dot, `"..."`-truncated label, and trailing chevron.
 #[allow(clippy::too_many_arguments)]
 pub fn status_dropdown_pill(
     ui: &mut Ui,
@@ -363,9 +453,11 @@ pub fn status_dropdown_pill(
 ) -> (Rect, Response) {
     let pill_id = Id::new(id_salt);
     let h = TOKENS.header_btn_size;
+    let capped_max_w = max_width.max(76.0);
+    let max_text_w = (capped_max_w - 42.0).max(28.0);
     let text_font = FontId::proportional(ControlSize::Md.font_size());
-    let galley = ui.fonts(|f| f.layout_no_wrap(text, text_font, pal.fg_primary));
-    let pill_w = (galley.size().x + 42.0).clamp(76.0, max_width.max(76.0));
+    let galley = fit_galley_with_dots(ui, &text, text_font, pal.fg_primary, max_text_w);
+    let pill_w = (galley.size().x + 42.0).clamp(76.0, capped_max_w);
     let ppp = ui.painter().pixels_per_point();
     let (raw_rect, pill_resp) = ui.allocate_exact_size(Vec2::new(pill_w, h), Sense::click());
     let pill_resp = pill_resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -447,7 +539,8 @@ pub fn status_dropdown_pill(
     (raw_rect, pill_resp)
 }
 
-/// Account label cell inside a HeaderBar dropdown row (`width` leaves room for right-aligned per-account action buttons).
+/// Account label cell inside a HeaderBar dropdown row (`width` leaves room for right-aligned per-account action buttons),
+/// rendering an inline `Active` pill badge right after `title` instead of tinting the whole row orange.
 #[allow(clippy::too_many_arguments)]
 pub fn dropdown_account_row(
     ui: &mut Ui,
@@ -455,8 +548,9 @@ pub fn dropdown_account_row(
     pal: &GnomeYaruPalette,
     width: f32,
     status_color: Color32,
-    label: String,
-    highlight_active: bool,
+    title: &str,
+    detail: &str,
+    is_active: bool,
     clickable: bool,
 ) -> Response {
     let row_w = width.max(80.0);
@@ -492,24 +586,100 @@ pub fn dropdown_account_row(
     let cy = row_rect.center().y;
     ui.painter()
         .circle_filled(Pos2::new(row_rect.left() + 8.0, cy), 3.8, status_color);
-    let text_col = if highlight_active {
-        pal.accent_yaru
-    } else {
-        pal.fg_primary
-    };
-    let galley = ui.fonts(|f| f.layout_no_wrap(label, FontId::proportional(13.0), text_col));
+
     let clip = Rect::from_min_max(
         Pos2::new(row_rect.left() + 18.0, row_rect.top()),
         Pos2::new(
-            (row_rect.right() - 8.0).max(row_rect.left() + 36.0),
+            (row_rect.right() - 6.0).max(row_rect.left() + 36.0),
             row_rect.bottom(),
         ),
     );
-    ui.painter().with_clip_rect(clip).galley(
-        Pos2::new(clip.left(), cy - galley.size().y * 0.5),
-        galley,
-        text_col,
+    let painter = ui.painter().with_clip_rect(clip);
+
+    let badge_info = if is_active {
+        let g = ui.fonts(|f| {
+            f.layout_no_wrap(
+                "Active".to_string(),
+                FontId::proportional(10.5),
+                pal.green_online,
+            )
+        });
+        let bw = g.size().x + 10.0;
+        Some((g, bw))
+    } else {
+        None
+    };
+
+    let badge_reserve = badge_info.as_ref().map_or(0.0, |(_, bw)| *bw + 6.0);
+    let text_right_limit = (clip.right() - badge_reserve).max(clip.left() + 24.0);
+    let avail_total_text_w = (text_right_limit - clip.left()).max(24.0);
+    let max_title_w = if detail.is_empty() {
+        avail_total_text_w
+    } else {
+        (avail_total_text_w * 0.58)
+            .max(56.0)
+            .min(avail_total_text_w)
+    };
+    let title_galley = fit_galley_with_dots(
+        ui,
+        title,
+        FontId::proportional(13.0),
+        pal.fg_primary,
+        max_title_w,
     );
+    let text_clip = Rect::from_min_max(clip.min, Pos2::new(text_right_limit, clip.bottom()));
+    let text_painter = ui.painter().with_clip_rect(text_clip);
+
+    let mut cursor_x = clip.left();
+    text_painter.galley(
+        Pos2::new(cursor_x, cy - title_galley.size().y * 0.5),
+        title_galley.clone(),
+        pal.fg_primary,
+    );
+    cursor_x += title_galley.size().x + 5.0;
+
+    if !detail.is_empty() && cursor_x < text_right_limit - 12.0 {
+        let detail_avail_w = (text_right_limit - cursor_x).max(12.0);
+        let detail_galley = fit_galley_with_dots(
+            ui,
+            detail,
+            FontId::proportional(12.0),
+            pal.fg_muted,
+            detail_avail_w,
+        );
+        let dw = detail_galley.size().x;
+        text_painter.galley(
+            Pos2::new(cursor_x, cy - detail_galley.size().y * 0.5),
+            detail_galley,
+            pal.fg_muted,
+        );
+        cursor_x = (cursor_x + dw + 6.0).min(text_right_limit + 6.0);
+    }
+
+    if let Some((badge_galley, bw)) = badge_info {
+        let bh = 17.0;
+        let bx = cursor_x.min(clip.right() - bw);
+        let badge_rect = Rect::from_min_size(Pos2::new(bx, cy - bh * 0.5), Vec2::new(bw, bh));
+        let badge_bg = tint_surface(
+            pal.bg_card,
+            pal.green_online,
+            if pal.is_dark { 0.22 } else { 0.12 },
+        );
+        let badge_border = tint_surface(pal.border, pal.green_online, 0.55);
+        painter.rect(
+            badge_rect,
+            CornerRadius::same(6),
+            badge_bg,
+            Stroke::new(1.0_f32, badge_border),
+            StrokeKind::Inside,
+        );
+        painter.galley(
+            Pos2::new(badge_rect.left() + 5.0, cy - badge_galley.size().y * 0.5),
+            badge_galley,
+            pal.green_online,
+        );
+    }
+
     row_resp
 }
 

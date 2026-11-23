@@ -10,7 +10,7 @@ use crate::atomic::{
 use crate::error::StorageError;
 use crate::models::{
     AccountId, AccountProfile, AppPreferences, CallHistoryEntry, ContactEntry, ContactId,
-    RecentsFilter,
+    RecentsFilter, MAX_SIP_ACCOUNTS,
 };
 
 /// Maximum number of call history items retained in `recents.json` (oldest items beyond `10 000` wrap off the tail).
@@ -70,14 +70,23 @@ impl StorageManager {
     }
 
     pub fn load_accounts(&self) -> Result<Vec<AccountProfile>, StorageError> {
-        let accounts: Vec<AccountProfile> = read_json_or_default(&self.accounts_path())?;
-        for acc in &accounts {
+        let mut accounts: Vec<AccountProfile> = read_json_or_default(&self.accounts_path())?;
+        if accounts.len() > MAX_SIP_ACCOUNTS {
+            accounts.truncate(MAX_SIP_ACCOUNTS);
+        }
+        for acc in &mut accounts {
+            acc.clamp_field_lengths();
             acc.validate()?;
         }
         Ok(accounts)
     }
 
     pub fn save_accounts(&self, accounts: &[AccountProfile]) -> Result<(), StorageError> {
+        if accounts.len() > MAX_SIP_ACCOUNTS {
+            return Err(StorageError::Validation(format!(
+                "Maximum of {MAX_SIP_ACCOUNTS} SIP accounts reached"
+            )));
+        }
         for acc in accounts {
             acc.validate()?;
         }
@@ -86,13 +95,19 @@ impl StorageManager {
 
     pub fn upsert_account(
         &self,
-        profile: AccountProfile,
+        mut profile: AccountProfile,
     ) -> Result<Vec<AccountProfile>, StorageError> {
+        profile.clamp_field_lengths();
         profile.validate()?;
         let mut accounts = self.load_accounts()?;
         if let Some(existing) = accounts.iter_mut().find(|a| a.id == profile.id) {
             *existing = profile;
         } else {
+            if accounts.len() >= MAX_SIP_ACCOUNTS {
+                return Err(StorageError::Validation(format!(
+                    "Maximum of {MAX_SIP_ACCOUNTS} SIP accounts reached"
+                )));
+            }
             accounts.push(profile);
         }
         self.save_accounts(&accounts)?;
@@ -118,6 +133,9 @@ impl StorageManager {
 
     pub fn load_contacts(&self) -> Result<Vec<ContactEntry>, StorageError> {
         let mut contacts: Vec<ContactEntry> = read_json_or_default(&self.contacts_path())?;
+        for contact in &mut contacts {
+            contact.clamp_field_lengths();
+        }
         contacts.sort_by(|a, b| {
             a.display_name
                 .to_ascii_lowercase()
@@ -134,7 +152,11 @@ impl StorageManager {
         write_json_atomic(&self.contacts_path(), &contacts)
     }
 
-    pub fn upsert_contact(&self, entry: ContactEntry) -> Result<Vec<ContactEntry>, StorageError> {
+    pub fn upsert_contact(
+        &self,
+        mut entry: ContactEntry,
+    ) -> Result<Vec<ContactEntry>, StorageError> {
+        entry.clamp_field_lengths();
         entry.validate()?;
         let mut contacts = self.load_contacts()?;
         if let Some(existing) = contacts.iter_mut().find(|c| c.id == entry.id) {
@@ -301,6 +323,7 @@ mod tests {
             peer_target: "1015@asterisk".to_string(),
             direction: CallDirectionRecord::Inbound,
             outcome: CallOutcomeRecord::Missed,
+            end_reason: Some("Missed".to_string()),
             started_at_epoch_ms: 1_700_000_000_000,
             duration_secs: 0,
             negotiated_codec: None,
@@ -309,6 +332,7 @@ mod tests {
         let recents = store.record_recent(missed.clone()).unwrap();
         assert_eq!(recents.len(), 1);
         assert_eq!(recents[0].account_label, "Work");
+        assert_eq!(recents[0].end_reason.as_deref(), Some("Missed"));
 
         // Verify legacy JSON without `account_label` deserializes cleanly.
         let legacy_entry: CallHistoryEntry = serde_json::from_str(
@@ -335,16 +359,18 @@ mod tests {
 
         let mut prefs = store.load_preferences().unwrap();
         assert!((prefs.ui_scale - 1.0).abs() < 1e-4);
+        assert!(prefs.audio.visualizer.enabled);
         prefs.ui_scale = 1.25;
-        prefs.audio.visualizer.style = VisualizerStyle::CenterWings;
+        prefs.audio.visualizer.enabled = false;
         store.save_preferences(&prefs).unwrap();
         let reloaded = store.load_preferences().unwrap();
+        assert!(!reloaded.audio.visualizer.enabled);
         assert_eq!(
             reloaded.audio.visualizer.style,
-            VisualizerStyle::CenterWings
+            VisualizerStyle::SpectrumBars
         );
         assert!((reloaded.ui_scale - 1.25).abs() < 1e-4);
-        let legacy_fallback: VisualizerStyle = serde_json::from_str("\"dot_matrix_wave\"").unwrap();
+        let legacy_fallback: VisualizerStyle = serde_json::from_str("\"center_wings\"").unwrap();
         assert_eq!(legacy_fallback, VisualizerStyle::SpectrumBars);
         let legacy_prefs: crate::models::AppPreferences = serde_json::from_str(
             r#"{"default_outbound_account":null,"close_to_tray":true,"do_not_disturb":false,"audio":{"input_device":null,"output_device":null,"ringtone_id":"yaru_soft_pulse","aec3_enabled":false,"mic_gain_db":6.0,"visualizer":{"enabled":true,"style":"dot_matrix_wave","sensitivity":1.0}}}"#,
@@ -404,6 +430,7 @@ mod tests {
                 peer_target: "605".to_string(),
                 direction: CallDirectionRecord::Outbound,
                 outcome: CallOutcomeRecord::Answered,
+                end_reason: Some("Ended by you".to_string()),
                 started_at_epoch_ms: 1_795_000_000_000 + (i as u64) * 1_000,
                 duration_secs: 5,
                 negotiated_codec: Some("OPUS".to_string()),
@@ -419,6 +446,7 @@ mod tests {
             peer_target: "609".to_string(),
             direction: CallDirectionRecord::Outbound,
             outcome: CallOutcomeRecord::Answered,
+            end_reason: Some("Ended by peer".to_string()),
             started_at_epoch_ms: 1_795_020_000_000,
             duration_secs: 12,
             negotiated_codec: Some("OPUS".to_string()),
@@ -434,6 +462,68 @@ mod tests {
         assert_eq!(reloaded.len(), MAX_RECENTS_ENTRIES);
         assert_eq!(reloaded[0].id, "rec-10000");
         assert_eq!(reloaded[MAX_RECENTS_ENTRIES - 1].id, "rec-1");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enforces_maximum_of_ten_sip_accounts_while_allowing_updates() {
+        let root = unique_temp_dir("max-10-accounts");
+        let store = StorageManager::single_root(&root);
+
+        for i in 1..=MAX_SIP_ACCOUNTS {
+            let acc = AccountProfile::new(
+                AccountId::new(format!("acc-{i}")).unwrap(),
+                format!("Line {i}"),
+                format!("10{i:02}"),
+                "pbx.local",
+                "127.0.0.1",
+            );
+            let list = store.upsert_account(acc).unwrap();
+            assert_eq!(list.len(), i);
+        }
+
+        // 11th new account must be rejected.
+        let eleventh = AccountProfile::new(
+            AccountId::new("acc-11").unwrap(),
+            "Line 11",
+            "1011",
+            "pbx.local",
+            "127.0.0.1",
+        );
+        assert!(store.upsert_account(eleventh).is_err());
+        assert_eq!(store.load_accounts().unwrap().len(), MAX_SIP_ACCOUNTS);
+
+        // Updating an existing account at 10/10 must succeed.
+        let mut fifth = AccountProfile::new(
+            AccountId::new("acc-5").unwrap(),
+            "Updated Line 5",
+            "1005",
+            "pbx.local",
+            "127.0.0.1",
+        );
+        fifth.enabled = false;
+        let updated_list = store.upsert_account(fifth).unwrap();
+        assert_eq!(updated_list.len(), MAX_SIP_ACCOUNTS);
+        assert_eq!(updated_list[4].label, "Updated Line 5");
+        assert!(!updated_list[4].enabled);
+
+        // Removing one frees a slot for a new 10th account.
+        let after_rm = store
+            .remove_account(&AccountId::new("acc-10").unwrap())
+            .unwrap();
+        assert_eq!(after_rm.len(), MAX_SIP_ACCOUNTS - 1);
+        let replacement = AccountProfile::new(
+            AccountId::new("acc-11").unwrap(),
+            "Line 11",
+            "1011",
+            "pbx.local",
+            "127.0.0.1",
+        );
+        assert_eq!(
+            store.upsert_account(replacement).unwrap().len(),
+            MAX_SIP_ACCOUNTS
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

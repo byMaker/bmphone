@@ -2,7 +2,7 @@
 //! INVARIANTS: `#![forbid(unsafe_code)]`; fixed-point `u16` atomic storage (`0..=10_000` mapped to `0.0..=1.0`) avoids mutexes and heap allocations in audio threads; 16 constant-0dB-peak biquad resonators tile `100 Hz .. 14 000 Hz` logarithmically.
 //! SAFETY_AND_RT: Wait-free `Ordering::Relaxed` atomic loads/stores; stack-only arithmetic (`~6 us` per `20 ms` frame).
 
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering};
 
 /// Number of logarithmically spaced frequency bands (`100 Hz .. 14 000 Hz`) tracked per direction.
 pub const VIS_SPECTRUM_BANDS: usize = 16;
@@ -46,6 +46,14 @@ pub struct VoiceVisSnapshot {
     pub rx_bands: [f32; VIS_SPECTRUM_BANDS],
     /// Monotonic counter incremented on active RX frames for inbound wave crests.
     pub rx_frame_seq: u64,
+    /// Monotonic sequence counter incremented whenever an outbound (`TX`) DTMF digit is sent.
+    pub tx_dtmf_seq: u64,
+    /// Most recent outbound (`TX`) DTMF digit ASCII byte (`b'0'..=b'9'`, `b'*'`, `b'#'`, `b'A'..=b'D'`, or `0`).
+    pub tx_dtmf_digit: u8,
+    /// Monotonic sequence counter incremented whenever an inbound (`RX`) DTMF digit is received.
+    pub rx_dtmf_seq: u64,
+    /// Most recent inbound (`RX`) DTMF digit ASCII byte (`0` if none).
+    pub rx_dtmf_digit: u8,
 }
 
 impl Default for VoiceVisSnapshot {
@@ -57,11 +65,15 @@ impl Default for VoiceVisSnapshot {
             rx_rms: 0.0,
             rx_bands: [0.0; VIS_SPECTRUM_BANDS],
             rx_frame_seq: 0,
+            tx_dtmf_seq: 0,
+            tx_dtmf_digit: 0,
+            rx_dtmf_seq: 0,
+            rx_dtmf_digit: 0,
         }
     }
 }
 
-/// Lock-free atomic cell sharing [`VoiceVisSnapshot`] between `bmphone-audio` and `bmphone-app`.
+/// Lock-free atomic cell sharing [`VoiceVisSnapshot`] between `bmphone-audio`, `bmphone-core`, and `bmphone-app`.
 #[derive(Debug)]
 pub struct SharedVoiceTelemetry {
     tx_rms: AtomicU16,
@@ -70,6 +82,10 @@ pub struct SharedVoiceTelemetry {
     rx_rms: AtomicU16,
     rx_bands: [AtomicU16; VIS_SPECTRUM_BANDS],
     rx_seq: AtomicU64,
+    tx_dtmf_seq: AtomicU64,
+    tx_dtmf_digit: AtomicU8,
+    rx_dtmf_seq: AtomicU64,
+    rx_dtmf_digit: AtomicU8,
 }
 
 impl Default for SharedVoiceTelemetry {
@@ -81,6 +97,10 @@ impl Default for SharedVoiceTelemetry {
             rx_rms: AtomicU16::new(0),
             rx_bands: std::array::from_fn(|_| AtomicU16::new(0)),
             rx_seq: AtomicU64::new(0),
+            tx_dtmf_seq: AtomicU64::new(0),
+            tx_dtmf_digit: AtomicU8::new(0),
+            rx_dtmf_seq: AtomicU64::new(0),
+            rx_dtmf_digit: AtomicU8::new(0),
         }
     }
 }
@@ -110,6 +130,20 @@ impl SharedVoiceTelemetry {
         }
     }
 
+    pub fn record_tx_dtmf(&self, digit: char) {
+        if digit.is_ascii() {
+            self.tx_dtmf_digit.store(digit as u8, Ordering::Relaxed);
+            self.tx_dtmf_seq.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn record_rx_dtmf(&self, digit: char) {
+        if digit.is_ascii() {
+            self.rx_dtmf_digit.store(digit as u8, Ordering::Relaxed);
+            self.rx_dtmf_seq.fetch_add(1, Ordering::Release);
+        }
+    }
+
     pub fn reset(&self) {
         self.tx_rms.store(0, Ordering::Relaxed);
         for slot in &self.tx_bands {
@@ -128,6 +162,10 @@ impl SharedVoiceTelemetry {
             tx_b[i] = from_q10000(self.tx_bands[i].load(Ordering::Relaxed));
             rx_b[i] = from_q10000(self.rx_bands[i].load(Ordering::Relaxed));
         }
+        let tx_dtmf_seq = self.tx_dtmf_seq.load(Ordering::Acquire);
+        let tx_dtmf_digit = self.tx_dtmf_digit.load(Ordering::Relaxed);
+        let rx_dtmf_seq = self.rx_dtmf_seq.load(Ordering::Acquire);
+        let rx_dtmf_digit = self.rx_dtmf_digit.load(Ordering::Relaxed);
         VoiceVisSnapshot {
             tx_rms: from_q10000(self.tx_rms.load(Ordering::Relaxed)),
             tx_bands: tx_b,
@@ -135,6 +173,10 @@ impl SharedVoiceTelemetry {
             rx_rms: from_q10000(self.rx_rms.load(Ordering::Relaxed)),
             rx_bands: rx_b,
             rx_frame_seq: self.rx_seq.load(Ordering::Relaxed),
+            tx_dtmf_seq,
+            tx_dtmf_digit,
+            rx_dtmf_seq,
+            rx_dtmf_digit,
         }
     }
 }

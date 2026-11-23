@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.4"
+version = "0.6.5"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -30,8 +30,10 @@ keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"] }
 dbus = "0.9"
 ksni = { version = "0.2", default-features = false }
 rtrb = "0.3"
-cpal = "0.15"
+cpal = { version = "0.18", features = ["pulseaudio"] }
+opus-pure = "0.2"
 ab_glyph = "0.2"
 egui = "0.31"
 egui-phosphor = { version = "0.9", default-features = false, features = ["regular"] }
 eframe = { version = "0.31", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+winit = { version = "0.30", default-features = false, features = ["wayland", "x11"] }
