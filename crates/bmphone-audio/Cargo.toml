@@ -5,8 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aec3.workspace = true
 bmsip-engine.workspace = true
 bmsip-media.workspace = true
 cpal.workspace = true
 opus-pure.workspace = true
 rtrb.workspace = true
+sonora.workspace = true

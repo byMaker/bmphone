@@ -9,14 +9,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.5"
+version = "0.6.6"
 edition = "2021"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
-bmsip-core = { git = "https://github.com/byMaker/bmsip.git", tag = "v0.16.0" }
-bmsip-media = { git = "https://github.com/byMaker/bmsip.git", tag = "v0.16.0" }
-bmsip-engine = { git = "https://github.com/byMaker/bmsip.git", tag = "v0.16.0" }
+bmsip-core = { git = "https://github.com/byMaker/bmsip.git", rev = "4ba4fde05eb5f9f6c52ee47cc6db0f85990e4ced" }
+bmsip-media = { git = "https://github.com/byMaker/bmsip.git", rev = "4ba4fde05eb5f9f6c52ee47cc6db0f85990e4ced" }
+bmsip-engine = { git = "https://github.com/byMaker/bmsip.git", rev = "4ba4fde05eb5f9f6c52ee47cc6db0f85990e4ced" }
 
 bmphone-storage = { path = "crates/bmphone-storage" }
 bmphone-platform = { path = "crates/bmphone-platform" }
@@ -32,6 +32,8 @@ ksni = { version = "0.2", default-features = false }
 rtrb = "0.3"
 cpal = { version = "0.18", features = ["pulseaudio"] }
 opus-pure = "0.2"
+sonora = { version = "0.3", default-features = false }
+aec3 = { version = "0.4", default-features = false }
 ab_glyph = "0.2"
 egui = "0.31"
 egui-phosphor = { version = "0.9", default-features = false, features = ["regular"] }

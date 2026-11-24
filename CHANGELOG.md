@@ -5,6 +5,17 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.6] - 2026-11-24
+
+### Added
+- `bmphone-audio`, `bmphone-storage`, `bmphone-core`, & `bmphone-app`: added `MultiBackendAec` (`AecEngineKind`, `EchoCancellerBackend`) embedding three selectable pure-Rust `48 kHz` echo cancellation backends (`Built-in` `bmphone` P-MDF, `Sonora 0.3` `BSD-3-Clause` WebRTC APM, and `AEC3 0.4` `MIT OR BSD-3-Clause` WebRTC port) selectable in `Settings -> General -> Echo Cancel` and displayed on the in-call `AEC` pill with live `Delay` / `ERLE` hover telemetry.
+- `bmphone-audio::aec_dump`, `bmphone-core`, & `bmphone-app`: added non-blocking synchronized 4-WAV + `meta.json` diagnostic call dump recording (`01_render_ref.wav`, `02_mic_raw.wav`, `03_aec_out.wav`, `04_tx_final.wav` into `artifacts/aec-dump/<timestamp>_dump-NNN/` via `--aec-dump`, `Settings -> Logs`, or in-call `[● Dump]`), plus `aec_torture_suite` (8 synthetic acoustic scenarios) and `real_dump_replay` integration tests.
+- `.devcontainer` & `bmphone-core`: expanded the multi-PBX testbed (`FreeSWITCH` TLS/TCP + SDES-SRTP, `Kamailio` TCP/UDP proxy trunks to `Asterisk` `6xx` and `FreeSWITCH` `7xx`, `Asterisk` optimistic SDES + SAN IPs) and added live 3-server `multi_pbx_freeswitch_and_kamailio_proxy_routing_and_srtp_if_lab_available` verification.
+
+### Changed
+- `bmphone-audio::aec3`: replaced the legacy `16 kHz` time-domain NLMS filter with a fullband `48 kHz` `512`-FFT Overlap-Save Dual-Filter (Foreground + Shadow) Proportionate MDF (`140 ms` RIR with broadband stopband regularization and $C^0$-continuous `fg_sub_gain` ramping), unified `960`-tap (`0..480 ms`) `2 kHz` NLMS delay estimator, `38 Hz` DC blockers, ambient-noise-compensated convergence/DTD (preserving natural room tone on noisy USB webcams without pumping), and `480`-sample Princen-Bradley Sine-WOLA residual echo suppressor.
+- `Cargo.toml`: upgraded `bmsip` (`bmsip-core`, `bmsip-media`, `bmsip-engine`) to `v0.16.1` (`4ba4fde`), eliminating jitter-buffer empty-underrun `late_drops` spirals and `50 Hz` multi-frame PLC buzz on hardware SIP phones, and styled the `Default` account indicator in `Settings -> Accounts` as a pill badge.
+
 ## [0.6.5] - 2026-11-24
 
 ### Added

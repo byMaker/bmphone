@@ -552,13 +552,48 @@ impl Default for VisualizerConfig {
     }
 }
 
-/// Persisted audio device, `AEC3`, ringtone, and visualizer settings.
+/// Selectable `48 kHz` acoustic echo cancellation engine persisted in `preferences.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EchoCancellerBackend {
+    /// First-party `bmphone` Dual-Filter Proportionate MDF + `2 kHz` NLMS delay estimator + Sine-WOLA RES.
+    #[default]
+    BuiltIn,
+    /// `sonora` (`BSD-3-Clause`) pure-Rust port of Google WebRTC AudioProcessing (`AEC3` + HPF).
+    Sonora,
+    /// `aec3` (`MIT OR BSD-3-Clause`) pure-Rust graph/pipeline port of Google WebRTC `AEC3`.
+    WebrtcAec3,
+}
+
+impl EchoCancellerBackend {
+    pub const ALL: [Self; 3] = [Self::BuiltIn, Self::Sonora, Self::WebrtcAec3];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "Built-in (bmphone P-MDF)",
+            Self::Sonora => "Sonora (WebRTC AEC3)",
+            Self::WebrtcAec3 => "AEC3 (WebRTC Port)",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "Built-in",
+            Self::Sonora => "Sonora",
+            Self::WebrtcAec3 => "WebRTC",
+        }
+    }
+}
+
+/// Persisted audio device, echo cancellation, ringtone, and visualizer settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioPreferences {
     pub input_device: Option<String>,
     pub output_device: Option<String>,
     pub ringtone_id: String,
     pub aec3_enabled: bool,
+    #[serde(default)]
+    pub aec_backend: EchoCancellerBackend,
     pub mic_gain_db: f32,
     #[serde(default)]
     pub speaker_gain_db: f32,
@@ -572,6 +607,7 @@ impl Default for AudioPreferences {
             output_device: None,
             ringtone_id: "yaru_soft_pulse".to_string(),
             aec3_enabled: false,
+            aec_backend: EchoCancellerBackend::BuiltIn,
             mic_gain_db: 6.0,
             speaker_gain_db: 0.0,
             visualizer: VisualizerConfig::default(),

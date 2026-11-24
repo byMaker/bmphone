@@ -70,13 +70,21 @@
             <param name="codec-ms" value="20"/>
             <param name="dtmf-type" value="rfc2833"/>
             <param name="rfc2833-pt" value="101"/>
-            <param name="auth-calls" value="true"/>
+            <param name="auth-calls" value="false"/>
             <param name="accept-blind-reg" value="false"/>
             <param name="apply-nat-acl" value="false"/>
             <param name="force-register-domain" value="$${domain}"/>
             <param name="force-register-db-domain" value="$${domain}"/>
             <param name="force-subscription-domain" value="$${domain}"/>
             <param name="nonce-ttl" value="60"/>
+            <param name="NDLB-allow-crypto-in-avp" value="true"/>
+            <param name="tls" value="true"/>
+            <param name="tls-only" value="false"/>
+            <param name="tls-bind-params" value="transport=tls"/>
+            <param name="tls-sip-port" value="5061"/>
+            <param name="tls-cert-dir" value="/etc/freeswitch/tls"/>
+            <param name="tls-version" value="tlsv1.2"/>
+            <param name="tls-verify-policy" value="none"/>
           </settings>
         </profile>
       </profiles>
@@ -118,6 +126,15 @@
                 <variable name="effective_caller_id_number" value="1003"/>
               </variables>
             </user>
+            <user id="1004">
+              <params>
+                <param name="password" value="secret1004"/>
+              </params>
+              <variables>
+                <variable name="user_context" value="default"/>
+                <variable name="effective_caller_id_number" value="1004"/>
+              </variables>
+            </user>
           </users>
         </group>
       </groups>
@@ -126,21 +143,89 @@
 
   <section name="dialplan" description="XML Dialplan">
     <context name="default">
-      <extension name="wait_600">
-        <condition field="destination_number" expression="^600$">
+      <!-- 700 (and legacy 600): Quick 1-second auto-answer & hangup -->
+      <extension name="wait_700">
+        <condition field="destination_number" expression="^(600|700)$">
+          <action application="set" data="rtp_secure_media=optional"/>
           <action application="answer"/>
           <action application="sleep" data="1000"/>
           <action application="hangup"/>
         </condition>
       </extension>
-      <extension name="echo_601">
-        <condition field="destination_number" expression="^601$">
+      <!-- 701 (and legacy 601): Live Audio & DTMF Echo test -->
+      <extension name="echo_701">
+        <condition field="destination_number" expression="^(601|701)$">
+          <action application="set" data="rtp_secure_media=optional"/>
           <action application="answer"/>
           <action application="echo"/>
         </condition>
       </extension>
+      <!-- 702: Westminster chime & 1-second clock tick cadence -->
+      <extension name="chime_clock_702">
+        <condition field="destination_number" expression="^702$">
+          <action application="set" data="rtp_secure_media=optional"/>
+          <action application="answer"/>
+          <action application="playback" data="tone_stream://%(400,100,659);%(400,100,587);%(400,100,523);%(800,400,392);%(100,900,880);loops=20"/>
+        </condition>
+      </extension>
+      <!-- 703: Continuous melodic chord stream (for Hold/Switch/Transfer testing) -->
+      <extension name="melody_hold_703">
+        <condition field="destination_number" expression="^703$">
+          <action application="set" data="rtp_secure_media=optional"/>
+          <action application="answer"/>
+          <action application="playback" data="tone_stream://%(500,50,523,659);%(500,50,587,698);%(500,50,659,784);%(500,50,587,698);loops=-1"/>
+        </condition>
+      </extension>
+      <!-- 704: Intro triad followed by live echo for DTMF & audio check -->
+      <extension name="dtmf_echo_704">
+        <condition field="destination_number" expression="^704$">
+          <action application="set" data="rtp_secure_media=optional"/>
+          <action application="answer"/>
+          <action application="playback" data="tone_stream://%(150,50,523);%(150,50,659);%(250,100,784)"/>
+          <action application="echo"/>
+        </condition>
+      </extension>
+      <!-- 705: Milliwatt 1004 Hz reference test tone -->
+      <extension name="milliwatt_705">
+        <condition field="destination_number" expression="^705$">
+          <action application="set" data="rtp_secure_media=optional"/>
+          <action application="answer"/>
+          <action application="playback" data="tone_stream://%(10000,0,1004);loops=6"/>
+        </condition>
+      </extension>
+      <!-- 706: Simulated delayed answer (4s 180 Ringing then answer + melody) -->
+      <extension name="delayed_ring_706">
+        <condition field="destination_number" expression="^706$">
+          <action application="set" data="rtp_secure_media=optional"/>
+          <action application="ring_ready"/>
+          <action application="sleep" data="4000"/>
+          <action application="answer"/>
+          <action application="playback" data="tone_stream://%(500,50,523,659);%(500,50,659,784);loops=-1"/>
+        </condition>
+      </extension>
+      <!-- 707: Simulated Busy subscriber (returns SIP 486 Busy Here) -->
+      <extension name="busy_707">
+        <condition field="destination_number" expression="^707$">
+          <action application="respond" data="486"/>
+        </condition>
+      </extension>
+      <!-- 708: Simulated Declined call (returns SIP 603 Decline) -->
+      <extension name="decline_708">
+        <condition field="destination_number" expression="^708$">
+          <action application="respond" data="603"/>
+        </condition>
+      </extension>
+      <!-- 709: 10-Tone wideband & fullband reference sweep (261 Hz .. 3200 Hz) -->
+      <extension name="tone_sweep_709">
+        <condition field="destination_number" expression="^709$">
+          <action application="set" data="rtp_secure_media=optional"/>
+          <action application="answer"/>
+          <action application="playback" data="tone_stream://%(800,150,261);%(800,150,330);%(800,150,392);%(800,150,523);%(800,150,659);%(800,150,784);%(800,150,1000);%(800,150,1500);%(800,150,2200);%(800,150,3200);loops=4"/>
+        </condition>
+      </extension>
       <extension name="local_users">
-        <condition field="destination_number" expression="^(100[1-3])$">
+        <condition field="destination_number" expression="^(100[1-4])$">
+          <action application="set" data="rtp_secure_media=optional"/>
           <action application="set" data="hangup_after_bridge=true"/>
           <action application="export" data="nolocal:absolute_codec_string=OPUS,G722,PCMU,PCMA"/>
           <action application="bridge" data="user/$1@$${domain}"/>

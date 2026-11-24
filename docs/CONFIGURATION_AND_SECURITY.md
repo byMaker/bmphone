@@ -6,7 +6,7 @@
 
 - **Configuration (`~/.config/bmphone/`):**
   - `accounts.json` — Secret-free multi-account SIP profiles (`AccountProfile`, capped at `MAX_SIP_ACCOUNTS = 10`) including per-account `preferred_codecs` order (`Opus`, `G.722`, `PCMU`, `PCMA`), `dtmf_mode` (`rfc4733`, `sip_info`, `dual`), TLS options (`tls_server_name`, `tls_accept_invalid_certs`), and SRTP policy.
-  - `preferences.json` — Default outbound line, close-to-background policy, DND flag, persisted `ui_scale` (`0.90..=1.80` in `10%` steps), audio/ringtone devices, `mic_gain_db` / `speaker_gain_db`, `AEC3` toggle, and `Voice Visualizer` (`Spectrum Bars` `enabled` toggle).
+  - `preferences.json` — Default outbound line, close-to-background policy, DND flag, persisted `ui_scale` (`0.90..=1.80` in `10%` steps), audio/ringtone devices, `mic_gain_db` / `speaker_gain_db`, echo cancellation toggle (`aec3_enabled`) + selected engine (`aec_backend`: `built_in` | `sonora` | `webrtc_aec3`), and `Voice Visualizer` (`Spectrum Bars` `enabled` toggle).
 - **Application Data (`~/.local/share/bmphone/`):**
   - `contacts.json` — Directory entries (`ContactEntry`) with optional per-contact preferred outbound account.
   - `recents.json` — Bounded FIFO `History` call log (`MAX_RECENTS_ENTRIES = 10_000`, compact atomic JSON) storing caller identity, SIP line (`account_id` + `account_label`), direction, outcome/duration, human-readable SIP termination reason (`end_reason`), codec/SRTP metadata, and epoch millisecond timestamp rendered in local system timezone (`/etc/localtime` RFC 8536 TZif).
@@ -45,4 +45,4 @@ SIP passwords and private keys are **never** written to `accounts.json`, CLI arg
 ## 5. Redacted Application Logs & Black-Box Call Traces
 
 - **`AppLogBuffer` (`Settings -> Logs`):** Bounded in-memory ring buffer (`1000` entries) that automatically scrubs registered account passwords, SIP `Authorization:` / `Proxy-Authorization:` headers, and `inline:` SDES key material prior to storage and clipboard export.
-- **Black-Box JSON Traces:** When a call terminates (or on explicit `ExportCallBlackBox` / **`Export Call Black-Box JSON`** button in `Settings -> Logs`), `bmphone-core` captures the structured `bmsip` Flight Recorder JSON containing SIP state transitions, timer firings, and RTP/RTCP counters without exposing credential material.
+- **Black-Box JSON Traces & 4-WAV Acoustic Dumps:** When a call terminates (or on explicit `ExportCallBlackBox` / **`Export Call Black-Box JSON`** button in `Settings -> Logs`), `bmphone-core` captures the structured `bmsip` Flight Recorder JSON containing SIP state transitions, timer firings, and RTP/RTCP counters without exposing credential material. For acoustic/DSP troubleshooting, `Settings -> Logs -> AEC Call Dump` (or `--aec-dump` / in-call `[● Dump]`) writes synchronized `48 kHz` 4-channel WAV + `meta.json` stacks into `artifacts/aec-dump/` (or `$BMPHONE_AEC_DUMP_DIR`).

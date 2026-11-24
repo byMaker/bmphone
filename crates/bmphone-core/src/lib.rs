@@ -10,9 +10,10 @@ pub mod state;
 pub mod uri_util;
 
 pub use bmphone_audio::{
-    dtmf_frequencies_hz, find_ringtone_preset, is_system_default_alias, AlertToneMode,
-    AudioDeviceItem, AudioDeviceList, AudioEngineSettings, AudioRuntime, MicTestPhase,
-    RingtonePreset, SingleFocusAudioHub, VoiceVisSnapshot, RINGTONE_PRESETS, VIS_SPECTRUM_BANDS,
+    dtmf_frequencies_hz, find_ringtone_preset, is_system_default_alias, AecDumpStatus,
+    AecEngineKind, AlertToneMode, AudioDeviceItem, AudioDeviceList, AudioEngineSettings,
+    AudioRuntime, MicTestPhase, MultiBackendAec, RingtonePreset, SingleFocusAudioHub,
+    VoiceVisSnapshot, MAX_AEC_DUMP_SECONDS, RINGTONE_PRESETS, VIS_SPECTRUM_BANDS,
 };
 pub use bmphone_platform::{
     acquire_or_forward_single_instance, format_call_timestamp_compact, format_call_timestamp_full,
@@ -27,11 +28,11 @@ pub use bmphone_platform::{
 pub use bmphone_storage::{
     clamp_chars_in_place, truncate_with_dots, AccountId, AccountProfile, AppPreferences,
     AudioPreferences, CallDirectionRecord, CallHistoryEntry, CallOutcomeRecord, CodecChoice,
-    ContactEntry, ContactId, DtmfMode, RecentsFilter, SipTransportKind, SrtpPolicy, StorageError,
-    StorageManager, VisualizerConfig, VisualizerStyle, MAX_ACCOUNT_LABEL_CHARS,
-    MAX_DISPLAY_NAME_CHARS, MAX_HOST_DOMAIN_CHARS, MAX_RECENTS_ENTRIES, MAX_SIP_ACCOUNTS,
-    MAX_SIP_PASSWORD_CHARS, MAX_SIP_TARGET_CHARS, MAX_SIP_USERNAME_CHARS, MAX_UI_SCALE,
-    MIN_UI_SCALE, UI_SCALE_STEPS_PCT,
+    ContactEntry, ContactId, DtmfMode, EchoCancellerBackend, RecentsFilter, SipTransportKind,
+    SrtpPolicy, StorageError, StorageManager, VisualizerConfig, VisualizerStyle,
+    MAX_ACCOUNT_LABEL_CHARS, MAX_DISPLAY_NAME_CHARS, MAX_HOST_DOMAIN_CHARS, MAX_RECENTS_ENTRIES,
+    MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS, MAX_SIP_TARGET_CHARS, MAX_SIP_USERNAME_CHARS,
+    MAX_UI_SCALE, MIN_UI_SCALE, UI_SCALE_STEPS_PCT,
 };
 pub use controller::{ControllerDeps, PhoneController};
 pub use error::CoreError;

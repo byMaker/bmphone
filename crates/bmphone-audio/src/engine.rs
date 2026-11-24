@@ -16,7 +16,12 @@ use cpal::{
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::aec3::{Aec3Metrics, Aec3Pipeline};
+use crate::aec3::Aec3Metrics;
+use crate::aec_backends::{AecEngineKind, MultiBackendAec};
+use crate::aec_dump::{
+    now_epoch_ms_u64, resolve_default_aec_dump_dir, spawn_save_aec_dump, AecDumpMeta,
+    AecDumpRecorder, AecDumpStatus, AecDumpTick, SharedAecDumpState,
+};
 use crate::resample::{DriftCompensator, LinearResampler};
 use crate::router::{RealtimeAudioEndpoints, SingleFocusAudioHub, SPSC_RING_CAPACITY_SAMPLES};
 use crate::tones::{RingtonePresetId, ToneCommand, TonePlayer, RINGTONE_PRESETS};
@@ -83,6 +88,7 @@ pub struct AudioEngineSettings {
     pub output_device: Option<String>,
     pub ringtone_id: String,
     pub aec3_enabled: bool,
+    pub aec_engine: AecEngineKind,
     pub mic_gain_db: f32,
     pub speaker_gain_db: f32,
 }
@@ -94,6 +100,7 @@ impl Default for AudioEngineSettings {
             output_device: None,
             ringtone_id: RINGTONE_PRESETS[0].id.to_string(),
             aec3_enabled: false,
+            aec_engine: AecEngineKind::BuiltIn,
             mic_gain_db: 6.0,
             speaker_gain_db: 0.0,
         }
@@ -117,10 +124,12 @@ enum RuntimeCommand {
     PreviewRingtone(String),
     StopPreviewTone,
     PlayDtmfTone(char),
+    SetAecDumpAuto(bool),
+    StartAecDump,
+    StopAndSaveAecDump,
     Shutdown,
 }
 
-#[derive(Default)]
 struct SharedAudioState {
     mic_vu_q10000: AtomicU16,
     mic_test_phase_tag: AtomicU8,
@@ -130,6 +139,25 @@ struct SharedAudioState {
     aec_erle_db_x10: AtomicU16,
     aec_drift_adjustments: AtomicU32,
     devices: Mutex<AudioDeviceList>,
+    aec_dump: Arc<SharedAecDumpState>,
+}
+
+impl Default for SharedAudioState {
+    fn default() -> Self {
+        let fallback = std::env::temp_dir().join("bmphone-aec-dump");
+        let dump_dir = resolve_default_aec_dump_dir(&fallback);
+        Self {
+            mic_vu_q10000: AtomicU16::new(0),
+            mic_test_phase_tag: AtomicU8::new(0),
+            mic_test_remaining_ms: AtomicU16::new(0),
+            tone_playing: AtomicBool::new(false),
+            aec_delay_ms: AtomicU16::new(0),
+            aec_erle_db_x10: AtomicU16::new(0),
+            aec_drift_adjustments: AtomicU32::new(0),
+            devices: Mutex::new(AudioDeviceList::default()),
+            aec_dump: Arc::new(SharedAecDumpState::new(dump_dir)),
+        }
+    }
 }
 
 impl SharedAudioState {
@@ -281,6 +309,23 @@ impl AudioRuntime {
 
     pub fn play_dtmf_tone(&self, digit: char) {
         let _ = self.cmd_tx.send(RuntimeCommand::PlayDtmfTone(digit));
+    }
+
+    pub fn set_aec_dump_auto(&self, enabled: bool) {
+        self.shared.aec_dump.set_auto_record(enabled);
+        let _ = self.cmd_tx.send(RuntimeCommand::SetAecDumpAuto(enabled));
+    }
+
+    pub fn start_aec_dump(&self) {
+        let _ = self.cmd_tx.send(RuntimeCommand::StartAecDump);
+    }
+
+    pub fn stop_and_save_aec_dump(&self) {
+        let _ = self.cmd_tx.send(RuntimeCommand::StopAndSaveAecDump);
+    }
+
+    pub fn aec_dump_status(&self) -> AecDumpStatus {
+        self.shared.aec_dump.snapshot()
     }
 
     pub fn devices(&self) -> AudioDeviceList {
@@ -502,6 +547,7 @@ struct ActiveInputStream {
 
 struct ActiveOutputStream {
     _stream: Stream,
+    sample_rate_hz: u32,
     broken: Arc<AtomicBool>,
     voice_tx: Producer<i16>,
     voice_active: Arc<AtomicBool>,
@@ -754,9 +800,9 @@ fn run_dsp_worker(
     let mut voice_epoch_counter: u32 = 1;
     let mut voice_fade_pos: usize = 0;
     let mut monitor_active = false;
-    let mut aec3 = Aec3Pipeline::new();
+    let mut aec3 = MultiBackendAec::new(settings.aec_engine);
     let mut in_resampler = LinearResampler::new(CANONICAL_SAMPLE_RATE_HZ, CANONICAL_SAMPLE_RATE_HZ);
-    let mut in_drift = DriftCompensator::with_bounds(480, 5_760);
+    let mut in_drift = DriftCompensator::with_bounds(160, 6_720);
     let mut out_drift = DriftCompensator::with_bounds(1_440, 3_840);
     let mut active_call_alert = AlertToneMode::None;
     let mut pending_tone_cmd: Option<ToneCommand> = None;
@@ -777,6 +823,7 @@ fn run_dsp_worker(
     let mut input_retry_backoff = 0u16;
     let mut output_retry_backoff = 0u16;
     let mut aec_publish_ticks = 0u8;
+    let mut dump_recorder = AecDumpRecorder::new();
 
     let mut next_tick = Instant::now();
 
@@ -800,7 +847,9 @@ fn run_dsp_worker(
                             Ordering::Relaxed,
                         );
                     }
-                    if next.aec3_enabled != settings.aec3_enabled {
+                    if next.aec_engine != settings.aec_engine {
+                        aec3.set_kind(next.aec_engine);
+                    } else if next.aec3_enabled != settings.aec3_enabled {
                         aec3.reset();
                     }
                     if next.ringtone_id != settings.ringtone_id
@@ -900,7 +949,45 @@ fn run_dsp_worker(
                         &mut tone_hold_ticks,
                     );
                 }
+                RuntimeCommand::SetAecDumpAuto(enabled) => {
+                    shared.aec_dump.set_auto_record(enabled);
+                    if enabled && call_state.voice_active && !dump_recorder.is_recording() {
+                        dump_recorder.start(build_dump_meta(
+                            &settings,
+                            active_input.as_ref(),
+                            active_output.as_ref(),
+                        ));
+                        shared.aec_dump.set_recording_progress(true, 0);
+                    }
+                }
+                RuntimeCommand::StartAecDump => {
+                    if let Some(prev_payload) = dump_recorder
+                        .finish(in_drift.adjustments_count(), out_drift.adjustments_count())
+                    {
+                        spawn_save_aec_dump(prev_payload, Arc::clone(&shared.aec_dump));
+                    }
+                    dump_recorder.start(build_dump_meta(
+                        &settings,
+                        active_input.as_ref(),
+                        active_output.as_ref(),
+                    ));
+                    shared.aec_dump.set_recording_progress(true, 0);
+                }
+                RuntimeCommand::StopAndSaveAecDump => {
+                    if let Some(payload) = dump_recorder
+                        .finish(in_drift.adjustments_count(), out_drift.adjustments_count())
+                    {
+                        spawn_save_aec_dump(payload, Arc::clone(&shared.aec_dump));
+                    }
+                    shared.aec_dump.set_recording_progress(false, 0);
+                }
                 RuntimeCommand::Shutdown => {
+                    if let Some(payload) = dump_recorder
+                        .finish(in_drift.adjustments_count(), out_drift.adjustments_count())
+                    {
+                        spawn_save_aec_dump(payload, Arc::clone(&shared.aec_dump));
+                    }
+                    shared.aec_dump.set_recording_progress(false, 0);
                     shutdown = true;
                 }
             }
@@ -920,7 +1007,21 @@ fn run_dsp_worker(
             if let Some(ep) = endpoints.as_mut() {
                 drain_consumer(&mut ep.speaker_rx);
             }
+            if shared.aec_dump.auto_record() && !dump_recorder.is_recording() {
+                dump_recorder.start(build_dump_meta(
+                    &settings,
+                    active_input.as_ref(),
+                    active_output.as_ref(),
+                ));
+                shared.aec_dump.set_recording_progress(true, 0);
+            }
         } else if !call_state.voice_active && prev_voice_active {
+            if let Some(payload) =
+                dump_recorder.finish(in_drift.adjustments_count(), out_drift.adjustments_count())
+            {
+                spawn_save_aec_dump(payload, Arc::clone(&shared.aec_dump));
+            }
+            shared.aec_dump.set_recording_progress(false, 0);
             aec3.reset();
             in_drift.reset();
             out_drift.reset();
@@ -941,7 +1042,10 @@ fn run_dsp_worker(
         shared.tone_playing.store(tone_wanted, Ordering::Relaxed);
         tone_hold_ticks = tone_hold_ticks.saturating_sub(1);
 
-        let want_input = call_state.voice_active || monitor_active || is_mic_recording;
+        let want_input = call_state.voice_active
+            || monitor_active
+            || is_mic_recording
+            || dump_recorder.is_recording();
         let want_output = want_voice_out || tone_wanted;
 
         // Check stream error flags (USB/Bluetooth unplug recovery).
@@ -1050,6 +1154,8 @@ fn run_dsp_worker(
 
         // 1. Pull far-end voice playback (`speaker_rx` -> `Speaker Gain` -> `AEC3 render ref` -> `cpal voice_tx`).
         // `OutputMixerState` gates consumption inside the RT callback until `voice_rx >= Q_48 + 1_920` after `cb[00]`.
+        let mut tick_render_samples = 0u16;
+        let mut tick_delay_hint_ms = 0u16;
         if let Some(ep) = endpoints.as_mut() {
             if call_state.voice_active {
                 if active_output.is_some() {
@@ -1071,13 +1177,16 @@ fn run_dsp_worker(
                             .as_ref()
                             .map(|o| VOICE_OUT_RING_CAPACITY.saturating_sub(o.voice_tx.slots()))
                             .unwrap_or(VOICE_POST_CALLBACK_CUSHION_SAMPLES);
-                        let delay_ms = (((out_fill_samples as u32) * 1_000)
+                        let in_buffered_samples = capture_stage_len
+                            + active_input
+                                .as_ref()
+                                .map(|inp| inp.hw_in_rx.slots())
+                                .unwrap_or(0);
+                        let delay_ms = ((((out_fill_samples + in_buffered_samples) as u32) * 1_000)
                             / CANONICAL_SAMPLE_RATE_HZ)
-                            .saturating_add(20)
-                            .clamp(10, 280) as u16;
-                        if settings.aec3_enabled {
-                            aec3.analyze_render_10ms(&far_block, delay_ms);
-                        }
+                            .saturating_add(45)
+                            .clamp(20, 360) as u16;
+                        tick_delay_hint_ms = delay_ms;
                         if let Some(out) = active_output.as_mut() {
                             let mut adapted = [0i16; AEC3_SUBBLOCK_SAMPLES_10MS + 1];
                             let n = out_drift.adapt_block_10ms(
@@ -1085,7 +1194,23 @@ fn run_dsp_worker(
                                 out_fill_samples,
                                 &mut adapted,
                             );
+                            if settings.aec3_enabled {
+                                aec3.push_render_samples(&adapted[..n], delay_ms);
+                            }
+                            if dump_recorder.is_recording() {
+                                dump_recorder.push_render_samples(&adapted[..n]);
+                                tick_render_samples = tick_render_samples.saturating_add(n as u16);
+                            }
                             push_producer(&mut out.voice_tx, &adapted[..n]);
+                        } else {
+                            if settings.aec3_enabled {
+                                aec3.analyze_render_10ms(&far_block, delay_ms);
+                            }
+                            if dump_recorder.is_recording() {
+                                dump_recorder.push_render_samples(&far_block);
+                                tick_render_samples = tick_render_samples
+                                    .saturating_add(AEC3_SUBBLOCK_SAMPLES_10MS as u16);
+                            }
                         }
                     }
                 } else if ep.speaker_rx.slots() > AEC3_SUBBLOCK_SAMPLES_10MS * 4 {
@@ -1118,6 +1243,8 @@ fn run_dsp_worker(
         }
 
         // 3. Drain `cpal` raw input, resample to 48 kHz, run `AEC3`, apply Mic Gain, compute VU & feed `mic_tx` / Mic Test.
+        let mut tick_capture_blocks = 0u8;
+        let is_muted_now = hub.is_muted();
         if let Some(inp) = active_input.as_mut() {
             let raw_read = pop_consumer(&mut inp.hw_in_rx, &mut hw_raw_scratch);
             if raw_read > 0 {
@@ -1153,15 +1280,33 @@ fn run_dsp_worker(
                 capture_stage.copy_within(AEC3_SUBBLOCK_SAMPLES_10MS..capture_stage_len, 0);
                 capture_stage_len -= AEC3_SUBBLOCK_SAMPLES_10MS;
                 processed_blocks += 1;
+                tick_capture_blocks = tick_capture_blocks.saturating_add(1);
+
+                let raw_mic_copy = block;
 
                 if call_state.voice_active && settings.aec3_enabled {
                     aec3.process_capture_10ms(&mut block);
                 }
 
+                let post_aec_copy = block;
+
                 if mic_gain_q8 == 0 {
                     block.fill(0);
                 } else if (mic_gain_q8 as i32 - 256).abs() > 2 {
                     condition_mic_frame(&mut block, 0, mic_gain_q8);
+                }
+
+                if dump_recorder.is_recording() {
+                    let tx_final_copy = if is_muted_now {
+                        [0i16; AEC3_SUBBLOCK_SAMPLES_10MS]
+                    } else {
+                        block
+                    };
+                    dump_recorder.push_capture_triplet(
+                        &raw_mic_copy,
+                        &post_aec_copy,
+                        &tx_final_copy,
+                    );
                 }
 
                 let block_vu = compute_vu_rms(&block);
@@ -1202,6 +1347,37 @@ fn run_dsp_worker(
             }
         }
 
+        if dump_recorder.is_recording() {
+            if tick_render_samples > 0 || tick_capture_blocks > 0 {
+                let (_lag, fg_conv, lin_db, tot_db, dt_p) = aec3.debug_state();
+                let est_ms = aec3.metrics(0).delay_ms;
+                dump_recorder.push_tick(AecDumpTick {
+                    render_samples: tick_render_samples,
+                    capture_blocks: tick_capture_blocks,
+                    delay_hint_ms: tick_delay_hint_ms,
+                    est_delay_ms: est_ms,
+                    lin_erle_db_x10: (lin_db.clamp(-30.0, 60.0) * 10.0).round() as i16,
+                    tot_erle_db_x10: (tot_db.clamp(0.0, 60.0) * 10.0).round() as u16,
+                    dt_prob_pct: (dt_p.clamp(0.0, 1.0) * 100.0).round() as u8,
+                    fg_converged: fg_conv,
+                    aec3_enabled: settings.aec3_enabled,
+                    mic_muted: is_muted_now,
+                });
+            }
+            if dump_recorder.is_full() {
+                if let Some(payload) = dump_recorder
+                    .finish(in_drift.adjustments_count(), out_drift.adjustments_count())
+                {
+                    spawn_save_aec_dump(payload, Arc::clone(&shared.aec_dump));
+                }
+                shared.aec_dump.set_recording_progress(false, 0);
+            } else {
+                shared
+                    .aec_dump
+                    .set_recording_progress(true, dump_recorder.recorded_ms());
+            }
+        }
+
         aec_publish_ticks = aec_publish_ticks.wrapping_add(1);
         if call_state.voice_active && aec_publish_ticks.is_multiple_of(5) {
             let total_drifts = in_drift.adjustments_count() + out_drift.adjustments_count();
@@ -1215,6 +1391,32 @@ fn run_dsp_worker(
         } else if now.duration_since(next_tick) > Duration::from_millis(80) {
             next_tick = now;
         }
+    }
+}
+
+fn build_dump_meta(
+    settings: &AudioEngineSettings,
+    active_input: Option<&ActiveInputStream>,
+    active_output: Option<&ActiveOutputStream>,
+) -> AecDumpMeta {
+    AecDumpMeta {
+        started_epoch_ms: now_epoch_ms_u64(),
+        input_device: settings
+            .input_device
+            .clone()
+            .unwrap_or_else(|| "System Default (PipeWire)".to_string()),
+        input_hw_rate_hz: active_input.map_or(CANONICAL_SAMPLE_RATE_HZ, |s| s.sample_rate_hz),
+        output_device: settings
+            .output_device
+            .clone()
+            .unwrap_or_else(|| "System Default (PipeWire)".to_string()),
+        output_hw_rate_hz: active_output.map_or(CANONICAL_SAMPLE_RATE_HZ, |s| s.sample_rate_hz),
+        mic_gain_db: settings.mic_gain_db,
+        speaker_gain_db: settings.speaker_gain_db,
+        aec3_enabled_initial: settings.aec3_enabled,
+        aec_backend: settings.aec_engine.id_str(),
+        in_drift_adjustments: 0,
+        out_drift_adjustments: 0,
     }
 }
 
@@ -1553,6 +1755,7 @@ fn open_output_stream(
             if stream.play().is_ok() {
                 return Some(ActiveOutputStream {
                     _stream: stream,
+                    sample_rate_hz: out_rate_hz,
                     broken,
                     voice_tx,
                     voice_active,

@@ -50,7 +50,7 @@ fn main() -> ExitCode {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "bmphone {}\nUsage: bmphone [--headless-check | --version | sip:<target>]",
+            "bmphone {}\nUsage: bmphone [--headless-check | --aec-dump | --version | sip:<target>]",
             env!("CARGO_PKG_VERSION")
         );
         return ExitCode::SUCCESS;
@@ -91,13 +91,16 @@ fn main() -> ExitCode {
         bind_ip: PhoneController::default_bind_ip(),
     };
 
-    let controller = match PhoneController::boot(deps) {
+    let mut controller = match PhoneController::boot(deps) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("bmphone startup error: {err}");
             return ExitCode::FAILURE;
         }
     };
+    if args.iter().any(|a| a == "--aec-dump") {
+        let _ = controller.handle_command(UiCommand::SetAecDumpAuto { enabled: true });
+    }
 
     let theme_detector = Arc::new(LinuxThemeDetector::new());
     let system_fonts = load_linux_ui_fonts();

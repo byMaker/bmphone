@@ -14,7 +14,7 @@ RUN apk add --no-cache asterisk asterisk-srtp asterisk-opus asterisk-sounds-en a
        -out /etc/asterisk/keys/asterisk.crt \
        -days 3650 \
        -subj "/CN=asterisk" \
-       -addext "subjectAltName=DNS:asterisk,IP:127.0.0.1" \
+       -addext "subjectAltName=DNS:asterisk,DNS:localhost,IP:127.0.0.1,IP:172.21.0.3" \
     && chown -R asterisk:asterisk /etc/asterisk/keys \
     && chmod 600 /etc/asterisk/keys/asterisk.key
 

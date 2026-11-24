@@ -404,7 +404,7 @@ pub fn circle_icon_button(
 }
 
 /// Lays out `text` on a single line, shortening with `"..."` if it exceeds `max_width` pixels.
-fn fit_galley_with_dots(
+pub(crate) fn fit_galley_with_dots(
     ui: &Ui,
     text: &str,
     font: FontId,

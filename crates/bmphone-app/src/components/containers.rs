@@ -2,14 +2,15 @@
 //! INVARIANTS: `#![forbid(unsafe_code)]`; `list_row` and `toast_banner` strictly bound left text column widths so long strings truncate or wrap cleanly without expanding parent panel bounds.
 //! SAFETY_AND_RT: Pure immediate-mode layout and painting; zero blocking I/O.
 
+use egui::emath::GuiRounding as _;
 use egui::{
-    Align, Color32, Context, CornerRadius, Frame, Id, Layout, Margin, Order, Rect, RichText, Sense,
-    Shadow, Stroke, Ui, Vec2,
+    Align, Color32, Context, CornerRadius, FontId, Frame, Id, Layout, Margin, Order, Pos2, Rect,
+    RichText, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2,
 };
 use egui_phosphor::regular as ph;
 
 use crate::components::buttons::{
-    circle_icon_button, outline_pill_button, solid_button, tint_surface,
+    circle_icon_button, fit_galley_with_dots, outline_pill_button, solid_button, tint_surface,
 };
 use crate::components::icons::{icon_badge, paint_close_x};
 use crate::theme::{GnomeYaruPalette, TOKENS};
@@ -194,11 +195,13 @@ pub fn list_row(
     );
 }
 
-/// Standardized 3-line account card header row (Title, AOR + status, Transport + full codec list + SRTP) with vertically centered right-side action buttons.
+/// Standardized 3-line account card header row (Title + optional pill badge, AOR + status, Transport + full codec list + SRTP) with vertically centered right-side action buttons.
+#[allow(clippy::too_many_arguments)]
 pub fn list_row_3line(
     ui: &mut Ui,
     pal: &GnomeYaruPalette,
     title: &str,
+    title_badge: Option<(&str, Color32)>,
     line2: &str,
     line3: &str,
     actions_width: f32,
@@ -211,10 +214,66 @@ pub fn list_row_3line(
             Layout::top_down(Align::Min),
             |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add(
-                    egui::Label::new(RichText::new(title).color(pal.fg_primary).strong())
-                        .truncate(),
+
+                // Line 1: Bold title + optional inline pill badge (matching HeaderBar dropdown badge style)
+                let line1_h = 20.0;
+                let (raw_l1_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(text_w, line1_h), Sense::hover());
+                let ppp = ui.painter().pixels_per_point();
+                let l1_rect = raw_l1_rect.round_to_pixels(ppp);
+                let cy = l1_rect.center().y;
+                let painter = ui.painter().with_clip_rect(l1_rect);
+
+                let badge_info = title_badge.map(|(b_text, b_color)| {
+                    let g = ui.fonts(|f| {
+                        f.layout_no_wrap(b_text.to_string(), FontId::proportional(10.5), b_color)
+                    });
+                    let bw = g.size().x + 10.0;
+                    (g, bw, b_color)
+                });
+                let badge_reserve = badge_info.as_ref().map_or(0.0, |(_, bw, _)| *bw + 7.0);
+                let max_title_w = (l1_rect.width() - badge_reserve).max(28.0);
+                // Strong body font matching egui bold title metrics
+                let title_galley = fit_galley_with_dots(
+                    ui,
+                    title,
+                    FontId::proportional(TOKENS.font_body),
+                    pal.fg_primary,
+                    max_title_w,
                 );
+                let title_pos = Pos2::new(l1_rect.left(), cy - title_galley.size().y * 0.5);
+                let title_w = title_galley.size().x;
+                painter.galley(title_pos, title_galley, pal.fg_primary);
+
+                if let Some((badge_galley, bw, badge_color)) = badge_info {
+                    let bh = 17.0;
+                    let bx = (l1_rect.left() + title_w + 7.0).min(l1_rect.right() - bw);
+                    let badge_rect =
+                        Rect::from_min_size(Pos2::new(bx, cy - bh * 0.5), Vec2::new(bw, bh))
+                            .round_to_pixels(ppp);
+                    let badge_bg = tint_surface(
+                        pal.bg_card,
+                        badge_color,
+                        if pal.is_dark { 0.22 } else { 0.12 },
+                    );
+                    let badge_border = tint_surface(pal.border, badge_color, 0.55);
+                    painter.rect(
+                        badge_rect,
+                        CornerRadius::same(6),
+                        badge_bg,
+                        Stroke::new(1.0_f32, badge_border),
+                        StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        Pos2::new(
+                            badge_rect.left() + 5.0,
+                            badge_rect.center().y - badge_galley.size().y * 0.5,
+                        ),
+                        badge_galley,
+                        badge_color,
+                    );
+                }
+
                 ui.add(
                     egui::Label::new(
                         RichText::new(line2)

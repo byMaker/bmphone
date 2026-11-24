@@ -15,3 +15,12 @@ Commercial licensing inquiries may be directed to the copyright holder:
   Sergei Z. (byMaker)
   Email: git@bymaker.com
   Web:   https://bymaker.com
+
+Permissive Third-Party Audio & UI Components
+--------------------------------------------
+bmphone embeds permissive open-source Rust crates (retaining their respective
+copyright notices and permissive BSD/MIT/Apache-2.0 terms), including:
+- sonora / sonora-aec3 (BSD-3-Clause, pure-Rust port of WebRTC AudioProcessing)
+- aec3 (MIT OR BSD-3-Clause, pure-Rust port of WebRTC AEC3)
+- opus-pure (MIT OR Apache-2.0), cpal (Apache-2.0), rtrb (MIT OR Apache-2.0),
+  egui / eframe (MIT OR Apache-2.0), and egui-phosphor (MIT).

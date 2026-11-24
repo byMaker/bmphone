@@ -14,7 +14,7 @@ use egui_phosphor::regular as ph;
 
 use crate::components::{
     card_frame, icon_badge, outline_icon_button, outline_pill_button, outline_pill_sized,
-    solid_button, solid_button_enabled, styled_input_clearable,
+    solid_button, solid_button_enabled, solid_button_sized, styled_input_clearable,
 };
 use crate::theme::TOKENS;
 use crate::ui::{now_ms, BmphoneApp};
@@ -189,7 +189,7 @@ impl BmphoneApp {
                     .unwrap_or(&selected.peer_target),
                 24,
             );
-            let identity_max_w = (ui.available_width() - 86.0).max(120.0);
+            let identity_max_w = (ui.available_width() - 158.0).max(96.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(identity_max_w, 28.0),
                 Layout::left_to_right(Align::Center),
@@ -218,20 +218,72 @@ impl BmphoneApp {
             );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let aec_on = snap.preferences.audio.aec3_enabled;
-                let aec_label = if aec_on { "AEC: ON" } else { "AEC: OFF" };
+                let backend = snap.preferences.audio.aec_backend;
+                let aec_label = if aec_on {
+                    format!("AEC: {}", backend.short_badge())
+                } else {
+                    "AEC: OFF".to_string()
+                };
+                let aec_tip = if aec_on {
+                    format!(
+                        "{} · Delay {} ms · ERLE {:.1} dB (click to turn off)",
+                        backend.label(),
+                        snap.aec_delay_ms,
+                        snap.aec_erle_db
+                    )
+                } else {
+                    format!(
+                        "Echo cancellation is OFF (click to enable {})",
+                        backend.label()
+                    )
+                };
                 if outline_pill_sized(
                     ui,
                     &pal,
-                    aec_label,
+                    &aec_label,
                     aec_on,
-                    Vec2::new(76.0, TOKENS.chip_height),
+                    Vec2::new(88.0, TOKENS.chip_height),
                     11.5,
                 )
-                .on_hover_text("Toggle echo cancellation")
+                .on_hover_text(aec_tip)
                 .clicked()
                 {
                     self.dispatch(UiCommand::SetAecEnabled { enabled: !aec_on });
+                }
+
+                if snap.aec_dump.is_recording {
+                    let secs = snap.aec_dump.recorded_ms / 1_000;
+                    let dump_lbl = format!("{} {:02}:{:02}", ph::STOP_CIRCLE, secs / 60, secs % 60);
+                    if solid_button_sized(
+                        ui,
+                        &dump_lbl,
+                        pal.red_danger,
+                        Vec2::new(72.0, TOKENS.chip_height),
+                    )
+                    .on_hover_text(
+                        "Stop & save current 4-WAV AEC dump stack (click again to start next stack)",
+                    )
+                    .clicked()
+                    {
+                        self.dispatch(UiCommand::StopAecDump);
+                    }
+                } else {
+                    let dump_lbl = format!("{} Dump", ph::RECORD);
+                    if outline_pill_sized(
+                        ui,
+                        &pal,
+                        &dump_lbl,
+                        snap.aec_dump.auto_record_calls,
+                        Vec2::new(68.0, TOKENS.chip_height),
+                        11.5,
+                    )
+                    .on_hover_text("Record synchronized 4-WAV AEC dump stack into artifacts/aec-dump/")
+                    .clicked()
+                    {
+                        self.dispatch(UiCommand::StartAecDump);
+                    }
                 }
             });
         });

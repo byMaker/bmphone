@@ -152,15 +152,18 @@ impl BmphoneApp {
                             let is_editing_this = self.account_form_open
                                 && self.account_draft.editing_id.as_ref() == Some(&acc.profile.id);
                             let can_edit_this = !self.account_form_open || is_editing_this;
-                            let def_tag = if acc.is_default_outbound {
-                                " · Default"
+                            let title =
+                                truncate_with_dots(&acc.profile.label, MAX_ACCOUNT_LABEL_CHARS);
+                            let default_badge = if acc.is_default_outbound {
+                                let badge_col = if acc.profile.enabled {
+                                    pal.green_online
+                                } else {
+                                    pal.fg_muted
+                                };
+                                Some(("Default", badge_col))
                             } else {
-                                ""
+                                None
                             };
-                            let title = format!(
-                                "{}{def_tag}",
-                                truncate_with_dots(&acc.profile.label, MAX_ACCOUNT_LABEL_CHARS)
-                            );
                             let status_tag = if acc.profile.do_not_disturb {
                                 "DND"
                             } else {
@@ -197,70 +200,80 @@ impl BmphoneApp {
                             let mut toggle_enabled = false;
                             let mut edit_clicked = false;
 
-                            list_row_3line(ui, &pal, &title, &line2, &line3, 134.0, |ui| {
-                                let remove_tip = if can_edit_this {
-                                    "Remove account"
-                                } else {
-                                    "Save or cancel current edit first"
-                                };
-                                if outline_icon_button_enabled(
-                                    ui,
-                                    &pal,
-                                    ph::TRASH,
-                                    btn_h,
-                                    false,
-                                    true,
-                                    can_edit_this,
-                                )
-                                .on_hover_text(remove_tip)
-                                .clicked()
-                                    && can_edit_this
-                                {
-                                    remove_clicked = true;
-                                }
+                            list_row_3line(
+                                ui,
+                                &pal,
+                                &title,
+                                default_badge,
+                                &line2,
+                                &line3,
+                                134.0,
+                                |ui| {
+                                    let remove_tip = if can_edit_this {
+                                        "Remove account"
+                                    } else {
+                                        "Save or cancel current edit first"
+                                    };
+                                    if outline_icon_button_enabled(
+                                        ui,
+                                        &pal,
+                                        ph::TRASH,
+                                        btn_h,
+                                        false,
+                                        true,
+                                        can_edit_this,
+                                    )
+                                    .on_hover_text(remove_tip)
+                                    .clicked()
+                                        && can_edit_this
+                                    {
+                                        remove_clicked = true;
+                                    }
 
-                                let on_fill = if acc.profile.enabled {
-                                    pal.green_online
-                                } else {
-                                    pal.fg_muted
-                                };
-                                let toggle_resp = solid_button_sized_enabled(
-                                    ui,
-                                    &pal,
-                                    if acc.profile.enabled { "ON" } else { "OFF" },
-                                    on_fill,
-                                    Vec2::new(50.0, btn_h),
-                                    can_edit_this,
-                                );
-                                if !can_edit_this {
-                                    toggle_resp.on_hover_text("Save or cancel current edit first");
-                                } else if toggle_resp.clicked() {
-                                    toggle_enabled = true;
-                                }
+                                    let on_fill = if acc.profile.enabled {
+                                        pal.green_online
+                                    } else {
+                                        pal.fg_muted
+                                    };
+                                    let toggle_resp = solid_button_sized_enabled(
+                                        ui,
+                                        &pal,
+                                        if acc.profile.enabled { "ON" } else { "OFF" },
+                                        on_fill,
+                                        Vec2::new(50.0, btn_h),
+                                        can_edit_this,
+                                    );
+                                    if !can_edit_this {
+                                        toggle_resp
+                                            .on_hover_text("Save or cancel current edit first");
+                                    } else if toggle_resp.clicked() {
+                                        toggle_enabled = true;
+                                    }
 
-                                let edit_tip = if is_editing_this {
-                                    "Close editor"
-                                } else if can_edit_this {
-                                    "Edit account"
-                                } else {
-                                    "Save or cancel current edit first"
-                                };
-                                if outline_icon_button_enabled(
-                                    ui,
-                                    &pal,
-                                    ph::PENCIL_SIMPLE,
-                                    btn_h,
-                                    is_editing_this,
-                                    false,
-                                    can_edit_this,
-                                )
-                                .on_hover_text(edit_tip)
-                                .clicked()
-                                    && can_edit_this
-                                {
-                                    edit_clicked = true;
-                                }
-                            });
+                                    let edit_tip = if is_editing_this {
+                                        "Close editor"
+                                    } else if can_edit_this {
+                                        "Edit account"
+                                    } else {
+                                        "Save or cancel current edit first"
+                                    };
+                                    if outline_icon_button_enabled(
+                                        ui,
+                                        &pal,
+                                        ph::PENCIL_SIMPLE,
+                                        btn_h,
+                                        is_editing_this,
+                                        false,
+                                        can_edit_this,
+                                    )
+                                    .on_hover_text(edit_tip)
+                                    .clicked()
+                                        && can_edit_this
+                                    {
+                                        edit_clicked = true;
+                                    }
+                                },
+                            );
 
                             if remove_clicked {
                                 self.header_menu_open = false;
@@ -478,8 +491,21 @@ impl BmphoneApp {
         {
             self.account_draft.registrar_port =
                 self.account_draft.transport.default_port().to_string();
+            if self.account_draft.transport == SipTransportKind::Tls
+                && !self.account_draft.tls_accept_invalid_certs
+                && self
+                    .account_draft
+                    .tls_ca_cert_pem
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                // Lab PBXs use self-signed certificates; enable automatically on TLS selection
+                // when no custom CA certificate is configured.
+                self.account_draft.tls_accept_invalid_certs = true;
+            }
         }
 
+        let prev_srtp = self.account_draft.srtp_policy;
         inline_pill_selector(
             ui,
             &pal,
@@ -492,6 +518,13 @@ impl BmphoneApp {
             ],
             &mut self.account_draft.srtp_policy,
         );
+        if prev_srtp != self.account_draft.srtp_policy
+            && self.account_draft.srtp_policy == SrtpPolicy::SdesRequired
+            && self.account_draft.transport != SipTransportKind::Tls
+        {
+            // Keep UI friction-free when testing mandatory SDES-SRTP on UDP/TCP lab accounts.
+            self.account_draft.allow_lab_cleartext_sdes = true;
+        }
 
         if self.account_draft.transport == SipTransportKind::Tls {
             labeled_input_row(
@@ -511,11 +544,21 @@ impl BmphoneApp {
                 "Accept self-signed TLS certs (Lab)",
             );
         } else if self.account_draft.srtp_policy == SrtpPolicy::SdesRequired {
-            ui.label(
-                RichText::new("RFC 4568: SDES Required mandates TLS transport")
+            if self.account_draft.allow_lab_cleartext_sdes {
+                ui.label(
+                    RichText::new(
+                        "Lab mode: cleartext SDES allowed over UDP/TCP (use TLS in production)",
+                    )
                     .size(TOKENS.font_tiny)
-                    .color(pal.red_danger),
-            );
+                    .color(pal.fg_muted),
+                );
+            } else {
+                ui.label(
+                    RichText::new("RFC 4568: SDES Required mandates TLS transport")
+                        .size(TOKENS.font_tiny)
+                        .color(pal.red_danger),
+                );
+            }
             ui.checkbox(
                 &mut self.account_draft.allow_lab_cleartext_sdes,
                 "Allow Lab Cleartext SDES",
@@ -908,14 +951,37 @@ impl BmphoneApp {
                         }
                     }
 
-                    changed |= inline_pill_selector(
-                        ui,
-                        &pal,
-                        "aec_mode_toggle",
-                        "Echo Cancel",
-                        &[(false, "Off"), (true, "On")],
-                        &mut prefs.audio.aec3_enabled,
-                    );
+                    let selected_aec_text = if !prefs.audio.aec3_enabled {
+                        "Off (Clean Audio)"
+                    } else {
+                        prefs.audio.aec_backend.label()
+                    };
+                    labeled_control_row(ui, &pal, "Echo Cancel", true, |ui, ctrl_w| {
+                        egui::ComboBox::from_id_salt("aec_backend_dropdown")
+                            .width(ctrl_w)
+                            .selected_text(truncate_with_dots(selected_aec_text, 28))
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        !prefs.audio.aec3_enabled,
+                                        "Off (Clean Audio)",
+                                    )
+                                    .clicked()
+                                {
+                                    prefs.audio.aec3_enabled = false;
+                                    changed = true;
+                                }
+                                for backend in bmphone_core::EchoCancellerBackend::ALL {
+                                    let is_sel = prefs.audio.aec3_enabled
+                                        && prefs.audio.aec_backend == backend;
+                                    if ui.selectable_label(is_sel, backend.label()).clicked() {
+                                        prefs.audio.aec3_enabled = true;
+                                        prefs.audio.aec_backend = backend;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
                 });
 
                 ui.add_space(TOKENS.section_gap);
@@ -1049,11 +1115,11 @@ impl BmphoneApp {
         }
 
         let log_bottom_reserve = if snap.last_black_box_call.is_some() {
-            116.0
+            246.0
         } else {
-            76.0
+            206.0
         };
-        let log_scroll_h = (ui.available_height() - log_bottom_reserve - 28.0).max(160.0);
+        let log_scroll_h = (ui.available_height() - log_bottom_reserve - 28.0).max(120.0);
 
         ui.add_space(4.0);
         card_frame(&pal).show(ui, |ui| {
@@ -1086,6 +1152,73 @@ impl BmphoneApp {
                         }
                     }
                 });
+        });
+
+        ui.add_space(TOKENS.section_gap);
+        card_frame(&pal).show(ui, |ui| {
+            let mut auto_dump = snap.aec_dump.auto_record_calls;
+            let prev_auto = auto_dump;
+            inline_pill_selector(
+                ui,
+                &pal,
+                "aec_dump_auto_calls",
+                "AEC Call Dump",
+                &[(false, "Manual"), (true, "Auto")],
+                &mut auto_dump,
+            );
+            if auto_dump != prev_auto {
+                self.dispatch(UiCommand::SetAecDumpAuto { enabled: auto_dump });
+            }
+
+            ui.add_space(4.0);
+            if snap.aec_dump.is_recording {
+                let secs = snap.aec_dump.recorded_ms / 1_000;
+                let tenths = (snap.aec_dump.recorded_ms % 1_000) / 100;
+                if solid_button(
+                    ui,
+                    &format!(
+                        "{}  Stop & Save 4-WAV Stack ({secs}.{tenths}s)",
+                        ph::STOP_CIRCLE
+                    ),
+                    pal.red_danger,
+                    34.0,
+                )
+                .clicked()
+                {
+                    self.dispatch(UiCommand::StopAecDump);
+                }
+            } else if outline_pill_button(
+                ui,
+                &pal,
+                &format!("{}  Start New 4-WAV AEC Dump", ph::RECORD),
+                false,
+                34.0,
+            )
+            .clicked()
+            {
+                self.dispatch(UiCommand::StartAecDump);
+            }
+
+            let status_note = if let Some(ref folder) = snap.aec_dump.last_saved_folder {
+                format!(
+                    "Saved {} · {}/{folder}",
+                    snap.aec_dump.saved_count, snap.aec_dump.base_dir_display
+                )
+            } else {
+                format!(
+                    "Output: {}/<date>_dump-NNN/ (4 WAV + meta.json)",
+                    snap.aec_dump.base_dir_display
+                )
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(status_note)
+                        .monospace()
+                        .size(11.0)
+                        .color(pal.fg_muted),
+                )
+                .truncate(),
+            );
         });
 
         if let Some((acc_id, call_id)) = snap.last_black_box_call.clone() {

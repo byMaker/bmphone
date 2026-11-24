@@ -5,11 +5,11 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use bmphone_audio::{AudioDeviceList, MicTestPhase, VoiceVisSnapshot};
+use bmphone_audio::{AecDumpStatus, AudioDeviceList, MicTestPhase, VoiceVisSnapshot};
 use bmphone_platform::{LogEntry, LogLevel, RedactedSecret};
 use bmphone_storage::{
     AccountId, AccountProfile, AppPreferences, CallDirectionRecord, CallHistoryEntry, ContactEntry,
-    ContactId, VisualizerStyle,
+    ContactId, EchoCancellerBackend, VisualizerStyle,
 };
 
 /// Live SIP registration state of a configured [`AccountProfile`].
@@ -180,6 +180,7 @@ pub struct AppStateSnapshot {
     pub tone_playing: bool,
     pub aec_delay_ms: u16,
     pub aec_erle_db: f32,
+    pub aec_dump: AecDumpStatus,
     pub logs: Vec<LogEntry>,
     pub tray_available: bool,
 }
@@ -267,6 +268,9 @@ pub enum UiCommand {
     SetAecEnabled {
         enabled: bool,
     },
+    SetAecBackend {
+        backend: EchoCancellerBackend,
+    },
     SetDoNotDisturb {
         enabled: bool,
     },
@@ -294,6 +298,11 @@ pub enum UiCommand {
     PlayDtmfFeedback {
         digit: char,
     },
+    SetAecDumpAuto {
+        enabled: bool,
+    },
+    StartAecDump,
+    StopAecDump,
     DismissLastCallOutcome,
     ReconnectNetwork,
     Shutdown,

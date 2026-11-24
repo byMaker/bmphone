@@ -161,6 +161,7 @@ pub struct BmphoneApp {
     post_call_seen_seq: u64,
     post_call_shown_at: f64,
     transfer_seen_seq: u64,
+    aec_dump_seen_seq: u32,
     last_primary_view_key: u8,
     primary_fade_start: Option<f64>,
     pub(super) last_settings_section: SettingsSection,
@@ -216,6 +217,7 @@ impl BmphoneApp {
             post_call_seen_seq: 0,
             post_call_shown_at: 0.0,
             transfer_seen_seq: 0,
+            aec_dump_seen_seq: 0,
             last_primary_view_key: 0,
             primary_fade_start: None,
             last_settings_section: SettingsSection::Accounts,
@@ -621,6 +623,18 @@ impl eframe::App for BmphoneApp {
             }
         }
 
+        // Surface completed 4-WAV AEC dump stacks as a confirmation toast
+        if snap.aec_dump.last_saved_seq > self.aec_dump_seen_seq {
+            self.aec_dump_seen_seq = snap.aec_dump.last_saved_seq;
+            if let Some(ref folder) = snap.aec_dump.last_saved_folder {
+                self.push_toast(
+                    ToastKind::Success,
+                    format!("AEC Dump Saved ({})", snap.aec_dump.saved_count),
+                    Some(format!("{folder} · 4 WAV + meta.json")),
+                );
+            }
+        }
+
         let recent_dispatch = now_ms().saturating_sub(self.last_dispatch_ms) < 500;
         if recent_dispatch {
             ctx.request_repaint_after(Duration::from_millis(8));
@@ -628,6 +642,7 @@ impl eframe::App for BmphoneApp {
             || in_audio_settings
             || showing_post_call
             || self.active_toast.is_some()
+            || snap.aec_dump.is_recording
         {
             ctx.request_repaint_after(Duration::from_millis(16));
         }

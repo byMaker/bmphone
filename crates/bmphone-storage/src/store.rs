@@ -360,11 +360,22 @@ mod tests {
         let mut prefs = store.load_preferences().unwrap();
         assert!((prefs.ui_scale - 1.0).abs() < 1e-4);
         assert!(prefs.audio.visualizer.enabled);
+        assert_eq!(
+            prefs.audio.aec_backend,
+            crate::models::EchoCancellerBackend::BuiltIn
+        );
         prefs.ui_scale = 1.25;
         prefs.audio.visualizer.enabled = false;
+        prefs.audio.aec3_enabled = true;
+        prefs.audio.aec_backend = crate::models::EchoCancellerBackend::Sonora;
         store.save_preferences(&prefs).unwrap();
         let reloaded = store.load_preferences().unwrap();
         assert!(!reloaded.audio.visualizer.enabled);
+        assert!(reloaded.audio.aec3_enabled);
+        assert_eq!(
+            reloaded.audio.aec_backend,
+            crate::models::EchoCancellerBackend::Sonora
+        );
         assert_eq!(
             reloaded.audio.visualizer.style,
             VisualizerStyle::SpectrumBars
@@ -377,6 +388,10 @@ mod tests {
         )
         .unwrap();
         assert!((legacy_prefs.ui_scale - 1.0).abs() < 1e-4);
+        assert_eq!(
+            legacy_prefs.audio.aec_backend,
+            crate::models::EchoCancellerBackend::BuiltIn
+        );
 
         let trace_path = store
             .save_black_box_trace("call-1@host", 1_700_000_010_000, r#"{"events":[]}"#)

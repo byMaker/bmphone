@@ -416,6 +416,158 @@ fn asterisk_multi_account_registration_and_tls_srtp_call_if_lab_available() {
 }
 
 #[test]
+fn multi_pbx_freeswitch_and_kamailio_proxy_routing_and_srtp_if_lab_available() {
+    if ("asterisk", 5060).to_socket_addrs().is_err()
+        || ("freeswitch", 5060).to_socket_addrs().is_err()
+        || ("kamailio", 5060).to_socket_addrs().is_err()
+    {
+        return;
+    }
+
+    let root = temp_test_root("multi-pbx-lab");
+    let deps = ControllerDeps {
+        storage: StorageManager::single_root(&root),
+        credentials: Arc::new(InMemoryCredentialStore::new()),
+        logs: Arc::new(AppLogBuffer::new(512)),
+        audio_hub: Arc::new(SingleFocusAudioHub::new()),
+        audio_runtime: None,
+        tray: Arc::new(NoopTrayBackend),
+        notifications: Arc::new(NoopNotificationBackend),
+        bind_ip: PhoneController::default_bind_ip(),
+    };
+    let mut controller = PhoneController::boot(deps).unwrap();
+
+    // 1. Asterisk UDP + Lab Cleartext SDES-SRTP (1001@asterisk) -> dials 601.
+    let ast_id = AccountId::new("ast-udp-srtp").unwrap();
+    let mut ast_acc = AccountProfile::new(
+        ast_id.clone(),
+        "Asterisk SRTP",
+        "1001",
+        "asterisk",
+        "asterisk",
+    );
+    ast_acc.srtp_policy = SrtpPolicy::SdesRequired;
+    ast_acc.allow_lab_cleartext_sdes = true;
+    controller
+        .handle_command(UiCommand::UpsertAccount {
+            profile: ast_acc,
+            password: Some(RedactedSecret::new("secret1001")),
+        })
+        .unwrap();
+
+    // 2. FreeSWITCH TLS + SDES-SRTP (1004@freeswitch:5061) -> dials 701.
+    let fs_id = AccountId::new("fs-tls-srtp").unwrap();
+    let mut fs_acc = AccountProfile::new(
+        fs_id.clone(),
+        "FreeSWITCH TLS",
+        "1004",
+        "freeswitch",
+        "freeswitch",
+    );
+    fs_acc.transport = SipTransportKind::Tls;
+    fs_acc.registrar_port = 5061;
+    fs_acc.srtp_policy = SrtpPolicy::SdesRequired;
+    fs_acc.tls_accept_invalid_certs = true;
+    controller
+        .handle_command(UiCommand::UpsertAccount {
+            profile: fs_acc,
+            password: Some(RedactedSecret::new("secret1004")),
+        })
+        .unwrap();
+
+    // 3. Kamailio TCP Proxy (1002@kamailio:5060) -> dials 601 (Asterisk) and 701 (FreeSWITCH).
+    let kam_id = AccountId::new("kam-tcp").unwrap();
+    let mut kam_acc = AccountProfile::new(
+        kam_id.clone(),
+        "Kamailio Proxy",
+        "1002",
+        "kamailio",
+        "kamailio",
+    );
+    kam_acc.transport = SipTransportKind::Tcp;
+    kam_acc.registrar_port = 5060;
+    kam_acc.srtp_policy = SrtpPolicy::SdesOptional;
+    controller
+        .handle_command(UiCommand::UpsertAccount {
+            profile: kam_acc,
+            password: Some(RedactedSecret::new("secret1002")),
+        })
+        .unwrap();
+
+    assert!(
+        wait_until(&mut controller, Duration::from_secs(10), |c| {
+            c.snapshot().online_account_count == 3
+                && c.snapshot()
+                    .accounts
+                    .iter()
+                    .all(|a| matches!(a.status, AccountRegistrationStatus::Registered { .. }))
+        }),
+        "expected Asterisk UDP+SRTP, FreeSWITCH TLS+SRTP, and Kamailio TCP accounts to register: {:?}\nlogs:\n{}",
+        controller.snapshot().accounts,
+        controller.log_buffer().export_text(LogLevel::Info)
+    );
+
+    for (acc_id, ext) in [
+        (&ast_id, "601"),
+        (&fs_id, "701"),
+        (&kam_id, "601"),
+        (&kam_id, "701"),
+    ] {
+        controller
+            .handle_command(UiCommand::Dial {
+                account_id: Some(acc_id.clone()),
+                target: ext.to_string(),
+            })
+            .unwrap();
+
+        assert!(
+            wait_until(&mut controller, Duration::from_secs(6), |c| {
+                c.snapshot()
+                    .active_calls
+                    .iter()
+                    .any(|line| &line.account_id == acc_id && line.phase == CallLinePhase::Active)
+            }),
+            "expected call from '{}' to '{}' to establish; logs:\n{}",
+            acc_id.as_str(),
+            ext,
+            controller.log_buffer().export_text(LogLevel::Info)
+        );
+
+        let cid = controller.snapshot().active_calls[0].call_id.clone();
+        thread::sleep(Duration::from_millis(200));
+        controller
+            .handle_command(UiCommand::Hangup {
+                account_id: acc_id.clone(),
+                call_id: cid,
+            })
+            .unwrap();
+
+        assert!(
+            wait_until(&mut controller, Duration::from_secs(6), |c| {
+                c.snapshot().active_calls.is_empty()
+            }),
+            "expected call from '{}' to '{}' to hang up cleanly; logs:\n{}",
+            acc_id.as_str(),
+            ext,
+            controller.log_buffer().export_text(LogLevel::Info)
+        );
+    }
+
+    assert!(
+        controller
+            .snapshot()
+            .recents
+            .iter()
+            .filter(|r| r.outcome == CallOutcomeRecord::Answered)
+            .count()
+            >= 4
+    );
+
+    controller.handle_command(UiCommand::Shutdown).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn stage4_codec_priority_dtmf_attended_transfer_and_network_recovery() {
     let root = temp_test_root("stage4-telephony");
     let deps = ControllerDeps {

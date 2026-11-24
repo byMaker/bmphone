@@ -1,8 +1,8 @@
 # bmphone
 
-**bmphone** is a minimalist Linux desktop SIP softphone written in safe Rust on top of [`bmsip`](https://github.com/byMaker/bmsip), designed around an Ubuntu GNOME (Libadwaita + Yaru) compact single-window interface, concurrent multi-account SIP lines, `48 kHz` real-time audio with pure-Rust `AEC3`, and OS Keyring secret storage.
+**bmphone** is a minimalist Linux desktop SIP softphone written in safe Rust on top of [`bmsip`](https://github.com/byMaker/bmsip) (`v0.16.1`), designed around an Ubuntu GNOME (Libadwaita + Yaru) compact single-window interface, concurrent multi-account SIP lines, `48 kHz` real-time audio with three selectable pure-Rust echo cancellation engines (`Built-in P-MDF`, `Sonora WebRTC AEC3`, and `AEC3 WebRTC Port`), and OS Keyring secret storage.
 
-- **Current Version:** `0.6.5` ([CHANGELOG.md](./CHANGELOG.md))
+- **Current Version:** `0.6.6` ([CHANGELOG.md](./CHANGELOG.md))
 - **Architecture Specification:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 - **Developer & Security Guides:** [Audio & AEC3 Pipeline](./docs/AUDIO_AND_AEC.md) · [Configuration & Security](./docs/CONFIGURATION_AND_SECURITY.md)
 - **License:** `AGPL-3.0-only` ([LICENSE](./LICENSE) · [NOTICE](./NOTICE) · [bymaker.com](https://bymaker.com))
@@ -11,7 +11,7 @@
 
 ## Key Capabilities
 
-- **48 kHz Live Headset Audio & Pure-Rust AEC3:** On-demand PipeWire / PulseAudio / ALSA capture and playback (`cpal 0.18` + lock-free `rtrb` SPSC rings) with human-readable device enumeration, edge resampling, clock-drift compensation, `0..320 ms` NLMS echo cancellation (`AEC3`, toggleable live during calls), `Settings -> General` audio controls (`0%..200%` gain sliders), live VU level meter, 3-second mic record/playback self-test, speaker chime test, and procedural + embedded `48 kHz` 8-bit Opus ringtones.
+- **48 kHz Live Headset/Speakerphone Audio & 3 Selectable Pure-Rust AEC Engines:** On-demand PipeWire / PulseAudio / ALSA capture and playback (`cpal 0.18` + lock-free `rtrb` SPSC rings) with human-readable device enumeration, edge resampling, clock-drift compensation, three embedded pure-Rust acoustic echo cancellers selectable in `Settings -> General` and toggleable live during calls (`Built-in P-MDF` `0..480 ms` Dual-Filter + Sine-WOLA, `Sonora` WebRTC AEC3 `BSD-3-Clause`, and `AEC3` WebRTC Port `MIT OR BSD-3-Clause`), synchronized 4-WAV + `meta.json` diagnostic call dump recorder (`--aec-dump` / `Settings -> Logs` / in-call `[● Dump]`), `0%..200%` gain sliders, live VU meter, 3-second mic self-test, speaker chime test, and procedural + embedded `48 kHz` 8-bit Opus ringtones.
 
 - **Full Multi-Line Telephony Controls:** Hold/Resume across concurrent SIP lines, `DTMF` keypad & keyboard input (`RFC 4733`, `SIP INFO`, or `Dual`) with ITU-T Q.23 dual-band spectrum visualization, `183` Early Media, Blind (`REFER`) & Attended (`Replaces`) Transfer, per-account codec priority ordering (`Opus`, `G.722`, `PCMU`, `PCMA`), TLS SNI / validation, and automatic + manual `NetworkChanged` route recovery.
 
@@ -29,7 +29,7 @@ bmphone/
 ├── crates/
 │   ├── bmphone-storage/    # Atomic JSON persistence & secret-free models (Accounts, Contacts, Recents, Preferences)
 │   ├── bmphone-platform/   # OS Keyring, redacted `AppLogBuffer`, XDG Portal theme, SNI tray, Freedesktop notifications
-│   ├── bmphone-audio/      # 48 kHz cpal audio I/O, pure-Rust AEC3, ringtones, SingleFocusAudioHub, telemetry
+│   ├── bmphone-audio/      # 48 kHz cpal audio I/O, 3-engine AEC dispatcher, 4-WAV dump recorder, ringtones, telemetry
 │   ├── bmphone-core/       # Headless multi-account `PhoneController`, auto-Hold focus arbitration, and PBX test suite
 │   └── bmphone-app/        # Ubuntu GNOME `eframe`/`egui` desktop UI (`theme`, `components/`, `ui/`, `visualizer`, `main`)
 ├── ringtones/              # Embedded 48 kHz Ogg Opus 8-bit ringtone assets

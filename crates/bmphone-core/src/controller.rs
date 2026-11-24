@@ -808,14 +808,27 @@ impl PhoneController {
                 self.preferences.audio.aec3_enabled = enabled;
                 self.storage.save_preferences(&self.preferences)?;
                 self.sync_audio_preferences();
+                let engine_lbl = self.preferences.audio.aec_backend.label();
                 self.logs.push(
                     LogLevel::Info,
                     "AUDIO",
                     if enabled {
-                        "AEC3 echo cancellation enabled".to_string()
+                        format!("Echo cancellation enabled: {engine_lbl}")
                     } else {
-                        "AEC3 echo cancellation disabled (clean direct audio)".to_string()
+                        "Echo cancellation disabled (clean direct audio)".to_string()
                     },
+                );
+                Ok(None)
+            }
+            UiCommand::SetAecBackend { backend } => {
+                self.preferences.audio.aec_backend = backend;
+                self.preferences.audio.aec3_enabled = true;
+                self.storage.save_preferences(&self.preferences)?;
+                self.sync_audio_preferences();
+                self.logs.push(
+                    LogLevel::Info,
+                    "AUDIO",
+                    format!("Echo cancellation engine switched to {}", backend.label()),
                 );
                 Ok(None)
             }
@@ -928,6 +941,42 @@ impl PhoneController {
                 }
                 Ok(None)
             }
+            UiCommand::SetAecDumpAuto { enabled } => {
+                if let Some(rt) = &self.audio_runtime {
+                    rt.set_aec_dump_auto(enabled);
+                }
+                self.logs.push(
+                    LogLevel::Info,
+                    "DIAG",
+                    format!(
+                        "AEC 4-WAV call auto-dump {}",
+                        if enabled { "enabled" } else { "disabled" }
+                    ),
+                );
+                Ok(None)
+            }
+            UiCommand::StartAecDump => {
+                if let Some(rt) = &self.audio_runtime {
+                    rt.start_aec_dump();
+                }
+                self.logs.push(
+                    LogLevel::Info,
+                    "DIAG",
+                    "Started 4-WAV AEC diagnostic dump recording",
+                );
+                Ok(None)
+            }
+            UiCommand::StopAecDump => {
+                if let Some(rt) = &self.audio_runtime {
+                    rt.stop_and_save_aec_dump();
+                }
+                self.logs.push(
+                    LogLevel::Info,
+                    "DIAG",
+                    "Saving 4-WAV AEC diagnostic dump stack…",
+                );
+                Ok(None)
+            }
             UiCommand::DismissLastCallOutcome => {
                 self.last_call_outcome = None;
                 Ok(None)
@@ -1001,27 +1050,36 @@ impl PhoneController {
             })
             .collect();
 
-        let (audio_devices, mic_vu_level, mic_test_phase, tone_playing, aec_delay_ms, aec_erle_db) =
-            if let Some(rt) = &self.audio_runtime {
-                let metrics = rt.aec_metrics();
-                (
-                    rt.devices(),
-                    rt.mic_vu_level(),
-                    rt.mic_test_phase(),
-                    rt.is_tone_playing(),
-                    metrics.delay_ms,
-                    (metrics.erle_db_x10 as f32) / 10.0,
-                )
-            } else {
-                (
-                    AudioDeviceList::default(),
-                    0.0,
-                    MicTestPhase::Idle,
-                    false,
-                    0,
-                    0.0,
-                )
-            };
+        let (
+            audio_devices,
+            mic_vu_level,
+            mic_test_phase,
+            tone_playing,
+            aec_delay_ms,
+            aec_erle_db,
+            aec_dump,
+        ) = if let Some(rt) = &self.audio_runtime {
+            let metrics = rt.aec_metrics();
+            (
+                rt.devices(),
+                rt.mic_vu_level(),
+                rt.mic_test_phase(),
+                rt.is_tone_playing(),
+                metrics.delay_ms,
+                (metrics.erle_db_x10 as f32) / 10.0,
+                rt.aec_dump_status(),
+            )
+        } else {
+            (
+                AudioDeviceList::default(),
+                0.0,
+                MicTestPhase::Idle,
+                false,
+                0,
+                0.0,
+                bmphone_audio::AecDumpStatus::default(),
+            )
+        };
 
         let last_black_box_call = self
             .focused_call
@@ -1052,6 +1110,7 @@ impl PhoneController {
             tone_playing,
             aec_delay_ms,
             aec_erle_db,
+            aec_dump,
             logs: self.logs.snapshot(self.log_filter_level),
             tray_available: self.tray.is_available(),
         }
@@ -1865,11 +1924,23 @@ impl PhoneController {
     fn sync_audio_preferences(&self) {
         if let Some(rt) = &self.audio_runtime {
             let a = &self.preferences.audio;
+            let aec_engine = match a.aec_backend {
+                bmphone_storage::EchoCancellerBackend::BuiltIn => {
+                    bmphone_audio::AecEngineKind::BuiltIn
+                }
+                bmphone_storage::EchoCancellerBackend::Sonora => {
+                    bmphone_audio::AecEngineKind::Sonora
+                }
+                bmphone_storage::EchoCancellerBackend::WebrtcAec3 => {
+                    bmphone_audio::AecEngineKind::WebrtcAec3
+                }
+            };
             rt.apply_settings(AudioEngineSettings {
                 input_device: a.input_device.clone(),
                 output_device: a.output_device.clone(),
                 ringtone_id: a.ringtone_id.clone(),
                 aec3_enabled: a.aec3_enabled,
+                aec_engine,
                 mic_gain_db: a.mic_gain_db,
                 speaker_gain_db: a.speaker_gain_db,
             });

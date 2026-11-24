@@ -5,13 +5,17 @@
 #![forbid(unsafe_code)]
 
 pub mod aec3;
+pub mod aec_backends;
+pub mod aec_dump;
 pub mod engine;
 pub mod resample;
 pub mod router;
 pub mod telemetry;
 pub mod tones;
 
-pub use aec3::{Aec3Metrics, Aec3Pipeline};
+pub use aec3::{Aec3Metrics, Aec3Pipeline, Aec3Tuning};
+pub use aec_backends::{AecEngineKind, MultiBackendAec};
+pub use aec_dump::{resolve_default_aec_dump_dir, AecDumpStatus, MAX_AEC_DUMP_SECONDS};
 pub use engine::{
     is_system_default_alias, is_usable_audio_endpoint, is_usable_linux_device_name, AlertToneMode,
     AudioCallState, AudioDeviceItem, AudioDeviceList, AudioEngineSettings, AudioRuntime,
