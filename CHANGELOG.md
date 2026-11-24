@@ -5,6 +5,19 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.7] - 2026-11-24
+
+### Added
+- `bmphone-storage`, `bmphone-core`, & `bmphone-app`: added directory contact groups (`ContactEntry::group`, `MAX_CONTACT_GROUP_CHARS = 50`) with inline group creation/picker, horizontally scrollable group tabs (`<Groups A–Z> | Other`, hidden when no groups exist), global cross-group search, global `ContactSortOrder` (`Name (A–Z)` | `Extension`) in `Settings -> General`, and non-default `SIP Line` badges on contact rows.
+- `bmphone-core` & `bmphone-app`: added `Settings -> About` (`Accounts | General | Logs | About` with author/project links, `AGPL-3.0-only` + commercial licensing summary, and collapsible third-party credits), live call security & codec chips (`OPUS`/`G722`/`PCMU`/`PCMA`, `TLS` vs `UDP`/`TCP` lock, `SRTP` vs `RTP` crossed-shield) with account SRTP downgrade warnings, and a segmented split `[▾ | AEC]` in-call control.
+- `bmphone-app::build`, `.env.example`, & `docs/TESTING.md`: added compile-time `BMPHONE_BUILD_MODE=dev|prod` `.env` gating (`cfg(bmphone_dev_mode)`) isolating 4-WAV AEC diagnostic dump UI controls to `dev` builds, and added the multi-PBX testing guide (`Asterisk`, `FreeSWITCH` `mod_event_socket`/`mod_tone_stream`, `Kamailio` RPC + route logging).
+
+### Changed
+- `Cargo.toml`, `bmphone-storage`, & `bmphone-core`: upgraded `bmsip` (`bmsip-core`, `bmsip-media`, `bmsip-engine`) to `v0.16.2` (`c6ad6e8`) advertising `User-Agent: bmphone/<ver> (bmsip/<ver>)`, allowed `AccountProfile::domain` to fall back automatically to `registrar_host` (`effective_domain()`), hid disabled accounts from the HeaderBar switcher, and added `100%` unity-gain detent marks with magnetic snap on gain sliders.
+
+### Fixed
+- `bmphone-app::components` & `bmphone-platform::linux_dbus`: removed keyboard focus capture from decorative input hitboxes/clear buttons so `Tab` / `Shift+Tab` traverses form fields sequentially, centered the incoming call card, and added `suppress-sound: true` on incoming-call desktop notifications to prevent GNOME/WirePlumber notification ducking.
+
 ## [0.6.6] - 2026-11-24
 
 ### Added

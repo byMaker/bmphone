@@ -9,7 +9,7 @@ use bmphone_audio::{AecDumpStatus, AudioDeviceList, MicTestPhase, VoiceVisSnapsh
 use bmphone_platform::{LogEntry, LogLevel, RedactedSecret};
 use bmphone_storage::{
     AccountId, AccountProfile, AppPreferences, CallDirectionRecord, CallHistoryEntry, ContactEntry,
-    ContactId, EchoCancellerBackend, VisualizerStyle,
+    ContactId, EchoCancellerBackend, SipTransportKind, SrtpPolicy, VisualizerStyle,
 };
 
 /// Live SIP registration state of a configured [`AccountProfile`].
@@ -92,6 +92,8 @@ pub struct ActiveCallLine {
     pub started_at_epoch_ms: u64,
     pub connected_at_epoch_ms: Option<u64>,
     pub negotiated_codec: Option<String>,
+    pub signaling_transport: SipTransportKind,
+    pub configured_srtp: SrtpPolicy,
     pub srtp_active: bool,
     pub has_audio_focus: bool,
     pub dtmf_history: String,

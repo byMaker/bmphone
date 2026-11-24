@@ -4,19 +4,20 @@
 
 use bmphone_core::{
     truncate_with_dots, ActiveCallLine, AppStateSnapshot, CallDirectionRecord, CallLinePhase,
-    LastCallOutcome, TerminalCallState, UiCommand, MAX_SIP_TARGET_CHARS,
+    EchoCancellerBackend, LastCallOutcome, SipTransportKind, SrtpPolicy, TerminalCallState,
+    UiCommand, MAX_SIP_TARGET_CHARS,
 };
 use egui::{
-    Align, Color32, Context, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, Sense,
-    Stroke, StrokeKind, Ui, Vec2,
+    Align, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Margin, Order,
+    Pos2, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2,
 };
 use egui_phosphor::regular as ph;
 
 use crate::components::{
     card_frame, icon_badge, outline_icon_button, outline_pill_button, outline_pill_sized,
-    solid_button, solid_button_enabled, solid_button_sized, styled_input_clearable,
+    solid_button, solid_button_enabled, solid_button_sized, styled_input_clearable, tint_surface,
 };
-use crate::theme::TOKENS;
+use crate::theme::{GnomeYaruPalette, TOKENS};
 use crate::ui::{now_ms, BmphoneApp};
 
 impl BmphoneApp {
@@ -180,7 +181,7 @@ impl BmphoneApp {
             .as_deref()
             .is_some_and(|disp| !disp.eq_ignore_ascii_case(&selected.peer_target));
 
-        // Top Call Details Header: Row 1 = Peer identity on left + AEC toggle on right
+        // Top Call Details Header: Row 1 = Peer identity on left + Split AEC button [& dev Dump] on right
         ui.horizontal(|ui| {
             let name = truncate_with_dots(
                 selected
@@ -189,7 +190,8 @@ impl BmphoneApp {
                     .unwrap_or(&selected.peer_target),
                 24,
             );
-            let identity_max_w = (ui.available_width() - 158.0).max(96.0);
+            let right_controls_reserve = if crate::IS_DEV_MODE { 196.0 } else { 120.0 };
+            let identity_max_w = (ui.available_width() - right_controls_reserve).max(96.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(identity_max_w, 28.0),
                 Layout::left_to_right(Align::Center),
@@ -221,74 +223,67 @@ impl BmphoneApp {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let aec_on = snap.preferences.audio.aec3_enabled;
                 let backend = snap.preferences.audio.aec_backend;
-                let aec_label = if aec_on {
-                    format!("AEC: {}", backend.short_badge())
-                } else {
-                    "AEC: OFF".to_string()
-                };
-                let aec_tip = if aec_on {
-                    format!(
-                        "{} · Delay {} ms · ERLE {:.1} dB (click to turn off)",
-                        backend.label(),
-                        snap.aec_delay_ms,
-                        snap.aec_erle_db
-                    )
-                } else {
-                    format!(
-                        "Echo cancellation is OFF (click to enable {})",
-                        backend.label()
-                    )
-                };
-                if outline_pill_sized(
+                let (pill_rect, menu_clicked, toggle_clicked) = render_split_aec_button(
                     ui,
                     &pal,
-                    &aec_label,
                     aec_on,
-                    Vec2::new(88.0, TOKENS.chip_height),
-                    11.5,
-                )
-                .on_hover_text(aec_tip)
-                .clicked()
-                {
+                    backend,
+                    self.incall_aec_menu_open,
+                );
+                self.incall_aec_pill_rect = Some(pill_rect);
+                if menu_clicked {
+                    self.header_menu_open = false;
+                    self.incall_aec_menu_open = !self.incall_aec_menu_open;
+                } else if toggle_clicked {
+                    self.incall_aec_menu_open = false;
                     self.dispatch(UiCommand::SetAecEnabled { enabled: !aec_on });
                 }
 
-                if snap.aec_dump.is_recording {
-                    let secs = snap.aec_dump.recorded_ms / 1_000;
-                    let dump_lbl = format!("{} {:02}:{:02}", ph::STOP_CIRCLE, secs / 60, secs % 60);
-                    if solid_button_sized(
-                        ui,
-                        &dump_lbl,
-                        pal.red_danger,
-                        Vec2::new(72.0, TOKENS.chip_height),
-                    )
-                    .on_hover_text(
-                        "Stop & save current 4-WAV AEC dump stack (click again to start next stack)",
-                    )
-                    .clicked()
-                    {
-                        self.dispatch(UiCommand::StopAecDump);
-                    }
-                } else {
-                    let dump_lbl = format!("{} Dump", ph::RECORD);
-                    if outline_pill_sized(
-                        ui,
-                        &pal,
-                        &dump_lbl,
-                        snap.aec_dump.auto_record_calls,
-                        Vec2::new(68.0, TOKENS.chip_height),
-                        11.5,
-                    )
-                    .on_hover_text("Record synchronized 4-WAV AEC dump stack into artifacts/aec-dump/")
-                    .clicked()
-                    {
-                        self.dispatch(UiCommand::StartAecDump);
+                if crate::IS_DEV_MODE {
+                    if snap.aec_dump.is_recording {
+                        let secs = snap.aec_dump.recorded_ms / 1_000;
+                        let dump_lbl =
+                            format!("{} {:02}:{:02}", ph::STOP_CIRCLE, secs / 60, secs % 60);
+                        if solid_button_sized(
+                            ui,
+                            &dump_lbl,
+                            pal.red_danger,
+                            Vec2::new(72.0, TOKENS.chip_height),
+                        )
+                        .on_hover_text(
+                            "Stop & save current 4-WAV AEC dump stack (click again to start next stack)",
+                        )
+                        .clicked()
+                        {
+                            self.dispatch(UiCommand::StopAecDump);
+                        }
+                    } else {
+                        let dump_lbl = format!("{} Dump", ph::RECORD);
+                        if outline_pill_sized(
+                            ui,
+                            &pal,
+                            &dump_lbl,
+                            snap.aec_dump.auto_record_calls,
+                            Vec2::new(68.0, TOKENS.chip_height),
+                            11.5,
+                        )
+                        .on_hover_text(
+                            "Record synchronized 4-WAV AEC dump stack into artifacts/aec-dump/",
+                        )
+                        .clicked()
+                        {
+                            self.dispatch(UiCommand::StartAecDump);
+                        }
                     }
                 }
             });
         });
 
-        // Top Call Details Header: Row 2 = Live Timer · Account · Codec [· SRTP] [· DTMF]
+        if self.incall_aec_menu_open {
+            self.render_incall_aec_dropdown(ctx, snap);
+        }
+
+        // Top Call Details Header: Row 2 = Live Timer · Account Label
         ui.horizontal(|ui| {
             let timer_text = format_call_timer(selected);
             let timer_col = match selected.phase {
@@ -306,15 +301,7 @@ impl BmphoneApp {
                     .strong(),
             );
 
-            let codec_str = selected
-                .negotiated_codec
-                .as_deref()
-                .unwrap_or("Negotiating");
-            let sec_str = if selected.srtp_active { " · SRTP" } else { "" };
-            let meta = format!(
-                "· {} · {codec_str}{sec_str}",
-                truncate_with_dots(&selected.account_label, 18)
-            );
+            let meta = format!("· {}", truncate_with_dots(&selected.account_label, 24));
             ui.add(
                 egui::Label::new(
                     RichText::new(meta)
@@ -324,6 +311,96 @@ impl BmphoneApp {
                 .truncate(),
             );
         });
+
+        // Top Call Details Header: Row 3 = Codec Chip + Signaling & Media Security Chips
+        let (sig_icon, sig_label, sig_col, sig_tip, media_icon, media_label, media_col, media_tip) =
+            resolve_call_security_badges(selected, &pal);
+        let (codec_label, codec_col, codec_tip) = match selected.negotiated_codec.as_deref() {
+            Some(c) if !c.trim().is_empty() => {
+                (c, pal.blue_peer, format!("Active voice codec: {c}"))
+            }
+            _ => ("…", pal.fg_muted, "Negotiating audio codec…".to_string()),
+        };
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            paint_codec_chip(ui, &pal, codec_label, codec_col, &codec_tip);
+            paint_security_chip(ui, &pal, sig_icon, sig_label, sig_col, &sig_tip);
+            paint_security_chip(ui, &pal, media_icon, media_label, media_col, &media_tip);
+        });
+
+        // Explicit inline security warning when account configured SRTP but call connected unencrypted
+        let media_established = selected.negotiated_codec.is_some()
+            || matches!(
+                selected.phase,
+                CallLinePhase::EarlyMedia | CallLinePhase::Active | CallLinePhase::OnHold { .. }
+            );
+        if selected.configured_srtp != SrtpPolicy::Disabled
+            && !selected.srtp_active
+            && media_established
+        {
+            ui.add_space(2.0);
+            let warn_bg = tint_surface(
+                pal.bg_card,
+                pal.red_danger,
+                if pal.is_dark { 0.20 } else { 0.10 },
+            );
+            let warn_border = tint_surface(pal.border, pal.red_danger, 0.55);
+            Frame::new()
+                .fill(warn_bg)
+                .stroke(Stroke::new(1.0_f32, warn_border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} SRTP configured on '{}', but peer negotiated unencrypted RTP",
+                                ph::SHIELD_SLASH,
+                                truncate_with_dots(&selected.account_label, 14)
+                            ))
+                            .size(11.0)
+                            .color(pal.red_danger),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(
+                        "Remote endpoint did not accept SDES-SRTP. Set SRTP to 'Req' in Account Settings to block unencrypted calls.",
+                    );
+                });
+        } else if selected.srtp_active && selected.signaling_transport != SipTransportKind::Tls {
+            ui.add_space(2.0);
+            let warn_bg = tint_surface(
+                pal.bg_card,
+                pal.amber_warn,
+                if pal.is_dark { 0.18 } else { 0.10 },
+            );
+            let warn_border = tint_surface(pal.border, pal.amber_warn, 0.50);
+            Frame::new()
+                .fill(warn_bg)
+                .stroke(Stroke::new(1.0_f32, warn_border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} Voice is SRTP, but SIP key exchange used unencrypted {}",
+                                ph::LOCK_SIMPLE_OPEN,
+                                selected.signaling_transport.label()
+                            ))
+                            .size(11.0)
+                            .color(pal.amber_warn),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(
+                        "SDES-SRTP keys were exchanged over cleartext SIP (Lab mode). Enable TLS transport in Account Settings for full protection.",
+                    );
+                });
+        }
 
         // Keyboard DTMF input (`0-9, *, #`) during an active call whenever no text box holds focus
         if !ctx.wants_keyboard_input() {
@@ -722,12 +799,80 @@ impl BmphoneApp {
         });
     }
 
+    fn render_incall_aec_dropdown(&mut self, ctx: &Context, snap: &AppStateSnapshot) {
+        let pal = self.palette;
+        let menu_w = 216.0_f32;
+        let screen = ctx.screen_rect();
+        let anchor = self
+            .incall_aec_pill_rect
+            .map(|r| {
+                let x =
+                    (r.right() - menu_w).clamp(12.0, (screen.right() - menu_w - 12.0).max(12.0));
+                Pos2::new(x, r.bottom() + 5.0)
+            })
+            .unwrap_or_else(|| Pos2::new((screen.right() - menu_w - 14.0).max(12.0), 96.0));
+
+        let cur_backend = snap.preferences.audio.aec_backend;
+        let mut chosen_action: Option<UiCommand> = None;
+
+        let area_resp = egui::Area::new(Id::new("incall-aec-switcher-dropdown"))
+            .order(Order::Foreground)
+            .fixed_pos(anchor)
+            .show(ctx, |ui| {
+                ui.set_width(menu_w);
+                Frame::new()
+                    .fill(pal.bg_card)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(TOKENS.popover_radius))
+                    .inner_margin(Margin::same(8))
+                    .shadow(Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if pal.is_dark { 96 } else { 44 }),
+                    })
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        for backend in EchoCancellerBackend::ALL {
+                            let is_sel = cur_backend == backend;
+                            if render_aec_menu_item(ui, &pal, backend.label(), is_sel) {
+                                chosen_action = Some(UiCommand::SetAecBackend { backend });
+                            }
+                        }
+                    });
+            })
+            .response;
+
+        if let Some(cmd) = chosen_action {
+            self.dispatch(cmd);
+            self.incall_aec_menu_open = false;
+            return;
+        }
+
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let pointer_pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let pointer_pos = ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default();
+        let on_pill = self
+            .incall_aec_pill_rect
+            .is_some_and(|r| r.contains(pointer_pos));
+        if esc_pressed || (pointer_pressed && !area_resp.rect.contains(pointer_pos) && !on_pill) {
+            self.incall_aec_menu_open = false;
+        }
+    }
+
     fn render_incoming_card(&mut self, ui: &mut Ui, call: &ActiveCallLine) {
         let pal = self.palette;
-        ui.add_space(16.0);
-        card_frame(&pal).show(ui, |ui| {
+        let card_h_id = ui.make_persistent_id("incoming_call_card_h");
+        let est_card_h = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(card_h_id))
+            .unwrap_or(232.0);
+        let top_pad = ((ui.available_height() - est_card_h) * 0.5).max(8.0);
+        ui.add_space(top_pad);
+
+        let card_resp = card_frame(&pal).show(ui, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 Frame::new()
                     .fill(pal.bg_subtle)
                     .stroke(Stroke::new(1.0_f32, pal.border))
@@ -744,7 +889,39 @@ impl BmphoneApp {
                         );
                     });
 
-                ui.add_space(18.0);
+                ui.add_space(8.0);
+                let (
+                    sig_icon,
+                    sig_label,
+                    sig_col,
+                    sig_tip,
+                    media_icon,
+                    media_label,
+                    media_col,
+                    media_tip,
+                ) = resolve_call_security_badges(call, &pal);
+                let gap = 6.0_f32;
+                let sig_w = security_chip_width(ui, sig_icon, sig_label);
+                let media_w = security_chip_width(ui, media_icon, media_label);
+                let total_chips_w = sig_w + gap + media_w;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(total_chips_w, 22.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        paint_security_chip(ui, &pal, sig_icon, sig_label, sig_col, &sig_tip);
+                        paint_security_chip(
+                            ui,
+                            &pal,
+                            media_icon,
+                            media_label,
+                            media_col,
+                            &media_tip,
+                        );
+                    },
+                );
+
+                ui.add_space(12.0);
                 let title = truncate_with_dots(
                     call.peer_display.as_deref().unwrap_or(&call.peer_target),
                     28,
@@ -806,6 +983,11 @@ impl BmphoneApp {
                 ui.add_space(6.0);
             });
         });
+        let measured_h = card_resp.response.rect.height();
+        if measured_h > 40.0 && (measured_h - est_card_h).abs() > 1.0 {
+            ui.ctx().data_mut(|d| d.insert_temp(card_h_id, measured_h));
+            ui.ctx().request_repaint();
+        }
     }
 
     pub(super) fn render_post_call_activity(
@@ -997,6 +1179,362 @@ fn format_outcome_reason(outcome: &LastCallOutcome) -> String {
         || outcome.reason.clone(),
         |code| format!("SIP {code} · {}", outcome.reason),
     )
+}
+
+#[allow(clippy::type_complexity)]
+fn resolve_call_security_badges<'a>(
+    call: &ActiveCallLine,
+    pal: &GnomeYaruPalette,
+) -> (
+    &'static str,
+    &'static str,
+    Color32,
+    String,
+    &'static str,
+    &'a str,
+    Color32,
+    String,
+) {
+    let (sig_icon, sig_label, sig_col, sig_tip) = match call.signaling_transport {
+        SipTransportKind::Tls => (
+            ph::LOCK_KEY,
+            "TLS",
+            pal.green_online,
+            "Signaling channel encrypted (SIP over TLS)".to_string(),
+        ),
+        SipTransportKind::Udp | SipTransportKind::Tcp => {
+            let tr = call.signaling_transport.label();
+            (
+                ph::LOCK_SIMPLE_OPEN,
+                tr,
+                pal.red_danger,
+                format!(
+                    "Signaling channel is NOT encrypted (cleartext SIP over {tr}). Enable TLS in Account Settings."
+                ),
+            )
+        }
+    };
+
+    let media_pending = call.negotiated_codec.is_none()
+        && matches!(
+            call.phase,
+            CallLinePhase::Dialing | CallLinePhase::Ringing | CallLinePhase::Incoming
+        );
+    let (media_icon, media_label, media_col, media_tip) = if call.srtp_active {
+        let tip = if call.signaling_transport == SipTransportKind::Tls {
+            "Media channel encrypted (SDES-SRTP)".to_string()
+        } else {
+            format!(
+                "Media encrypted (SDES-SRTP), but key exchange used unencrypted {} signaling (Lab mode). Enable TLS in Account Settings.",
+                call.signaling_transport.label()
+            )
+        };
+        (ph::SHIELD_CHECK, "SRTP", pal.green_online, tip)
+    } else if media_pending && call.configured_srtp != SrtpPolicy::Disabled {
+        (
+            ph::SHIELD,
+            "SRTP…",
+            pal.amber_warn,
+            "Negotiating SDES-SRTP media encryption…".to_string(),
+        )
+    } else if call.configured_srtp != SrtpPolicy::Disabled {
+        (
+            ph::SHIELD_SLASH,
+            "RTP !",
+            pal.red_danger,
+            "Account has SRTP configured, but remote peer negotiated unencrypted RTP! Set SRTP to 'Req' in Account Settings to block unencrypted calls.".to_string(),
+        )
+    } else {
+        (
+            ph::SHIELD_SLASH,
+            "RTP",
+            pal.red_danger,
+            "Media channel is NOT encrypted (Plain RTP). Enable SRTP in Account Settings."
+                .to_string(),
+        )
+    };
+
+    (
+        sig_icon,
+        sig_label,
+        sig_col,
+        sig_tip,
+        media_icon,
+        media_label,
+        media_col,
+        media_tip,
+    )
+}
+
+/// Segmented split AEC pill button: left `[▾]` segment opens the engine picker dropdown,
+/// and right `[AEC: <Engine>]` / `[AEC: OFF]` segment toggles AEC on/off immediately.
+fn render_split_aec_button(
+    ui: &mut Ui,
+    pal: &GnomeYaruPalette,
+    aec_on: bool,
+    backend: EchoCancellerBackend,
+    menu_open: bool,
+) -> (egui::Rect, bool, bool) {
+    use egui::emath::GuiRounding as _;
+
+    let total_w = 114.0_f32;
+    let h = TOKENS.chip_height;
+    let left_seg_w = 25.0_f32;
+    let r = 9u8;
+
+    let (raw_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
+    let ppp = ui.painter().pixels_per_point();
+    let rect = raw_rect.round_to_pixels(ppp);
+    let split_x = (rect.left() + left_seg_w).round_to_pixels(ppp);
+
+    let left_rect = egui::Rect::from_min_max(rect.min, Pos2::new(split_x, rect.bottom()));
+    let right_rect = egui::Rect::from_min_max(Pos2::new(split_x, rect.top()), rect.max);
+
+    let base_id = ui.id().with("split_aec_btn");
+    let left_resp = ui
+        .interact(left_rect, base_id.with("menu"), Sense::CLICK)
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let right_resp = ui
+        .interact(right_rect, base_id.with("toggle"), Sense::CLICK)
+        .on_hover_cursor(CursorIcon::PointingHand);
+
+    let base_fill = if aec_on {
+        tint_surface(
+            pal.bg_card,
+            pal.accent_yaru,
+            if pal.is_dark { 0.20 } else { 0.10 },
+        )
+    } else {
+        pal.bg_card
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(r), base_fill);
+
+    if left_resp.hovered() || menu_open {
+        let l_fill = tint_surface(
+            base_fill,
+            pal.accent_yaru,
+            if menu_open { 0.22 } else { 0.14 },
+        );
+        ui.painter().rect_filled(
+            left_rect,
+            CornerRadius {
+                nw: r,
+                sw: r,
+                ne: 0,
+                se: 0,
+            },
+            l_fill,
+        );
+    }
+    if right_resp.hovered() {
+        let r_fill = tint_surface(base_fill, pal.accent_yaru, 0.14);
+        ui.painter().rect_filled(
+            right_rect,
+            CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: r,
+                se: r,
+            },
+            r_fill,
+        );
+    }
+
+    let any_active = aec_on || menu_open || left_resp.hovered() || right_resp.hovered();
+    let border_col = if aec_on || menu_open {
+        pal.accent_yaru
+    } else if any_active {
+        tint_surface(pal.border, pal.accent_yaru, 0.55)
+    } else {
+        pal.border
+    };
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(r),
+        Stroke::new(1.0_f32, border_col),
+        StrokeKind::Inside,
+    );
+
+    let div_col = if aec_on || menu_open {
+        pal.accent_yaru.gamma_multiply(0.55)
+    } else {
+        pal.border
+    };
+    ui.painter().line_segment(
+        [
+            Pos2::new(split_x, rect.top() + 4.0),
+            Pos2::new(split_x, rect.bottom() - 4.0),
+        ],
+        Stroke::new(1.0_f32, div_col),
+    );
+
+    let chevron = if menu_open {
+        ph::CARET_UP
+    } else {
+        ph::CARET_DOWN
+    };
+    let left_col = if aec_on || menu_open {
+        pal.accent_yaru
+    } else {
+        pal.fg_muted
+    };
+    ui.painter().text(
+        left_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        chevron,
+        FontId::proportional(11.5),
+        left_col,
+    );
+
+    let main_lbl = if aec_on {
+        format!("AEC: {}", backend.short_badge())
+    } else {
+        "AEC: OFF".to_string()
+    };
+    let right_col = if aec_on {
+        pal.accent_yaru
+    } else {
+        pal.fg_primary
+    };
+    ui.painter().text(
+        right_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        main_lbl,
+        FontId::proportional(11.5),
+        right_col,
+    );
+
+    (rect, left_resp.clicked(), right_resp.clicked())
+}
+
+fn paint_codec_chip(
+    ui: &mut Ui,
+    pal: &GnomeYaruPalette,
+    codec_label: &str,
+    accent: Color32,
+    tooltip: &str,
+) {
+    use egui::emath::GuiRounding as _;
+
+    let galley =
+        ui.fonts(|f| f.layout_no_wrap(codec_label.to_string(), FontId::monospace(10.5), accent));
+    let chip_w = (galley.size().x + 14.0).max(42.0);
+    let chip_h = 21.0;
+    let (raw_rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, chip_h), Sense::hover());
+    let ppp = ui.painter().pixels_per_point();
+    let rect = raw_rect.round_to_pixels(ppp);
+    let bg = tint_surface(pal.bg_card, accent, if pal.is_dark { 0.20 } else { 0.10 });
+    let border = tint_surface(pal.border, accent, 0.50);
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        bg,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        accent,
+    );
+    let _ = resp.on_hover_text(tooltip);
+}
+
+fn render_aec_menu_item(ui: &mut Ui, pal: &GnomeYaruPalette, label: &str, selected: bool) -> bool {
+    let w = ui.available_width();
+    let h = 30.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::CLICK);
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+
+    if selected {
+        let fill = tint_surface(
+            pal.bg_card,
+            pal.accent_yaru,
+            if pal.is_dark { 0.22 } else { 0.11 },
+        );
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(8),
+            fill,
+            Stroke::new(1.0_f32, tint_surface(pal.border, pal.accent_yaru, 0.50)),
+            StrokeKind::Inside,
+        );
+    } else if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), pal.bg_subtle);
+    }
+
+    let text_col = if selected {
+        pal.accent_yaru
+    } else {
+        pal.fg_primary
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 9.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        text_col,
+    );
+    if selected {
+        ui.painter().text(
+            Pos2::new(rect.right() - 9.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            ph::CHECK,
+            FontId::proportional(12.5),
+            pal.accent_yaru,
+        );
+    }
+
+    resp.clicked()
+}
+
+fn security_chip_width(ui: &Ui, icon: &str, label: &str) -> f32 {
+    let text = format!("{icon} {label}");
+    let galley = ui.fonts(|f| f.layout_no_wrap(text, FontId::proportional(11.0), Color32::WHITE));
+    (galley.size().x + 12.0).max(46.0)
+}
+
+fn paint_security_chip(
+    ui: &mut Ui,
+    pal: &GnomeYaruPalette,
+    icon: &str,
+    label: &str,
+    accent: Color32,
+    tooltip: &str,
+) {
+    use egui::emath::GuiRounding as _;
+
+    let text = format!("{icon} {label}");
+    let galley = ui.fonts(|f| f.layout_no_wrap(text, FontId::proportional(11.0), accent));
+    let chip_w = (galley.size().x + 12.0).max(46.0);
+    let chip_h = 21.0;
+    let (raw_rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, chip_h), Sense::hover());
+    let ppp = ui.painter().pixels_per_point();
+    let rect = raw_rect.round_to_pixels(ppp);
+    let bg = tint_surface(pal.bg_card, accent, if pal.is_dark { 0.22 } else { 0.12 });
+    let border = tint_surface(pal.border, accent, 0.55);
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        bg,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        accent,
+    );
+    let _ = resp.on_hover_text(tooltip);
 }
 
 fn format_call_elapsed_mmss(call: &ActiveCallLine) -> String {

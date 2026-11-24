@@ -510,6 +510,8 @@ fn multi_pbx_freeswitch_and_kamailio_proxy_routing_and_srtp_if_lab_available() {
     for (acc_id, ext) in [
         (&ast_id, "601"),
         (&fs_id, "701"),
+        (&fs_id, "703"),
+        (&fs_id, "704"),
         (&kam_id, "601"),
         (&kam_id, "701"),
     ] {
@@ -560,7 +562,7 @@ fn multi_pbx_freeswitch_and_kamailio_proxy_routing_and_srtp_if_lab_available() {
             .iter()
             .filter(|r| r.outcome == CallOutcomeRecord::Answered)
             .count()
-            >= 4
+            >= 6
     );
 
     controller.handle_command(UiCommand::Shutdown).unwrap();

@@ -383,6 +383,7 @@ impl BmphoneApp {
                                 editing_id: None,
                                 display_name: item.peer_display.clone().unwrap_or_default(),
                                 target: item.peer_target.clone(),
+                                group: String::new(),
                                 preferred_account: Some(item.account_id.clone()),
                             });
                         }

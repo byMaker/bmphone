@@ -108,7 +108,7 @@ fn paint_segmented_track<T: Copy + PartialEq>(
             Rect::from_min_size(Pos2::new(x0, inner.top()), Vec2::new(col_w, inner.height()));
         let seg_id = ui.id().with((id_salt, idx));
         let resp = ui
-            .interact(col_rect, seg_id, Sense::click())
+            .interact(col_rect, seg_id, Sense::CLICK)
             .on_hover_cursor(CursorIcon::PointingHand);
         let is_selected = *current == *val;
         let hover_t = ui
@@ -265,40 +265,22 @@ pub fn labeled_input_row(
     clearable: bool,
     max_chars: usize,
 ) -> Response {
-    let row_h = COMPACT_INPUT_HEIGHT;
-    let total_w = ui.available_width();
-    let (_, row_rect) = ui.allocate_space(Vec2::new(total_w, row_h));
-    let label_w = FORM_LABEL_WIDTH.min((total_w * 0.38).max(68.0));
-
-    let label_rect = Rect::from_min_size(row_rect.min, Vec2::new(label_w, row_h));
-    let mut lbl_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(label_rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    lbl_ui.add(egui::Label::new(RichText::new(label).size(13.5).color(pal.fg_muted)).truncate());
-
-    let ctrl_left = row_rect.left() + label_w + 8.0;
-    let ctrl_rect = Rect::from_min_max(Pos2::new(ctrl_left, row_rect.top()), row_rect.max);
-    let mut ctrl_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(ctrl_rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    styled_input_custom(
-        &mut ctrl_ui,
-        pal,
-        value,
-        id_salt,
-        hint,
-        password,
-        false,
-        trailing_lock,
-        clearable,
-        max_chars,
-        ctrl_rect.width(),
-        row_h,
-    )
+    labeled_control_row(ui, pal, label, true, |ui, ctrl_w| {
+        styled_input_custom(
+            ui,
+            pal,
+            value,
+            id_salt,
+            hint,
+            password,
+            false,
+            trailing_lock,
+            clearable,
+            max_chars,
+            ctrl_w,
+            COMPACT_INPUT_HEIGHT,
+        )
+    })
 }
 
 /// Compact standalone input box (`COMPACT_INPUT_HEIGHT` tall) for custom multi-input rows (e.g. `Registrar Host : Port`).
@@ -364,7 +346,7 @@ fn styled_input_custom(
         ),
     );
     let bg_click = ui
-        .interact(bg_hit_rect, edit_id.with("bg"), Sense::click())
+        .interact(bg_hit_rect, edit_id.with("bg"), Sense::CLICK)
         .on_hover_cursor(CursorIcon::Text);
     if bg_click.clicked() {
         ui.memory_mut(|m| m.request_focus(edit_id));
@@ -453,7 +435,7 @@ fn styled_input_custom(
         let btn_center = Pos2::new(outer_rect.right() - 15.0, cy);
         let clear_rect = Rect::from_center_size(btn_center, Vec2::splat(20.0));
         let clear_resp = ui
-            .interact(clear_rect, edit_id.with("clear_btn"), Sense::click())
+            .interact(clear_rect, edit_id.with("clear_btn"), Sense::CLICK)
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text("Clear");
         let ch_hover = ui
@@ -547,7 +529,7 @@ pub fn bottom_nav_bar<T: Copy + PartialEq>(
         );
         let nav_id = ui.id().with(("bottom_nav", idx));
         let resp = ui
-            .interact(hit_rect, nav_id, Sense::click())
+            .interact(hit_rect, nav_id, Sense::CLICK)
             .on_hover_cursor(CursorIcon::PointingHand);
         let is_selected = *tab_val == current;
         let hover_t = ui

@@ -9,6 +9,9 @@ mod theme;
 mod ui;
 mod visualizer;
 
+/// Compile-time developer diagnostics toggle controlled by `BMPHONE_BUILD_MODE=dev|prod` in root `.env`.
+pub const IS_DEV_MODE: bool = cfg!(bmphone_dev_mode);
+
 use std::env;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,10 +52,12 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "bmphone {}\nUsage: bmphone [--headless-check | --aec-dump | --version | sip:<target>]",
-            env!("CARGO_PKG_VERSION")
-        );
+        let usage = if IS_DEV_MODE {
+            "Usage: bmphone [--headless-check | --aec-dump | --version | sip:<target>]"
+        } else {
+            "Usage: bmphone [--headless-check | --version | sip:<target>]"
+        };
+        println!("bmphone {}\n{usage}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
 
@@ -98,7 +103,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if args.iter().any(|a| a == "--aec-dump") {
+    if IS_DEV_MODE && args.iter().any(|a| a == "--aec-dump") {
         let _ = controller.handle_command(UiCommand::SetAecDumpAuto { enabled: true });
     }
 

@@ -44,6 +44,13 @@ pub(super) enum SettingsSection {
     Accounts,
     General,
     Logs,
+    About,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ContactGroupTab {
+    Group(String),
+    Other,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -51,6 +58,7 @@ pub(super) struct ContactDraft {
     pub(super) editing_id: Option<ContactId>,
     pub(super) display_name: String,
     pub(super) target: String,
+    pub(super) group: String,
     pub(super) preferred_account: Option<AccountId>,
 }
 
@@ -141,6 +149,8 @@ pub struct BmphoneApp {
     was_in_audio_settings: bool,
     pub(super) header_menu_open: bool,
     pub(super) dismiss_call_overlay: bool,
+    pub(super) incall_aec_menu_open: bool,
+    pub(super) incall_aec_pill_rect: Option<egui::Rect>,
     pub(super) show_incall_dtmf: bool,
     pub(super) show_incall_transfer: bool,
     pub(super) show_transfer_keypad: bool,
@@ -152,9 +162,11 @@ pub struct BmphoneApp {
     pub(super) recents_missed_indices: Vec<usize>,
     pub(super) contact_form_open: bool,
     pub(super) contact_draft: ContactDraft,
+    pub(super) selected_contact_group: Option<ContactGroupTab>,
     pub(super) account_form_open: bool,
     pub(super) account_draft: AccountDraft,
     pub(super) log_level_filter: LogLevel,
+    pub(super) about_notices_open: bool,
     call_vis_motion: VisualizerMotionState,
     pub(super) header_pill_rect: Option<egui::Rect>,
     pub(super) confirm_modal: Option<PendingConfirm>,
@@ -197,6 +209,8 @@ impl BmphoneApp {
             was_in_audio_settings: false,
             header_menu_open: false,
             dismiss_call_overlay: false,
+            incall_aec_menu_open: false,
+            incall_aec_pill_rect: None,
             show_incall_dtmf: false,
             show_incall_transfer: false,
             show_transfer_keypad: false,
@@ -208,9 +222,11 @@ impl BmphoneApp {
             recents_missed_indices: Vec::new(),
             contact_form_open: false,
             contact_draft: ContactDraft::default(),
+            selected_contact_group: None,
             account_form_open: false,
             account_draft: AccountDraft::default(),
             log_level_filter: LogLevel::Info,
+            about_notices_open: false,
             call_vis_motion: VisualizerMotionState::default(),
             header_pill_rect: None,
             confirm_modal: None,
@@ -514,6 +530,7 @@ impl eframe::App for BmphoneApp {
         }
         if snap.active_calls.is_empty() {
             self.dismiss_call_overlay = false;
+            self.incall_aec_menu_open = false;
             self.show_incall_dtmf = false;
             self.show_incall_transfer = false;
         }
@@ -623,8 +640,8 @@ impl eframe::App for BmphoneApp {
             }
         }
 
-        // Surface completed 4-WAV AEC dump stacks as a confirmation toast
-        if snap.aec_dump.last_saved_seq > self.aec_dump_seen_seq {
+        // Surface completed 4-WAV AEC dump stacks as a confirmation toast (dev builds only)
+        if crate::IS_DEV_MODE && snap.aec_dump.last_saved_seq > self.aec_dump_seen_seq {
             self.aec_dump_seen_seq = snap.aec_dump.last_saved_seq;
             if let Some(ref folder) = snap.aec_dump.last_saved_folder {
                 self.push_toast(

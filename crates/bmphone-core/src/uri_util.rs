@@ -32,7 +32,7 @@ pub fn resolve_dial_target_uri(
                     "invalid whitespace in dial target '{trimmed}'"
                 )));
             }
-            SipUri::new(account.domain.clone()).with_user(trimmed.to_string())
+            SipUri::new(account.effective_domain().to_string()).with_user(trimmed.to_string())
         };
 
     let canonical_target = match &uri.user {
@@ -103,6 +103,7 @@ mod tests {
             id: ContactId::new("c1").unwrap(),
             display_name: "Alexey Kovalev".to_string(),
             target: "1004@asterisk".to_string(),
+            group: None,
             preferred_account: None,
             notes: None,
             created_at_epoch_ms: 1,

@@ -25,16 +25,25 @@ impl BmphoneApp {
     ) {
         let pal = self.palette;
         ui.horizontal(|ui| {
+            let enabled_accounts: Vec<_> =
+                snap.accounts.iter().filter(|a| a.profile.enabled).collect();
             let (dot_color, pill_text) = if snap.preferences.do_not_disturb {
                 (pal.red_danger, "Do Not Disturb".to_string())
             } else if snap.accounts.is_empty() {
                 (pal.fg_muted, "Add SIP Account".to_string())
+            } else if enabled_accounts.is_empty() {
+                (pal.fg_muted, "No Active Line".to_string())
             } else {
                 let default_acc = snap
                     .default_outbound_account
                     .as_ref()
-                    .and_then(|id| snap.accounts.iter().find(|a| &a.profile.id == id))
-                    .or_else(|| snap.accounts.first());
+                    .and_then(|id| {
+                        enabled_accounts
+                            .iter()
+                            .copied()
+                            .find(|a| &a.profile.id == id)
+                    })
+                    .or_else(|| enabled_accounts.first().copied());
 
                 if let Some(acc) = default_acc {
                     let c = if acc.profile.do_not_disturb {
@@ -184,15 +193,30 @@ impl BmphoneApp {
                             .id_salt("account-dropdown-list")
                             .max_height(240.0)
                             .show(ui, |ui| {
+                                let enabled_accounts: Vec<_> =
+                                    snap.accounts.iter().filter(|a| a.profile.enabled).collect();
                                 if snap.accounts.is_empty() {
                                     ui.label(
                                         RichText::new("No SIP accounts configured yet.")
                                             .size(12.0)
                                             .color(pal.fg_muted),
                                     );
+                                } else if enabled_accounts.is_empty() {
+                                    ui.label(
+                                        RichText::new("No enabled SIP accounts.")
+                                            .size(12.0)
+                                            .color(pal.fg_muted),
+                                    );
                                 }
-                                let multi_accounts = snap.accounts.len() > 1;
-                                for acc in &snap.accounts {
+                                let active_id = snap
+                                    .default_outbound_account
+                                    .as_ref()
+                                    .filter(|id| {
+                                        enabled_accounts.iter().any(|a| &a.profile.id == *id)
+                                    })
+                                    .or_else(|| enabled_accounts.first().map(|a| &a.profile.id));
+                                let multi_accounts = enabled_accounts.len() > 1;
+                                for acc in enabled_accounts {
                                     let dnd_on = acc.profile.do_not_disturb
                                         || snap.preferences.do_not_disturb;
                                     let status_color = if dnd_on {
@@ -212,7 +236,8 @@ impl BmphoneApp {
                                             AccountRegistrationStatus::Disabled => pal.fg_muted,
                                         }
                                     };
-                                    let can_switch = multi_accounts && !acc.is_default_outbound;
+                                    let is_active = active_id == Some(&acc.profile.id);
+                                    let can_switch = multi_accounts && !is_active;
                                     let state_str = if dnd_on {
                                         "DND"
                                     } else {
@@ -222,7 +247,6 @@ impl BmphoneApp {
                                         "({}) · {state_str}",
                                         truncate_with_dots(&acc.profile.username, 16)
                                     );
-                                    let is_active = acc.is_default_outbound && acc.profile.enabled;
                                     let mut select_clicked = false;
                                     let mut toggle_dnd = false;
                                     let mut reconnect_clicked = false;

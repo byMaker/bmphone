@@ -16,6 +16,7 @@ pub const MAX_SIP_USERNAME_CHARS: usize = 48;
 pub const MAX_SIP_PASSWORD_CHARS: usize = 128;
 pub const MAX_HOST_DOMAIN_CHARS: usize = 96;
 pub const MAX_SIP_TARGET_CHARS: usize = 96;
+pub const MAX_CONTACT_GROUP_CHARS: usize = 50;
 
 /// Truncates `text` to at most `max_chars` Unicode scalar values, appending `"..."` if shortened.
 pub fn truncate_with_dots(text: &str, max_chars: usize) -> String {
@@ -305,11 +306,6 @@ impl AccountProfile {
                 "SIP username must be at most {MAX_SIP_USERNAME_CHARS} characters"
             )));
         }
-        if self.domain.trim().is_empty() {
-            return Err(StorageError::Validation(
-                "SIP domain must not be empty".to_string(),
-            ));
-        }
         if self.domain.trim().chars().count() > MAX_HOST_DOMAIN_CHARS {
             return Err(StorageError::Validation(format!(
                 "SIP domain must be at most {MAX_HOST_DOMAIN_CHARS} characters"
@@ -348,9 +344,39 @@ impl AccountProfile {
         Ok(())
     }
 
+    /// Returns the explicit SIP domain if configured, or virtually falls back to `registrar_host`.
+    pub fn effective_domain(&self) -> &str {
+        let dom = self.domain.trim();
+        if dom.is_empty() {
+            self.registrar_host.trim()
+        } else {
+            dom
+        }
+    }
+
     /// Concise `user@domain` identity string for HeaderBar pills and logs.
     pub fn aor_display(&self) -> String {
-        format!("{}@{}", self.username, self.domain)
+        format!("{}@{}", self.username, self.effective_domain())
+    }
+}
+
+/// Global sort order applied to contacts across all directory groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactSortOrder {
+    #[default]
+    ByName,
+    ByExtension,
+}
+
+impl ContactSortOrder {
+    pub const ALL: [Self; 2] = [Self::ByName, Self::ByExtension];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ByName => "Name (A–Z)",
+            Self::ByExtension => "Extension",
+        }
     }
 }
 
@@ -360,6 +386,8 @@ pub struct ContactEntry {
     pub id: ContactId,
     pub display_name: String,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub preferred_account: Option<AccountId>,
     pub notes: Option<String>,
     pub created_at_epoch_ms: u64,
@@ -379,6 +407,12 @@ impl ContactEntry {
             .chars()
             .take(MAX_SIP_TARGET_CHARS)
             .collect();
+        if let Some(ref mut grp) = self.group {
+            *grp = grp.trim().chars().take(MAX_CONTACT_GROUP_CHARS).collect();
+            if grp.is_empty() {
+                self.group = None;
+            }
+        }
     }
 
     pub fn validate(&self) -> Result<(), StorageError> {
@@ -402,7 +436,75 @@ impl ContactEntry {
                 "contact URI must be at most {MAX_SIP_TARGET_CHARS} characters"
             )));
         }
+        if let Some(ref grp) = self.group {
+            if grp.trim().chars().count() > MAX_CONTACT_GROUP_CHARS {
+                return Err(StorageError::Validation(format!(
+                    "contact group must be at most {MAX_CONTACT_GROUP_CHARS} characters"
+                )));
+            }
+        }
         Ok(())
+    }
+}
+
+/// Extracts a natural sort key `(bucket, numeric_ext, user_lower, full_target_lower)` from a SIP URI or extension.
+fn extension_sort_key(target: &str) -> (u8, u128, String, String) {
+    let trimmed = target.trim();
+    let lower_full = trimmed.to_ascii_lowercase();
+    let without_scheme = lower_full
+        .strip_prefix("sips:")
+        .or_else(|| lower_full.strip_prefix("sip:"))
+        .or_else(|| lower_full.strip_prefix("tel:"))
+        .unwrap_or(&lower_full);
+    let before_params = without_scheme
+        .split([';', '?'])
+        .next()
+        .unwrap_or(without_scheme);
+    let user_part = before_params
+        .split('@')
+        .next()
+        .unwrap_or(before_params)
+        .trim();
+
+    if !user_part.is_empty() && user_part.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(num) = user_part.parse::<u128>() {
+            return (0, num, user_part.to_string(), lower_full);
+        }
+    }
+    if let Some(digits) = user_part.strip_prefix('+') {
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(num) = digits.parse::<u128>() {
+                return (1, num, user_part.to_string(), lower_full);
+            }
+        }
+    }
+    (2, u128::MAX, user_part.to_string(), lower_full)
+}
+
+/// Sorts `contacts` in place according to the global [`ContactSortOrder`].
+pub fn sort_contacts(contacts: &mut [ContactEntry], order: ContactSortOrder) {
+    match order {
+        ContactSortOrder::ByName => {
+            contacts.sort_by(|a, b| {
+                a.display_name
+                    .to_lowercase()
+                    .cmp(&b.display_name.to_lowercase())
+                    .then_with(|| extension_sort_key(&a.target).cmp(&extension_sort_key(&b.target)))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        ContactSortOrder::ByExtension => {
+            contacts.sort_by(|a, b| {
+                extension_sort_key(&a.target)
+                    .cmp(&extension_sort_key(&b.target))
+                    .then_with(|| {
+                        a.display_name
+                            .to_lowercase()
+                            .cmp(&b.display_name.to_lowercase())
+                    })
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
     }
 }
 
@@ -481,6 +583,7 @@ impl CallHistoryEntry {
             id: new_id,
             display_name,
             target: self.peer_target.clone(),
+            group: None,
             preferred_account: Some(self.account_id.clone()),
             notes: None,
             created_at_epoch_ms: now_epoch_ms,
@@ -632,6 +735,8 @@ pub struct AppPreferences {
     pub do_not_disturb: bool,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    #[serde(default)]
+    pub contact_sort_order: ContactSortOrder,
     pub audio: AudioPreferences,
 }
 
@@ -642,6 +747,7 @@ impl Default for AppPreferences {
             close_to_tray: true,
             do_not_disturb: false,
             ui_scale: 1.0,
+            contact_sort_order: ContactSortOrder::ByName,
             audio: AudioPreferences::default(),
         }
     }

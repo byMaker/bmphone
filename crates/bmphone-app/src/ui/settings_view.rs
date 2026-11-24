@@ -1,26 +1,26 @@
-//! MODULE_CONTRACT: Settings views (`Accounts`, `General`, `Logs`) and SIP account profile editor (`render_account_editor_fields`).
+//! MODULE_CONTRACT: Settings views (`Accounts`, `General`, `Logs`, `About`) and SIP account profile editor (`render_account_editor_fields`).
 //! INVARIANTS: `#![forbid(unsafe_code)]`; uses standardized `section_header`, `list_row`, `card_frame`, `outline_button_sized`, and `outline_icon_button` components; enforces `MAX_SIP_ACCOUNTS = 10` and per-field character limits; zero background visualizer rendering in Settings.
 //! SAFETY_AND_RT: Pure immediate-mode UI rendering; dispatches typed `UiCommand` intents.
 
 use bmphone_core::{
     find_ringtone_preset, is_system_default_alias, truncate_with_dots, AccountId, AccountProfile,
-    AppStateSnapshot, AudioDeviceItem, CodecChoice, DtmfMode, LogLevel, MicTestPhase,
-    RedactedSecret, SipTransportKind, SrtpPolicy, UiCommand, MAX_ACCOUNT_LABEL_CHARS,
+    AppStateSnapshot, AudioDeviceItem, CodecChoice, ContactSortOrder, DtmfMode, LogLevel,
+    MicTestPhase, RedactedSecret, SipTransportKind, SrtpPolicy, UiCommand, MAX_ACCOUNT_LABEL_CHARS,
     MAX_DISPLAY_NAME_CHARS, MAX_HOST_DOMAIN_CHARS, MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS,
     MAX_SIP_USERNAME_CHARS, MAX_UI_SCALE, MIN_UI_SCALE, RINGTONE_PRESETS, UI_SCALE_STEPS_PCT,
 };
 use egui::{
-    Align, Align2, Context, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, RichText,
-    ScrollArea, Sense, Ui, Vec2,
+    Align, Align2, Context, CornerRadius, FontId, Frame, Layout, Margin, OpenUrl, Pos2, RichText,
+    ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use egui_phosphor::regular as ph;
 
 use crate::components::{
-    animated_collapsible, card_frame, compact_input_with, inline_pill_selector,
-    labeled_control_row, labeled_input_row, list_row_3line, outline_button_sized,
+    animated_collapsible, card_frame, compact_input_with, icon_badge, inline_pill_selector,
+    labeled_control_row, labeled_input_row, lerp_color, list_row_3line, outline_button_sized,
     outline_icon_button, outline_icon_button_enabled, outline_pill_button, outline_pill_sized,
-    section_header, segmented_tabs, solid_button, solid_button_sized_enabled, ToastKind,
-    COMPACT_INPUT_HEIGHT, FORM_LABEL_WIDTH,
+    section_header, segmented_tabs, solid_button, solid_button_sized_enabled, tint_surface,
+    ToastKind, COMPACT_INPUT_HEIGHT,
 };
 use crate::theme::{ControlSize, TOKENS};
 use crate::ui::{
@@ -42,6 +42,7 @@ impl BmphoneApp {
                 (SettingsSection::Accounts, "Accounts"),
                 (SettingsSection::General, "General"),
                 (SettingsSection::Logs, "Logs"),
+                (SettingsSection::About, "About"),
             ],
             &mut self.settings_section,
         );
@@ -61,6 +62,7 @@ impl BmphoneApp {
                 SettingsSection::Accounts => self.render_settings_accounts(ui, snap),
                 SettingsSection::General => self.render_settings_general(ui, snap),
                 SettingsSection::Logs => self.render_settings_logs(ui, ctx, snap),
+                SettingsSection::About => self.render_settings_about(ui, ctx),
             }
         });
     }
@@ -406,61 +408,24 @@ impl BmphoneApp {
         );
 
         render_editor_group_header(ui, &pal, "Server & Security", false);
-        labeled_input_row(
-            ui,
-            &pal,
-            "acc_domain",
-            "SIP Domain",
-            &mut self.account_draft.domain,
-            "e.g. pbx.company.com",
-            false,
-            false,
-            true,
-            MAX_HOST_DOMAIN_CHARS,
-        );
-
-        {
-            let total_w = ui.available_width();
-            let (_, row_rect) = ui.allocate_space(Vec2::new(total_w, COMPACT_INPUT_HEIGHT));
-            let label_w = FORM_LABEL_WIDTH.min((total_w * 0.38).max(68.0));
-            let mut lbl_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(Rect::from_min_size(
-                        row_rect.min,
-                        Vec2::new(label_w, COMPACT_INPUT_HEIGHT),
-                    ))
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            lbl_ui.add(
-                egui::Label::new(RichText::new("Registrar").size(13.5).color(pal.fg_muted))
-                    .truncate(),
-            );
-
-            let ctrl_rect = Rect::from_min_max(
-                Pos2::new(row_rect.left() + label_w + 8.0, row_rect.top()),
-                row_rect.max,
-            );
-            let mut ctrl_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(ctrl_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            ctrl_ui.spacing_mut().item_spacing.x = 8.0;
+        labeled_control_row(ui, &pal, "Registrar", true, |ui, ctrl_w| {
+            let gap = 8.0_f32;
+            ui.spacing_mut().item_spacing.x = gap;
             let port_w = 72.0;
-            let host_w = (ctrl_rect.width() - port_w - 8.0).max(76.0);
+            let host_w = (ctrl_w - port_w - gap).max(76.0);
             compact_input_with(
-                &mut ctrl_ui,
+                ui,
                 &pal,
                 "acc_reg_host",
                 &mut self.account_draft.registrar_host,
-                "Host (or domain)",
+                "e.g. 172.21.0.4 or pbx.local",
                 false,
                 true,
                 MAX_HOST_DOMAIN_CHARS,
                 host_w,
             );
             compact_input_with(
-                &mut ctrl_ui,
+                ui,
                 &pal,
                 "acc_reg_port",
                 &mut self.account_draft.registrar_port,
@@ -473,7 +438,25 @@ impl BmphoneApp {
             self.account_draft
                 .registrar_port
                 .retain(|c| c.is_ascii_digit());
-        }
+        });
+
+        let domain_hint = if self.account_draft.registrar_host.trim().is_empty() {
+            "Same as Registrar (optional)".to_string()
+        } else {
+            self.account_draft.registrar_host.trim().to_string()
+        };
+        labeled_input_row(
+            ui,
+            &pal,
+            "acc_domain",
+            "SIP Domain",
+            &mut self.account_draft.domain,
+            &domain_hint,
+            false,
+            false,
+            true,
+            MAX_HOST_DOMAIN_CHARS,
+        );
 
         let prev_tr = self.account_draft.transport;
         if inline_pill_selector(
@@ -608,11 +591,7 @@ impl BmphoneApp {
                     .editing_id
                     .clone()
                     .unwrap_or_else(|| AccountId(format!("acc-{}", now_ms())));
-                let reg_host = if self.account_draft.registrar_host.trim().is_empty() {
-                    self.account_draft.domain.trim().to_string()
-                } else {
-                    self.account_draft.registrar_host.trim().to_string()
-                };
+                let reg_host = self.account_draft.registrar_host.trim().to_string();
                 let port = self
                     .account_draft
                     .registrar_port
@@ -1002,6 +981,29 @@ impl BmphoneApp {
                     section_header(
                         ui,
                         &pal,
+                        "Contacts Directory",
+                        TOKENS.font_body,
+                        22.0,
+                        |_ui| {},
+                    );
+                    changed |= inline_pill_selector(
+                        ui,
+                        &pal,
+                        "contact_sort_order_toggle",
+                        "Sort Contacts",
+                        &[
+                            (ContactSortOrder::ByName, "Name (A–Z)"),
+                            (ContactSortOrder::ByExtension, "Extension"),
+                        ],
+                        &mut prefs.contact_sort_order,
+                    );
+                });
+
+                ui.add_space(TOKENS.section_gap);
+                card_frame(&pal).show(ui, |ui| {
+                    section_header(
+                        ui,
+                        &pal,
                         "Desktop Behavior & Scale",
                         TOKENS.font_body,
                         22.0,
@@ -1114,11 +1116,13 @@ impl BmphoneApp {
             });
         }
 
-        let log_bottom_reserve = if snap.last_black_box_call.is_some() {
-            246.0
+        let dump_reserve = if crate::IS_DEV_MODE { 132.0 } else { 0.0 };
+        let blackbox_reserve = if snap.last_black_box_call.is_some() {
+            42.0
         } else {
-            206.0
+            0.0
         };
+        let log_bottom_reserve = 74.0 + dump_reserve + blackbox_reserve;
         let log_scroll_h = (ui.available_height() - log_bottom_reserve - 28.0).max(120.0);
 
         ui.add_space(4.0);
@@ -1154,72 +1158,74 @@ impl BmphoneApp {
                 });
         });
 
-        ui.add_space(TOKENS.section_gap);
-        card_frame(&pal).show(ui, |ui| {
-            let mut auto_dump = snap.aec_dump.auto_record_calls;
-            let prev_auto = auto_dump;
-            inline_pill_selector(
-                ui,
-                &pal,
-                "aec_dump_auto_calls",
-                "AEC Call Dump",
-                &[(false, "Manual"), (true, "Auto")],
-                &mut auto_dump,
-            );
-            if auto_dump != prev_auto {
-                self.dispatch(UiCommand::SetAecDumpAuto { enabled: auto_dump });
-            }
-
-            ui.add_space(4.0);
-            if snap.aec_dump.is_recording {
-                let secs = snap.aec_dump.recorded_ms / 1_000;
-                let tenths = (snap.aec_dump.recorded_ms % 1_000) / 100;
-                if solid_button(
+        if crate::IS_DEV_MODE {
+            ui.add_space(TOKENS.section_gap);
+            card_frame(&pal).show(ui, |ui| {
+                let mut auto_dump = snap.aec_dump.auto_record_calls;
+                let prev_auto = auto_dump;
+                inline_pill_selector(
                     ui,
-                    &format!(
-                        "{}  Stop & Save 4-WAV Stack ({secs}.{tenths}s)",
-                        ph::STOP_CIRCLE
-                    ),
-                    pal.red_danger,
+                    &pal,
+                    "aec_dump_auto_calls",
+                    "AEC Call Dump",
+                    &[(false, "Manual"), (true, "Auto")],
+                    &mut auto_dump,
+                );
+                if auto_dump != prev_auto {
+                    self.dispatch(UiCommand::SetAecDumpAuto { enabled: auto_dump });
+                }
+
+                ui.add_space(4.0);
+                if snap.aec_dump.is_recording {
+                    let secs = snap.aec_dump.recorded_ms / 1_000;
+                    let tenths = (snap.aec_dump.recorded_ms % 1_000) / 100;
+                    if solid_button(
+                        ui,
+                        &format!(
+                            "{}  Stop & Save 4-WAV Stack ({secs}.{tenths}s)",
+                            ph::STOP_CIRCLE
+                        ),
+                        pal.red_danger,
+                        34.0,
+                    )
+                    .clicked()
+                    {
+                        self.dispatch(UiCommand::StopAecDump);
+                    }
+                } else if outline_pill_button(
+                    ui,
+                    &pal,
+                    &format!("{}  Start New 4-WAV AEC Dump", ph::RECORD),
+                    false,
                     34.0,
                 )
                 .clicked()
                 {
-                    self.dispatch(UiCommand::StopAecDump);
+                    self.dispatch(UiCommand::StartAecDump);
                 }
-            } else if outline_pill_button(
-                ui,
-                &pal,
-                &format!("{}  Start New 4-WAV AEC Dump", ph::RECORD),
-                false,
-                34.0,
-            )
-            .clicked()
-            {
-                self.dispatch(UiCommand::StartAecDump);
-            }
 
-            let status_note = if let Some(ref folder) = snap.aec_dump.last_saved_folder {
-                format!(
-                    "Saved {} · {}/{folder}",
-                    snap.aec_dump.saved_count, snap.aec_dump.base_dir_display
-                )
-            } else {
-                format!(
-                    "Output: {}/<date>_dump-NNN/ (4 WAV + meta.json)",
-                    snap.aec_dump.base_dir_display
-                )
-            };
-            ui.add(
-                egui::Label::new(
-                    RichText::new(status_note)
-                        .monospace()
-                        .size(11.0)
-                        .color(pal.fg_muted),
-                )
-                .truncate(),
-            );
-        });
+                let status_note = if let Some(ref folder) = snap.aec_dump.last_saved_folder {
+                    format!(
+                        "Saved {} · {}/{folder}",
+                        snap.aec_dump.saved_count, snap.aec_dump.base_dir_display
+                    )
+                } else {
+                    format!(
+                        "Output: {}/<date>_dump-NNN/ (4 WAV + meta.json)",
+                        snap.aec_dump.base_dir_display
+                    )
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(status_note)
+                            .monospace()
+                            .size(11.0)
+                            .color(pal.fg_muted),
+                    )
+                    .truncate(),
+                );
+            });
+        }
 
         if let Some((acc_id, call_id)) = snap.last_black_box_call.clone() {
             ui.add_space(TOKENS.section_gap);
@@ -1253,6 +1259,358 @@ impl BmphoneApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
+
+    fn render_settings_about(&mut self, ui: &mut Ui, ctx: &Context) {
+        let pal = self.palette;
+        let version_badge = concat!("v", env!("CARGO_PKG_VERSION"));
+
+        ScrollArea::vertical()
+            .id_salt("settings-about-scroll")
+            .show(ui, |ui| {
+                // Hero App Identity Card (GNOME / Libadwaita About style)
+                card_frame(&pal).show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(6.0);
+                        icon_badge(ui, &pal, ph::PHONE_CALL, pal.accent_yaru, 54.0, 26.0);
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("bmphone")
+                                .size(TOKENS.font_heading)
+                                .color(pal.fg_primary)
+                                .strong(),
+                        );
+                        ui.add_space(2.0);
+                        let badge_bg = tint_surface(
+                            pal.bg_card,
+                            pal.accent_yaru,
+                            if pal.is_dark { 0.22 } else { 0.12 },
+                        );
+                        let badge_border = tint_surface(pal.border, pal.accent_yaru, 0.55);
+                        Frame::new()
+                            .fill(badge_bg)
+                            .stroke(Stroke::new(1.0_f32, badge_border))
+                            .corner_radius(CornerRadius::same(99))
+                            .inner_margin(Margin::symmetric(10, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(version_badge)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(pal.accent_yaru)
+                                        .strong(),
+                                );
+                            });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Minimalist Linux Desktop SIP Softphone")
+                                .size(TOKENS.font_sub)
+                                .color(pal.fg_primary),
+                        );
+                        ui.label(
+                            RichText::new("Powered by bmsip · 100% Safe Rust · PipeWire / ALSA")
+                                .size(TOKENS.font_tiny)
+                                .color(pal.fg_muted),
+                        );
+                        ui.add_space(4.0);
+                    });
+                });
+
+                ui.add_space(TOKENS.section_gap);
+
+                // Author & Project Links Card
+                card_frame(&pal).show(ui, |ui| {
+                    section_header(
+                        ui,
+                        &pal,
+                        "Author & Project",
+                        TOKENS.font_body,
+                        22.0,
+                        |_ui| {},
+                    );
+                    ui.add_space(2.0);
+
+                    render_about_kv_row(
+                        ui,
+                        &pal,
+                        ph::USER_CIRCLE,
+                        "Author",
+                        "Sergei Z. (byMaker)",
+                        None,
+                        None,
+                    );
+                    ui.separator();
+
+                    let mut open_web = false;
+                    let mut copy_web = false;
+                    render_about_kv_row(
+                        ui,
+                        &pal,
+                        ph::GLOBE,
+                        "Website",
+                        "bymaker.com",
+                        Some("Open https://bymaker.com"),
+                        Some((&mut open_web, &mut copy_web)),
+                    );
+                    if open_web {
+                        ctx.open_url(OpenUrl::new_tab("https://bymaker.com"));
+                    } else if copy_web {
+                        ctx.copy_text("https://bymaker.com".to_string());
+                        self.push_toast(ToastKind::Success, "Copied website URL", None);
+                    }
+                    ui.separator();
+
+                    let mut open_gh = false;
+                    let mut copy_gh = false;
+                    render_about_kv_row(
+                        ui,
+                        &pal,
+                        ph::GITHUB_LOGO,
+                        "GitHub",
+                        "github.com/byMaker/bmphone",
+                        Some("Open https://github.com/byMaker/bmphone"),
+                        Some((&mut open_gh, &mut copy_gh)),
+                    );
+                    if open_gh {
+                        ctx.open_url(OpenUrl::new_tab("https://github.com/byMaker/bmphone"));
+                    } else if copy_gh {
+                        ctx.copy_text("https://github.com/byMaker/bmphone".to_string());
+                        self.push_toast(ToastKind::Success, "Copied GitHub repository URL", None);
+                    }
+                    ui.separator();
+
+                    let mut open_mail = false;
+                    let mut copy_mail = false;
+                    render_about_kv_row(
+                        ui,
+                        &pal,
+                        ph::ENVELOPE_SIMPLE,
+                        "Contact",
+                        "git@bymaker.com",
+                        Some("Send email to git@bymaker.com"),
+                        Some((&mut open_mail, &mut copy_mail)),
+                    );
+                    if open_mail {
+                        ctx.open_url(OpenUrl::new_tab("mailto:git@bymaker.com"));
+                    } else if copy_mail {
+                        ctx.copy_text("git@bymaker.com".to_string());
+                        self.push_toast(ToastKind::Success, "Copied git@bymaker.com", None);
+                    }
+                });
+
+                ui.add_space(TOKENS.section_gap);
+
+                // License & Commercial Terms Card
+                card_frame(&pal).show(ui, |ui| {
+                    section_header(ui, &pal, "License", TOKENS.font_body, 24.0, |ui| {
+                        let lic_bg = tint_surface(
+                            pal.bg_card,
+                            pal.green_online,
+                            if pal.is_dark { 0.20 } else { 0.12 },
+                        );
+                        let lic_border = tint_surface(pal.border, pal.green_online, 0.50);
+                        Frame::new()
+                            .fill(lic_bg)
+                            .stroke(Stroke::new(1.0_f32, lic_border))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("AGPL-3.0-only")
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(pal.green_online)
+                                        .strong(),
+                                );
+                            });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Copyright © 2026 Sergei Z. (byMaker)")
+                            .size(TOKENS.font_sub)
+                            .color(pal.fg_primary)
+                            .strong(),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(
+                            "This program is free software distributed under the GNU Affero General Public License v3.0 (AGPL-3.0-only), without any warranty.",
+                        )
+                        .size(12.0)
+                        .color(pal.fg_muted),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Commercial Licensing: Dual-licensing for closed-source or proprietary integrations is available from the copyright holder at git@bymaker.com.",
+                        )
+                        .size(12.0)
+                        .color(pal.fg_muted),
+                    );
+                });
+
+                ui.add_space(TOKENS.section_gap);
+
+                // Third-Party Open-Source Notices Card
+                card_frame(&pal).show(ui, |ui| {
+                    let toggle_lbl = if self.about_notices_open {
+                        format!("{} Hide", ph::CARET_UP)
+                    } else {
+                        format!("{} Show", ph::CARET_DOWN)
+                    };
+                    let mut toggle_notices = false;
+                    section_header(
+                        ui,
+                        &pal,
+                        "Third-Party Credits",
+                        TOKENS.font_body,
+                        28.0,
+                        |ui| {
+                            if outline_button_sized(
+                                ui,
+                                &pal,
+                                &toggle_lbl,
+                                self.about_notices_open,
+                                74.0,
+                                ControlSize::Sm,
+                            )
+                            .clicked()
+                            {
+                                toggle_notices = true;
+                            }
+                        },
+                    );
+                    if toggle_notices {
+                        self.about_notices_open = !self.about_notices_open;
+                    }
+
+                    animated_collapsible(
+                        ui,
+                        "about_third_party_notices",
+                        self.about_notices_open,
+                        |ui| {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            for (crate_name, license_tag, desc) in [
+                                (
+                                    "bmsip",
+                                    "AGPL-3.0-only",
+                                    "byMaker Sans-I/O SIP, SDP, RTP/SRTP & audio core",
+                                ),
+                                (
+                                    "sonora",
+                                    "BSD-3-Clause",
+                                    "Pure-Rust WebRTC AudioProcessing AEC3",
+                                ),
+                                (
+                                    "aec3",
+                                    "MIT OR BSD-3-Clause",
+                                    "Pure-Rust WebRTC AEC3 pipeline port",
+                                ),
+                                (
+                                    "opus-pure",
+                                    "MIT OR Apache-2.0",
+                                    "Pure-Rust RFC 6716 Opus audio codec",
+                                ),
+                                (
+                                    "cpal & rtrb",
+                                    "Apache-2.0 / MIT",
+                                    "Cross-platform audio I/O & lock-free SPSC rings",
+                                ),
+                                (
+                                    "egui & eframe",
+                                    "MIT OR Apache-2.0",
+                                    "Immediate-mode Linux Wayland/X11 GUI",
+                                ),
+                                ("egui-phosphor", "MIT", "Phosphor icon set"),
+                                (
+                                    "rustls & keyring",
+                                    "Apache-2.0 / ISC / MIT",
+                                    "TLS 1.2/1.3 & OS Secret Service credentials",
+                                ),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(crate_name)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(pal.fg_primary)
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("({license_tag})"))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(pal.accent_yaru),
+                                    );
+                                });
+                                ui.label(RichText::new(desc).size(11.5).color(pal.fg_muted));
+                                ui.add_space(3.0);
+                            }
+                        },
+                    );
+                });
+            });
+    }
+}
+
+fn render_about_kv_row(
+    ui: &mut Ui,
+    pal: &crate::theme::GnomeYaruPalette,
+    icon: &str,
+    label: &str,
+    value: &str,
+    open_tip: Option<&str>,
+    actions: Option<(&mut bool, &mut bool)>,
+) {
+    let reserve_w = if actions.is_some() { 66.0 } else { 4.0 };
+    ui.horizontal(|ui| {
+        let left_w = (ui.available_width() - reserve_w).max(120.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(left_w, 34.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                ui.label(RichText::new(icon).size(15.0).color(pal.fg_muted));
+                ui.allocate_ui_with_layout(
+                    Vec2::new(64.0, 32.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(label).size(12.5).color(pal.fg_muted))
+                                .truncate(),
+                        );
+                    },
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(value)
+                            .size(12.5)
+                            .color(pal.fg_primary)
+                            .strong(),
+                    )
+                    .truncate(),
+                );
+            },
+        );
+        if let Some((open_clicked, copy_clicked)) = actions {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if outline_icon_button(ui, pal, ph::COPY, 28.0, false, false)
+                    .on_hover_text("Copy to clipboard")
+                    .clicked()
+                {
+                    *copy_clicked = true;
+                }
+                if outline_icon_button(ui, pal, ph::ARROW_SQUARE_OUT, 28.0, false, false)
+                    .on_hover_text(open_tip.unwrap_or("Open"))
+                    .clicked()
+                {
+                    *open_clicked = true;
+                }
+            });
+        }
+    });
 }
 
 fn render_editor_group_header(
@@ -1298,7 +1656,8 @@ fn gain_pct_to_db(pct: i32) -> f32 {
     }
 }
 
-/// Full-width gain slider (`0%..=200%`, `100%` = `0 dB` unity) without numeric input box.
+/// Full-width gain slider (`0%..=200%`, `100%` = `0 dB` unity) with a `100%` center detent tick mark
+/// and magnetic snap around `100%` (plus double-click reset to `100%`).
 fn render_percentage_gain_slider(
     ui: &mut Ui,
     pal: &crate::theme::GnomeYaruPalette,
@@ -1306,6 +1665,8 @@ fn render_percentage_gain_slider(
     label: &str,
     gain_db: &mut f32,
 ) -> bool {
+    use egui::emath::GuiRounding as _;
+
     let row_h = 26.0;
     let total_w = ui.available_width();
     let label_w = 92.0_f32.min((total_w * 0.34).max(68.0));
@@ -1328,17 +1689,88 @@ fn render_percentage_gain_slider(
                 pal.fg_muted,
             );
 
-            ui.spacing_mut().slider_width = slider_w;
-            ui.spacing_mut().interact_size.y = row_h;
-            ui.add(egui::Slider::new(&mut pct, 0..=200).show_value(false));
+            let (raw_track_rect, resp) =
+                ui.allocate_exact_size(Vec2::new(slider_w, row_h), Sense::click_and_drag());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let ppp = ui.painter().pixels_per_point();
+            let track_rect = raw_track_rect.round_to_pixels(ppp);
+
+            let handle_r = 9.0_f32;
+            let rail_left = track_rect.left() + handle_r;
+            let rail_right = (track_rect.right() - handle_r).max(rail_left + 20.0);
+            let rail_w = rail_right - rail_left;
+            let cy = track_rect.center().y;
+
+            if resp.double_clicked() {
+                pct = 100;
+            } else if resp.dragged() || resp.clicked() {
+                if let Some(ptr) = resp.interact_pointer_pos() {
+                    let raw_pct = (((ptr.x - rail_left) / rail_w).clamp(0.0, 1.0)) * 200.0;
+                    // Magnetic sticky snap zone (`±5%`) around 100% unity gain
+                    pct = if (raw_pct - 100.0).abs() <= 5.0 {
+                        100
+                    } else {
+                        raw_pct.round().clamp(0.0, 200.0) as i32
+                    };
+                }
+            }
+
+            let painter = ui.painter();
+            let mid_x = (rail_left + rail_w * 0.5).round_to_pixels(ppp);
+
+            // 1. Center 100% detent tick mark (painted behind rail & knob so tips peek cleanly above/below)
+            let tick_col = if pct == 100 {
+                pal.accent_yaru.gamma_multiply(0.85)
+            } else {
+                pal.fg_muted.gamma_multiply(0.65)
+            };
+            painter.line_segment(
+                [Pos2::new(mid_x, cy - 11.5), Pos2::new(mid_x, cy + 11.5)],
+                Stroke::new(1.5_f32, tick_col),
+            );
+
+            // 2. Horizontal rounded slider rail
+            let rail_rect = egui::Rect::from_min_max(
+                Pos2::new(rail_left - 3.0, cy - 3.0),
+                Pos2::new(rail_right + 3.0, cy + 3.0),
+            );
+            painter.rect_filled(rail_rect, CornerRadius::same(3), pal.bg_subtle);
+
+            // 3. Circular handle
+            let knob_x = rail_left + ((pct as f32) / 200.0) * rail_w;
+            let knob_center = Pos2::new(knob_x, cy);
+            let is_down = resp.is_pointer_button_down_on();
+            let is_hovered = resp.hovered();
+            let knob_fill = if is_down {
+                tint_surface(
+                    pal.bg_card,
+                    pal.accent_yaru,
+                    if pal.is_dark { 0.24 } else { 0.12 },
+                )
+            } else if is_hovered {
+                pal.bg_card
+            } else {
+                pal.bg_subtle
+            };
+            let knob_stroke = if is_down || is_hovered {
+                Stroke::new(1.5_f32, pal.accent_yaru)
+            } else {
+                Stroke::new(1.0_f32, lerp_color(pal.border, pal.fg_primary, 0.65))
+            };
+            painter.circle(knob_center, handle_r, knob_fill, knob_stroke);
 
             let (pct_rect, _) = ui.allocate_exact_size(Vec2::new(pct_w, row_h), Sense::hover());
+            let pct_col = if pct == 100 {
+                pal.fg_primary
+            } else {
+                lerp_color(pal.fg_primary, pal.accent_yaru, 0.35)
+            };
             ui.painter().text(
                 Pos2::new(pct_rect.right(), pct_rect.center().y),
                 Align2::RIGHT_CENTER,
                 format!("{pct}%"),
                 FontId::proportional(TOKENS.font_sub),
-                pal.fg_primary,
+                pct_col,
             );
         });
     });

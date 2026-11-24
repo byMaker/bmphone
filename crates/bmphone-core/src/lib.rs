@@ -26,13 +26,13 @@ pub use bmphone_platform::{
     TrayState,
 };
 pub use bmphone_storage::{
-    clamp_chars_in_place, truncate_with_dots, AccountId, AccountProfile, AppPreferences,
-    AudioPreferences, CallDirectionRecord, CallHistoryEntry, CallOutcomeRecord, CodecChoice,
-    ContactEntry, ContactId, DtmfMode, EchoCancellerBackend, RecentsFilter, SipTransportKind,
-    SrtpPolicy, StorageError, StorageManager, VisualizerConfig, VisualizerStyle,
-    MAX_ACCOUNT_LABEL_CHARS, MAX_DISPLAY_NAME_CHARS, MAX_HOST_DOMAIN_CHARS, MAX_RECENTS_ENTRIES,
-    MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS, MAX_SIP_TARGET_CHARS, MAX_SIP_USERNAME_CHARS,
-    MAX_UI_SCALE, MIN_UI_SCALE, UI_SCALE_STEPS_PCT,
+    clamp_chars_in_place, sort_contacts, truncate_with_dots, AccountId, AccountProfile,
+    AppPreferences, AudioPreferences, CallDirectionRecord, CallHistoryEntry, CallOutcomeRecord,
+    CodecChoice, ContactEntry, ContactId, ContactSortOrder, DtmfMode, EchoCancellerBackend,
+    RecentsFilter, SipTransportKind, SrtpPolicy, StorageError, StorageManager, VisualizerConfig,
+    VisualizerStyle, MAX_ACCOUNT_LABEL_CHARS, MAX_CONTACT_GROUP_CHARS, MAX_DISPLAY_NAME_CHARS,
+    MAX_HOST_DOMAIN_CHARS, MAX_RECENTS_ENTRIES, MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS,
+    MAX_SIP_TARGET_CHARS, MAX_SIP_USERNAME_CHARS, MAX_UI_SCALE, MIN_UI_SCALE, UI_SCALE_STEPS_PCT,
 };
 pub use controller::{ControllerDeps, PhoneController};
 pub use error::CoreError;

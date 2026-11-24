@@ -9,8 +9,8 @@ use crate::atomic::{
 };
 use crate::error::StorageError;
 use crate::models::{
-    AccountId, AccountProfile, AppPreferences, CallHistoryEntry, ContactEntry, ContactId,
-    RecentsFilter, MAX_SIP_ACCOUNTS,
+    sort_contacts, AccountId, AccountProfile, AppPreferences, CallHistoryEntry, ContactEntry,
+    ContactId, ContactSortOrder, RecentsFilter, MAX_SIP_ACCOUNTS,
 };
 
 /// Maximum number of call history items retained in `recents.json` (oldest items beyond `10 000` wrap off the tail).
@@ -136,12 +136,7 @@ impl StorageManager {
         for contact in &mut contacts {
             contact.clamp_field_lengths();
         }
-        contacts.sort_by(|a, b| {
-            a.display_name
-                .to_ascii_lowercase()
-                .cmp(&b.display_name.to_ascii_lowercase())
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        sort_contacts(&mut contacts, ContactSortOrder::ByName);
         Ok(contacts)
     }
 
@@ -164,12 +159,7 @@ impl StorageManager {
         } else {
             contacts.push(entry);
         }
-        contacts.sort_by(|a, b| {
-            a.display_name
-                .to_ascii_lowercase()
-                .cmp(&b.display_name.to_ascii_lowercase())
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        sort_contacts(&mut contacts, ContactSortOrder::ByName);
         self.save_contacts(&contacts)?;
         Ok(contacts)
     }
@@ -181,17 +171,21 @@ impl StorageManager {
         Ok(contacts)
     }
 
-    /// Case-insensitive search across contact display names and SIP URIs/numbers.
+    /// Case-insensitive global search across contact display names, SIP URIs/numbers, and group names,
+    /// preserving the input slice's ordering.
     pub fn search_contacts(contacts: &[ContactEntry], query: &str) -> Vec<ContactEntry> {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim().to_lowercase();
         if q.is_empty() {
             return contacts.to_vec();
         }
         contacts
             .iter()
             .filter(|c| {
-                c.display_name.to_ascii_lowercase().contains(&q)
-                    || c.target.to_ascii_lowercase().contains(&q)
+                c.display_name.to_lowercase().contains(&q)
+                    || c.target.to_lowercase().contains(&q)
+                    || c.group
+                        .as_deref()
+                        .is_some_and(|g| g.to_lowercase().contains(&q))
             })
             .cloned()
             .collect()
@@ -303,6 +297,18 @@ mod tests {
         acc.transport = SipTransportKind::Tls;
         acc.registrar_port = 5061;
         assert!(acc.validate().is_ok());
+
+        // Empty SIP Domain is valid and virtually falls back to mandatory Registrar host.
+        acc.domain.clear();
+        acc.registrar_host = "172.21.0.4".to_string();
+        assert!(acc.validate().is_ok());
+        assert_eq!(acc.effective_domain(), "172.21.0.4");
+        assert_eq!(acc.aor_display(), "1001@172.21.0.4");
+
+        // Registrar host itself is mandatory even when SIP Domain is set.
+        acc.domain = "pbx.company".to_string();
+        acc.registrar_host.clear();
+        assert!(acc.validate().is_err());
     }
 
     #[test]
@@ -539,6 +545,61 @@ mod tests {
             store.upsert_account(replacement).unwrap().len(),
             MAX_SIP_ACCOUNTS
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn contact_groups_and_sort_order_by_name_and_extension_work() {
+        use crate::models::{sort_contacts, ContactSortOrder, MAX_CONTACT_GROUP_CHARS};
+
+        let root = unique_temp_dir("contact-groups-sort");
+        let store = StorageManager::single_root(&root);
+
+        let overlong_group = "G".repeat(MAX_CONTACT_GROUP_CHARS + 12);
+        let entries = [
+            ("Zoe", "sip:100@pbx.local", Some("Support")),
+            ("Alice", "1004", Some("Sales")),
+            ("Bob", "35", Some("Sales")),
+            ("Charlie", "36@pbx.local", None),
+            ("Dave", "sip:alice@pbx.local", Some(overlong_group.as_str())),
+        ];
+
+        let mut loaded = Vec::new();
+        for (idx, (name, target, grp)) in entries.iter().enumerate() {
+            loaded = store
+                .upsert_contact(ContactEntry {
+                    id: ContactId::new(format!("cg-{idx}")).unwrap(),
+                    display_name: (*name).to_string(),
+                    target: (*target).to_string(),
+                    group: grp.map(str::to_owned),
+                    preferred_account: None,
+                    notes: None,
+                    created_at_epoch_ms: 1_795_000_000_000 + idx as u64,
+                })
+                .unwrap();
+        }
+
+        // Group length is clamped to MAX_CONTACT_GROUP_CHARS (50).
+        let dave = loaded.iter().find(|c| c.display_name == "Dave").unwrap();
+        assert_eq!(
+            dave.group.as_deref().map(|g| g.chars().count()),
+            Some(MAX_CONTACT_GROUP_CHARS)
+        );
+
+        // Global search matches group name as well as display name / target.
+        assert_eq!(StorageManager::search_contacts(&loaded, "sales").len(), 2);
+        assert_eq!(StorageManager::search_contacts(&loaded, "support").len(), 1);
+
+        // Sort by Name (A-Z): Alice, Bob, Charlie, Dave, Zoe.
+        sort_contacts(&mut loaded, ContactSortOrder::ByName);
+        let by_name: Vec<&str> = loaded.iter().map(|c| c.display_name.as_str()).collect();
+        assert_eq!(by_name, vec!["Alice", "Bob", "Charlie", "Dave", "Zoe"]);
+
+        // Sort by Extension (numeric ascending before alphanumeric): 35, 36, 100, 1004, alice.
+        sort_contacts(&mut loaded, ContactSortOrder::ByExtension);
+        let by_ext: Vec<&str> = loaded.iter().map(|c| c.display_name.as_str()).collect();
+        assert_eq!(by_ext, vec!["Bob", "Charlie", "Zoe", "Alice", "Dave"]);
 
         let _ = std::fs::remove_dir_all(&root);
     }

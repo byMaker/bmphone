@@ -8,9 +8,10 @@ pub mod icons;
 pub mod inputs;
 
 pub use buttons::{
-    circle_icon_button, dropdown_account_row, outline_button_sized, outline_icon_button,
-    outline_icon_button_enabled, outline_pill_button, outline_pill_sized, solid_button,
-    solid_button_enabled, solid_button_sized, solid_button_sized_enabled, status_dropdown_pill,
+    circle_icon_button, dropdown_account_row, lerp_color, outline_button_sized,
+    outline_icon_button, outline_icon_button_enabled, outline_pill_button, outline_pill_sized,
+    solid_button, solid_button_enabled, solid_button_sized, solid_button_sized_enabled,
+    status_dropdown_pill, tint_surface,
 };
 pub use containers::{
     animated_collapsible, card_frame, confirm_modal, empty_state_card, floating_toast_overlay,
@@ -22,5 +23,5 @@ pub use icons::{
 pub use inputs::{
     bottom_nav_bar, compact_input_with, inline_pill_selector, labeled_control_row,
     labeled_input_row, segmented_tabs, styled_input_clearable, styled_input_clearable_max,
-    COMPACT_INPUT_HEIGHT, FORM_LABEL_WIDTH,
+    COMPACT_INPUT_HEIGHT,
 };

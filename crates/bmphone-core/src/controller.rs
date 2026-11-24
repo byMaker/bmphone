@@ -17,9 +17,9 @@ use bmphone_platform::{
     NotificationBackend, TrayAction, TrayBackend, TrayState,
 };
 use bmphone_storage::{
-    AccountId, AccountProfile, AppPreferences, CallDirectionRecord, CallHistoryEntry,
-    CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, DtmfMode, SipTransportKind,
-    SrtpPolicy, StorageManager, MAX_SIP_ACCOUNTS,
+    sort_contacts, AccountId, AccountProfile, AppPreferences, CallDirectionRecord,
+    CallHistoryEntry, CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, DtmfMode,
+    SipTransportKind, SrtpPolicy, StorageManager, MAX_SIP_ACCOUNTS,
 };
 use bmsip_core::dialog::{RegistrationState, UaConfig};
 use bmsip_core::sdp::{RtpCodec, SrtpMode};
@@ -114,16 +114,18 @@ impl PhoneController {
     /// Loads persisted state and starts `SipEngine` instances for all enabled accounts.
     pub fn boot(deps: ControllerDeps) -> Result<Self, CoreError> {
         let accounts = deps.storage.load_accounts()?;
-        let contacts = deps.storage.load_contacts()?;
+        let mut contacts = deps.storage.load_contacts()?;
         let recents: Arc<[CallHistoryEntry]> = deps.storage.load_recents()?.into();
         let mut preferences = deps.storage.load_preferences()?;
+        sort_contacts(&mut contacts, preferences.contact_sort_order);
 
-        if preferences.default_outbound_account.is_none() {
-            preferences.default_outbound_account = accounts
-                .iter()
-                .find(|a| a.enabled)
-                .or_else(|| accounts.first())
-                .map(|a| a.id.clone());
+        let default_is_enabled = preferences
+            .default_outbound_account
+            .as_ref()
+            .is_some_and(|id| accounts.iter().any(|a| &a.id == id && a.enabled));
+        if !default_is_enabled {
+            preferences.default_outbound_account =
+                accounts.iter().find(|a| a.enabled).map(|a| a.id.clone());
         }
 
         let mut controller = Self {
@@ -298,8 +300,17 @@ impl PhoneController {
                         .set_sip_password(profile.id.as_str(), &secret)?;
                 }
                 self.accounts = self.storage.upsert_account(profile.clone())?;
-                if self.preferences.default_outbound_account.is_none() && profile.enabled {
-                    self.preferences.default_outbound_account = Some(profile.id.clone());
+                let default_valid = self
+                    .preferences
+                    .default_outbound_account
+                    .as_ref()
+                    .is_some_and(|id| self.accounts.iter().any(|a| &a.id == id && a.enabled));
+                if !default_valid {
+                    self.preferences.default_outbound_account = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.enabled)
+                        .map(|a| a.id.clone());
                     self.storage.save_preferences(&self.preferences)?;
                 }
                 self.stop_account_engine(&profile.id);
@@ -325,6 +336,19 @@ impl PhoneController {
                 let profile =
                     updated.ok_or_else(|| CoreError::AccountNotFound(account_id.0.clone()))?;
                 self.storage.save_accounts(&self.accounts)?;
+                let default_valid = self
+                    .preferences
+                    .default_outbound_account
+                    .as_ref()
+                    .is_some_and(|id| self.accounts.iter().any(|a| &a.id == id && a.enabled));
+                if !default_valid {
+                    self.preferences.default_outbound_account = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.enabled)
+                        .map(|a| a.id.clone());
+                    self.storage.save_preferences(&self.preferences)?;
+                }
                 if enabled {
                     self.stop_account_engine(&account_id);
                     self.start_account_engine(&profile);
@@ -366,10 +390,12 @@ impl PhoneController {
             }
             UiCommand::UpsertContact { contact } => {
                 self.contacts = self.storage.upsert_contact(contact)?;
+                sort_contacts(&mut self.contacts, self.preferences.contact_sort_order);
                 Ok(None)
             }
             UiCommand::DeleteContact { contact_id } => {
                 self.contacts = self.storage.delete_contact(&contact_id)?;
+                sort_contacts(&mut self.contacts, self.preferences.contact_sort_order);
                 Ok(None)
             }
             UiCommand::SaveRecentToContacts {
@@ -387,6 +413,7 @@ impl PhoneController {
                 let contact_id = ContactId::new(format!("contact-{}", self.next_unique_token()))?;
                 let draft = recent.to_contact_draft(contact_id, display_name, now_epoch_ms());
                 self.contacts = self.storage.upsert_contact(draft)?;
+                sort_contacts(&mut self.contacts, self.preferences.contact_sort_order);
                 Ok(None)
             }
             UiCommand::ClearRecents => {
@@ -401,7 +428,14 @@ impl PhoneController {
                     ));
                 }
                 let chosen_id = account_id
-                    .or_else(|| self.preferences.default_outbound_account.clone())
+                    .filter(|id| self.accounts.iter().any(|a| &a.id == id && a.enabled))
+                    .or_else(|| {
+                        self.preferences
+                            .default_outbound_account
+                            .as_ref()
+                            .filter(|id| self.accounts.iter().any(|a| &a.id == *id && a.enabled))
+                            .cloned()
+                    })
                     .or_else(|| {
                         self.accounts
                             .iter()
@@ -781,6 +815,7 @@ impl PhoneController {
             }
             UiCommand::UpdatePreferences { preferences } => {
                 self.preferences = preferences;
+                sort_contacts(&mut self.contacts, self.preferences.contact_sort_order);
                 self.storage.save_preferences(&self.preferences)?;
                 self.sync_audio_preferences();
                 self.sync_tray_state();
@@ -1031,6 +1066,12 @@ impl PhoneController {
                     .focused_call
                     .as_ref()
                     .is_some_and(|(acc, cid)| acc == &c.account_id && cid == &c.call_id);
+                let (signaling_transport, configured_srtp) = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == c.account_id)
+                    .map(|a| (a.transport, a.srtp_policy))
+                    .unwrap_or((SipTransportKind::Udp, SrtpPolicy::Disabled));
                 ActiveCallLine {
                     account_id: c.account_id.clone(),
                     account_label: c.account_label.clone(),
@@ -1042,6 +1083,8 @@ impl PhoneController {
                     started_at_epoch_ms: c.started_at_epoch_ms,
                     connected_at_epoch_ms: c.connected_at_epoch_ms,
                     negotiated_codec: c.negotiated_codec.clone(),
+                    signaling_transport,
+                    configured_srtp,
                     srtp_active: c.srtp_active,
                     has_audio_focus,
                     dtmf_history: format_dtmf_history(&c.tx_dtmf, &c.rx_dtmf),
@@ -1174,7 +1217,8 @@ impl PhoneController {
             }
         };
 
-        let registrar_uri = SipUri::new(profile.domain.clone()).with_port(profile.registrar_port);
+        let effective_domain = profile.effective_domain().to_string();
+        let registrar_uri = SipUri::new(effective_domain.clone()).with_port(profile.registrar_port);
 
         let sip_transport = match profile.transport {
             SipTransportKind::Udp => SipTransport::Udp,
@@ -1185,12 +1229,17 @@ impl PhoneController {
         let mut ua_config = UaConfig::new(
             profile.username.clone(),
             password,
-            profile.domain.clone(),
+            effective_domain,
             registrar_uri,
             self.bind_ip.to_string(),
             0,
         )
-        .with_transport(sip_transport);
+        .with_transport(sip_transport)
+        .with_user_agent(format!(
+            "bmphone/{} (bmsip/{})",
+            env!("CARGO_PKG_VERSION"),
+            bmsip_core::core_version()
+        ));
         ua_config.display_name = profile.display_name.clone();
         ua_config.expires_secs = profile.expires_secs;
         ua_config.srtp_mode = match profile.srtp_policy {
@@ -1901,7 +1950,8 @@ impl PhoneController {
             .preferences
             .default_outbound_account
             .as_ref()
-            .and_then(|id| self.accounts.iter().find(|a| &a.id == id))
+            .and_then(|id| self.accounts.iter().find(|a| &a.id == id && a.enabled))
+            .or_else(|| self.accounts.iter().find(|a| a.enabled))
             .map(|a| format!("{} ({})", a.label, a.username))
             .unwrap_or_else(|| "No Active Line".to_string());
 

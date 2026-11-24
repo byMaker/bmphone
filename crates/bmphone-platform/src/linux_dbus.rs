@@ -399,6 +399,10 @@ impl LinuxNotificationBackend {
                                     "desktop-entry".to_string(),
                                     Variant(Box::new("bmphone".to_string()) as Box<dyn RefArg>),
                                 );
+                                hints.insert(
+                                    "suppress-sound".to_string(),
+                                    Variant(Box::new(true) as Box<dyn RefArg>),
+                                );
                                 let summary = format!("Incoming Call · {}", call.caller_display);
                                 let body =
                                     format!("{}\nLine: {}", call.caller_uri, call.account_label);
@@ -475,6 +479,10 @@ impl LinuxNotificationBackend {
                                 hints.insert(
                                     "desktop-entry".to_string(),
                                     Variant(Box::new("bmphone".to_string()) as Box<dyn RefArg>),
+                                );
+                                hints.insert(
+                                    "suppress-sound".to_string(),
+                                    Variant(Box::new(true) as Box<dyn RefArg>),
                                 );
                                 let summary = format!("Missed Call · {caller}");
                                 let body = format!("Line: {account_label}");

@@ -11,9 +11,21 @@
         <load module="mod_dptools"/>
         <load module="mod_dialplan_xml"/>
         <load module="mod_sofia"/>
+        <load module="mod_event_socket"/>
+        <load module="mod_sndfile"/>
+        <load module="mod_tone_stream"/>
         <load module="mod_opus"/>
         <load module="mod_spandsp"/>
       </modules>
+    </configuration>
+
+    <configuration name="event_socket.conf" description="Socket Client">
+      <settings>
+        <param name="nat-map" value="false"/>
+        <param name="listen-ip" value="127.0.0.1"/>
+        <param name="listen-port" value="8021"/>
+        <param name="password" value="ClueCon"/>
+      </settings>
     </configuration>
 
     <configuration name="console.conf" description="Console Logger">

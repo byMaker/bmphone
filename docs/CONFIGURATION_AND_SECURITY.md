@@ -5,10 +5,10 @@
 `bmphone-platform::AppPaths` resolves standard Linux XDG user directories (`com.bymaker.bmphone`):
 
 - **Configuration (`~/.config/bmphone/`):**
-  - `accounts.json` — Secret-free multi-account SIP profiles (`AccountProfile`, capped at `MAX_SIP_ACCOUNTS = 10`) including per-account `preferred_codecs` order (`Opus`, `G.722`, `PCMU`, `PCMA`), `dtmf_mode` (`rfc4733`, `sip_info`, `dual`), TLS options (`tls_server_name`, `tls_accept_invalid_certs`), and SRTP policy.
-  - `preferences.json` — Default outbound line, close-to-background policy, DND flag, persisted `ui_scale` (`0.90..=1.80` in `10%` steps), audio/ringtone devices, `mic_gain_db` / `speaker_gain_db`, echo cancellation toggle (`aec3_enabled`) + selected engine (`aec_backend`: `built_in` | `sonora` | `webrtc_aec3`), and `Voice Visualizer` (`Spectrum Bars` `enabled` toggle).
+  - `accounts.json` — Secret-free multi-account SIP profiles (`AccountProfile`, capped at `MAX_SIP_ACCOUNTS = 10`) including optional `domain` (falling back automatically to `registrar_host` via `effective_domain()`), per-account `preferred_codecs` order (`Opus`, `G.722`, `PCMU`, `PCMA`), `dtmf_mode` (`rfc4733`, `sip_info`, `dual`), TLS options (`tls_server_name`, `tls_accept_invalid_certs`), and SRTP policy.
+  - `preferences.json` — Default outbound line, close-to-background policy, DND flag, persisted `ui_scale` (`0.90..=1.80` in `10%` steps), global `contact_sort_order` (`by_name` | `by_extension`), audio/ringtone devices, `mic_gain_db` / `speaker_gain_db`, echo cancellation toggle (`aec3_enabled`) + selected engine (`aec_backend`: `built_in` | `sonora` | `webrtc_aec3`), and `Voice Visualizer` (`Spectrum Bars` `enabled` toggle).
 - **Application Data (`~/.local/share/bmphone/`):**
-  - `contacts.json` — Directory entries (`ContactEntry`) with optional per-contact preferred outbound account.
+  - `contacts.json` — Directory entries (`ContactEntry`) with optional contact `group` (`<= 50` chars) and optional per-contact preferred outbound account.
   - `recents.json` — Bounded FIFO `History` call log (`MAX_RECENTS_ENTRIES = 10_000`, compact atomic JSON) storing caller identity, SIP line (`account_id` + `account_label`), direction, outcome/duration, human-readable SIP termination reason (`end_reason`), codec/SRTP metadata, and epoch millisecond timestamp rendered in local system timezone (`/etc/localtime` RFC 8536 TZif).
   - `diagnostics/call-<epoch_ms>-<call_id>.json` — Exported `bmsip` Flight Recorder Black-Box call snapshots.
 
@@ -33,6 +33,7 @@ SIP passwords and private keys are **never** written to `accounts.json`, CLI arg
 - `SrtpPolicy::SdesRequired` **requires** `SipTransportKind::Tls` (`sips:` / port `5061` by default) so SDES `a=crypto:` master keys are never transmitted in cleartext over untrusted networks.
 - `allow_lab_cleartext_sdes` defaults to `false` and exists strictly for isolated container/lab interoperability tests.
 - When `Transport == TLS`, `Settings -> Accounts` allows configuring an optional TLS SNI hostname (`tls_server_name`) and self-signed lab certificate acceptance (`tls_accept_invalid_certs`).
+- During active and incoming calls, `bmphone-app` displays live signaling (`TLS` vs unencrypted `UDP`/`TCP`) and media (`SRTP` vs unencrypted `RTP`) security badges alongside an explicit warning banner whenever an account configured for `SRTP` (`Opt`) is downgraded by the remote peer to plain `RTP` or exchanges SDES keys over cleartext SIP.
 
 ---
 
