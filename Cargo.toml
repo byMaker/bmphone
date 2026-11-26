@@ -9,14 +9,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.7"
+version = "0.6.8"
 edition = "2021"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
-bmsip-core = { git = "https://github.com/byMaker/bmsip.git", rev = "c6ad6e838c14407ec21866a40b1d46698c07dc42" }
-bmsip-media = { git = "https://github.com/byMaker/bmsip.git", rev = "c6ad6e838c14407ec21866a40b1d46698c07dc42" }
-bmsip-engine = { git = "https://github.com/byMaker/bmsip.git", rev = "c6ad6e838c14407ec21866a40b1d46698c07dc42" }
+bmsip-core = { git = "https://github.com/byMaker/bmsip.git", rev = "31106ca552583a2fed741f4ec10372930916d414" }
+bmsip-media = { git = "https://github.com/byMaker/bmsip.git", rev = "31106ca552583a2fed741f4ec10372930916d414" }
+bmsip-engine = { git = "https://github.com/byMaker/bmsip.git", rev = "31106ca552583a2fed741f4ec10372930916d414" }
 
 bmphone-storage = { path = "crates/bmphone-storage" }
 bmphone-platform = { path = "crates/bmphone-platform" }

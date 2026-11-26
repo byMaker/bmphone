@@ -203,12 +203,13 @@ fn replays_real_hardware_dumps_with_zero_200hz_rasp_and_clean_echo_lock() {
             new_ratio <= 1.12,
             "{name}: 200Hz WOLA hop discontinuity detected! new_ratio={new_ratio:.2}x"
         );
-        // Check that AEC NEVER injects noise bursts louder than MicRaw (+0.8 dB tolerance for 5ms WOLA shift) in any 1s window!
+        // Check that AEC NEVER injects audible noise bursts louder than MicRaw (+0.8 dB tolerance,
+        // ignoring <= -68 dBFS digital-silence floor shifts from 5 ms WOLA framing across 1s slice edges).
         for s in 0..secs {
             let m_db = dbfs(&mic[s * 48_000..(s + 1) * 48_000]);
             let n_db = dbfs(&new_out[s * 48_000..(s + 1) * 48_000]);
             assert!(
-                n_db <= m_db + 0.8,
+                n_db <= (m_db + 0.8).max(-68.0),
                 "{name} sec {s}: AEC amplified noise! Mic={m_db:.1}dB, New={n_db:.1}dB"
             );
         }

@@ -1,8 +1,8 @@
 # bmphone
 
-**bmphone** is a minimalist Linux desktop SIP softphone written in safe Rust on top of [`bmsip`](https://github.com/byMaker/bmsip) (`v0.16.2`), designed around an Ubuntu GNOME (Libadwaita + Yaru) compact single-window interface, concurrent multi-account SIP lines, `48 kHz` real-time audio with three selectable pure-Rust echo cancellation engines (`Built-in P-MDF`, `Sonora WebRTC AEC3`, and `AEC3 WebRTC Port`), and OS Keyring secret storage.
+**bmphone** is a minimalist Linux desktop SIP softphone written in safe Rust on top of [`bmsip`](https://github.com/byMaker/bmsip) (`v0.16.3`), designed around an Ubuntu GNOME (Libadwaita + Yaru) compact single-window interface, concurrent multi-account SIP lines, `48 kHz` real-time audio with three selectable pure-Rust echo cancellation engines (`Built-in P-MDF`, `Sonora WebRTC AEC3`, and `AEC3 WebRTC Port`), and OS Keyring secret storage.
 
-- **Current Version:** `0.6.7` ([CHANGELOG.md](./CHANGELOG.md))
+- **Current Version:** `0.6.8` ([CHANGELOG.md](./CHANGELOG.md))
 - **Architecture Specification:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 - **Developer & Security Guides:** [Audio & AEC3 Pipeline](./docs/AUDIO_AND_AEC.md) · [Configuration & Security](./docs/CONFIGURATION_AND_SECURITY.md) · [Multi-PBX Testing Guide](./docs/TESTING.md)
 - **License:** `AGPL-3.0-only` ([LICENSE](./LICENSE) · [NOTICE](./NOTICE) · [bymaker.com](https://bymaker.com))

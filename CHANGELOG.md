@@ -5,6 +5,12 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.8] - 2026-11-26
+
+### Fixed
+- `Cargo.toml` (`bmsip v0.16.3` / `31106ca`): upgraded `bmsip` (`bmsip-core`, `bmsip-media`, `bmsip-engine`) to `v0.16.3`, enabling automatic inbound RTP packet-duration (`ptime` `2.5`–`120` ms) and rate-explicit (`8`/`16`/`48` kHz) adaptation into `20 ms` playout frames (resolving half-speed `-1` octave pitch shift and `50%` packet drops on `10 ms` Asterisk 22 `alaw -> g722` transcoded calls, `30`/`40` ms trunks, `60`/`120` ms Opus frames, and mid-call `ptime` or payload-type switches).
+- `bmphone-audio::real_dump_replay`: ignored `<= -68 dBFS` digital-silence quantization floor shifts from `5 ms` WOLA framing across `1 s` slice boundaries during hardware dump verification.
+
 ## [0.6.7] - 2026-11-24
 
 ### Added
