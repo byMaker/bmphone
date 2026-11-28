@@ -9,7 +9,9 @@ use egui::{
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
+use crate::components::containers::paint_tinted_badge;
 use crate::components::icons::paint_chevron_down;
+pub use crate::theme::{lerp_color, tint_surface};
 use crate::theme::{ControlSize, GnomeYaruPalette, TOKENS};
 
 /// Canonical rounded-rectangle corner radius (`8..=12 px`) shared across solid buttons, outline buttons, icon buttons, and inputs.
@@ -266,16 +268,16 @@ pub fn outline_icon_button_enabled(
             draw_rect,
             CornerRadius::same(radius),
             pal.bg_subtle.gamma_multiply(0.65),
-            Stroke::new(1.0_f32, pal.border.gamma_multiply(0.55)),
+            Stroke::new(1.0_f32, pal.border_subtle()),
             StrokeKind::Inside,
         );
-        let font_size = (size * 0.48).clamp(13.0, 18.0);
+        let font_size = (size * 0.48).clamp(TOKENS.font_label, 18.0);
         painter.text(
             draw_rect.center(),
             Align2::CENTER_CENTER,
             icon,
             FontId::proportional(font_size),
-            pal.fg_muted.gamma_multiply(0.45),
+            pal.fg_disabled(),
         );
         return resp;
     }
@@ -465,11 +467,7 @@ pub fn status_dropdown_pill(
     let pill_hover_t = ctx.animate_bool_responsive(pill_id.with("h"), pill_resp.hovered());
     let pill_press_t =
         ctx.animate_bool_responsive(pill_id.with("p"), pill_resp.is_pointer_button_down_on());
-    let press_tint = tint_surface(
-        pal.bg_card,
-        pal.accent_yaru,
-        if pal.is_dark { 0.20 } else { 0.11 },
-    );
+    let press_tint = pal.tinted_bg(pal.accent_yaru);
     let pill_fill = if is_open {
         lerp_color(pal.bg_card, press_tint, pill_press_t)
     } else {
@@ -600,7 +598,7 @@ pub fn dropdown_account_row(
         let g = ui.fonts(|f| {
             f.layout_no_wrap(
                 "Active".to_string(),
-                FontId::proportional(10.5),
+                FontId::proportional(TOKENS.font_micro),
                 pal.green_online,
             )
         });
@@ -623,7 +621,7 @@ pub fn dropdown_account_row(
     let title_galley = fit_galley_with_dots(
         ui,
         title,
-        FontId::proportional(13.0),
+        FontId::proportional(TOKENS.font_label),
         pal.fg_primary,
         max_title_w,
     );
@@ -643,7 +641,7 @@ pub fn dropdown_account_row(
         let detail_galley = fit_galley_with_dots(
             ui,
             detail,
-            FontId::proportional(12.0),
+            FontId::proportional(TOKENS.font_sub),
             pal.fg_muted,
             detail_avail_w,
         );
@@ -659,25 +657,9 @@ pub fn dropdown_account_row(
     if let Some((badge_galley, bw)) = badge_info {
         let bh = 17.0;
         let bx = cursor_x.min(clip.right() - bw);
-        let badge_rect = Rect::from_min_size(Pos2::new(bx, cy - bh * 0.5), Vec2::new(bw, bh));
-        let badge_bg = tint_surface(
-            pal.bg_card,
-            pal.green_online,
-            if pal.is_dark { 0.22 } else { 0.12 },
-        );
-        let badge_border = tint_surface(pal.border, pal.green_online, 0.55);
-        painter.rect(
-            badge_rect,
-            CornerRadius::same(6),
-            badge_bg,
-            Stroke::new(1.0_f32, badge_border),
-            StrokeKind::Inside,
-        );
-        painter.galley(
-            Pos2::new(badge_rect.left() + 5.0, cy - badge_galley.size().y * 0.5),
-            badge_galley,
-            pal.green_online,
-        );
+        let badge_rect = Rect::from_min_size(Pos2::new(bx, cy - bh * 0.5), Vec2::new(bw, bh))
+            .round_to_pixels(ppp);
+        paint_tinted_badge(&painter, pal, badge_rect, badge_galley, pal.green_online);
     }
 
     row_resp
@@ -696,7 +678,7 @@ fn compute_outline_colors(
         pal.accent_yaru
     };
     if active {
-        let active_fill = tint_surface(pal.bg_card, accent, if pal.is_dark { 0.22 } else { 0.11 });
+        let active_fill = pal.tinted_bg(accent);
         let hover_fill = tint_surface(pal.bg_card, accent, if pal.is_dark { 0.28 } else { 0.16 });
         let press_fill = tint_surface(pal.bg_card, accent, if pal.is_dark { 0.34 } else { 0.22 });
         let bg = lerp_color(
@@ -725,27 +707,6 @@ fn compute_outline_colors(
         };
         (bg, border_col, base_fg, 1.0)
     }
-}
-
-/// Blends `base` toward `accent` by `t` (`0.0..=1.0`) while guaranteeing opaque `alpha == 255`.
-pub fn tint_surface(base: Color32, accent: Color32, t: f32) -> Color32 {
-    let f = t.clamp(0.0, 1.0);
-    Color32::from_rgb(
-        (base.r() as f32 + (accent.r() as f32 - base.r() as f32) * f).round() as u8,
-        (base.g() as f32 + (accent.g() as f32 - base.g() as f32) * f).round() as u8,
-        (base.b() as f32 + (accent.b() as f32 - base.b() as f32) * f).round() as u8,
-    )
-}
-
-/// Linearly blends two `Color32` colors by factor `t` in `0.0..=1.0`.
-pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let f = t.clamp(0.0, 1.0);
-    Color32::from_rgba_unmultiplied(
-        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * f).round() as u8,
-        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * f).round() as u8,
-        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * f).round() as u8,
-        (a.a() as f32 + (b.a() as f32 - a.a() as f32) * f).round() as u8,
-    )
 }
 
 fn scale_rgb(c: Color32, factor: f32) -> Color32 {

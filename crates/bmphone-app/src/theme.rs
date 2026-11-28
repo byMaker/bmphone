@@ -10,6 +10,9 @@ use egui::{
     Margin, Stroke, Style, TextStyle, Visuals,
 };
 
+/// Brand Yaru orange RGB tuple shared between `GnomeYaruPalette` and `build_window_icon`.
+pub const YARU_ACCENT_RGB: (u8, u8, u8) = (233, 84, 32);
+
 /// Standardized interactive control size tiers (analogous to component `size="sm" | "md" | "lg"` props).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlSize {
@@ -33,7 +36,7 @@ impl ControlSize {
     pub const fn font_size(self) -> f32 {
         match self {
             Self::Sm => TOKENS.font_sub,
-            Self::Md => 13.5,
+            Self::Md => TOKENS.font_label,
             Self::Lg => TOKENS.font_body,
         }
     }
@@ -42,6 +45,10 @@ impl ControlSize {
 /// Centralized design tokens governing geometry, spacing, and typography across all `bmphone-app` components and views.
 #[derive(Debug, Clone, Copy)]
 pub struct UiTokens {
+    pub radius_xs: u8,
+    pub radius_sm: u8,
+    pub radius_md: u8,
+    pub radius_lg: u8,
     pub window_radius: u8,
     pub card_radius: u8,
     pub popover_radius: u8,
@@ -66,12 +73,18 @@ pub struct UiTokens {
     pub font_heading: f32,
     pub font_section: f32,
     pub font_body: f32,
+    pub font_label: f32,
     pub font_sub: f32,
     pub font_tiny: f32,
+    pub font_micro: f32,
 }
 
 /// Global design token instance shared across all UI components and views.
 pub const TOKENS: UiTokens = UiTokens {
+    radius_xs: 4,
+    radius_sm: 7,
+    radius_md: 10,
+    radius_lg: 12,
     window_radius: 16,
     card_radius: 16,
     popover_radius: 14,
@@ -96,9 +109,32 @@ pub const TOKENS: UiTokens = UiTokens {
     font_heading: 18.5,
     font_section: 15.5,
     font_body: 14.5,
+    font_label: 13.5,
     font_sub: 12.5,
     font_tiny: 11.5,
+    font_micro: 10.5,
 };
+
+/// Blends `base` toward `accent` by `t` (`0.0..=1.0`) while guaranteeing opaque `alpha == 255`.
+pub fn tint_surface(base: Color32, accent: Color32, t: f32) -> Color32 {
+    let f = t.clamp(0.0, 1.0);
+    Color32::from_rgb(
+        (base.r() as f32 + (accent.r() as f32 - base.r() as f32) * f).round() as u8,
+        (base.g() as f32 + (accent.g() as f32 - base.g() as f32) * f).round() as u8,
+        (base.b() as f32 + (accent.b() as f32 - base.b() as f32) * f).round() as u8,
+    )
+}
+
+/// Linearly blends two `Color32` colors (including alpha) by factor `t` in `0.0..=1.0`.
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let f = t.clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(
+        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * f).round() as u8,
+        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * f).round() as u8,
+        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * f).round() as u8,
+        (a.a() as f32 + (b.a() as f32 - a.a() as f32) * f).round() as u8,
+    )
+}
 
 /// Semantic color palette matching Ubuntu GNOME (Libadwaita + Yaru).
 #[derive(Debug, Clone, Copy)]
@@ -116,45 +152,95 @@ pub struct GnomeYaruPalette {
     pub blue_peer: Color32,
     pub amber_warn: Color32,
     pub red_danger: Color32,
+    pub active_tint: Color32,
     pub shadow_soft: Color32,
+    pub shadow_popover: Color32,
+    pub shadow_modal: Color32,
+    pub scrim_modal: Color32,
 }
 
 impl GnomeYaruPalette {
     pub fn for_mode(mode: ThemeMode) -> Self {
+        let accent_yaru =
+            Color32::from_rgb(YARU_ACCENT_RGB.0, YARU_ACCENT_RGB.1, YARU_ACCENT_RGB.2);
         match mode {
-            ThemeMode::Dark => Self {
-                is_dark: true,
-                bg_window: Color32::from_rgb(34, 34, 34),
-                bg_card: Color32::from_rgb(46, 46, 46),
-                bg_subtle: Color32::from_rgb(56, 56, 56),
-                bg_input: Color32::from_rgb(37, 37, 37),
-                border: Color32::from_rgb(66, 66, 66),
-                fg_primary: Color32::from_rgb(244, 244, 242),
-                fg_muted: Color32::from_rgb(158, 157, 154),
-                accent_yaru: Color32::from_rgb(233, 84, 32),
-                green_online: Color32::from_rgb(46, 194, 126),
-                blue_peer: Color32::from_rgb(98, 160, 234),
-                amber_warn: Color32::from_rgb(245, 194, 17),
-                red_danger: Color32::from_rgb(198, 46, 36),
-                shadow_soft: Color32::from_black_alpha(52),
-            },
-            ThemeMode::Light => Self {
-                is_dark: false,
-                bg_window: Color32::from_rgb(245, 245, 244),
-                bg_card: Color32::from_rgb(255, 255, 255),
-                bg_subtle: Color32::from_rgb(239, 239, 238),
-                bg_input: Color32::from_rgb(248, 248, 247),
-                border: Color32::from_rgb(227, 226, 223),
-                fg_primary: Color32::from_rgb(36, 36, 36),
-                fg_muted: Color32::from_rgb(118, 117, 115),
-                accent_yaru: Color32::from_rgb(233, 84, 32),
-                green_online: Color32::from_rgb(31, 157, 85),
-                blue_peer: Color32::from_rgb(43, 125, 233),
-                amber_warn: Color32::from_rgb(217, 130, 11),
-                red_danger: Color32::from_rgb(179, 38, 30),
-                shadow_soft: Color32::from_black_alpha(16),
-            },
+            ThemeMode::Dark => {
+                let bg_card = Color32::from_rgb(46, 46, 46);
+                Self {
+                    is_dark: true,
+                    bg_window: Color32::from_rgb(34, 34, 34),
+                    bg_card,
+                    bg_subtle: Color32::from_rgb(56, 56, 56),
+                    bg_input: Color32::from_rgb(37, 37, 37),
+                    border: Color32::from_rgb(66, 66, 66),
+                    fg_primary: Color32::from_rgb(244, 244, 242),
+                    fg_muted: Color32::from_rgb(158, 157, 154),
+                    accent_yaru,
+                    green_online: Color32::from_rgb(46, 194, 126),
+                    blue_peer: Color32::from_rgb(98, 160, 234),
+                    amber_warn: Color32::from_rgb(245, 194, 17),
+                    red_danger: Color32::from_rgb(198, 46, 36),
+                    active_tint: tint_surface(bg_card, accent_yaru, 0.16),
+                    shadow_soft: Color32::from_black_alpha(52),
+                    shadow_popover: Color32::from_black_alpha(100),
+                    shadow_modal: Color32::from_black_alpha(120),
+                    scrim_modal: Color32::from_black_alpha(145),
+                }
+            }
+            ThemeMode::Light => {
+                let bg_card = Color32::from_rgb(255, 255, 255);
+                Self {
+                    is_dark: false,
+                    bg_window: Color32::from_rgb(245, 245, 244),
+                    bg_card,
+                    bg_subtle: Color32::from_rgb(239, 239, 238),
+                    bg_input: Color32::from_rgb(248, 248, 247),
+                    border: Color32::from_rgb(227, 226, 223),
+                    fg_primary: Color32::from_rgb(36, 36, 36),
+                    fg_muted: Color32::from_rgb(118, 117, 115),
+                    accent_yaru,
+                    green_online: Color32::from_rgb(31, 157, 85),
+                    blue_peer: Color32::from_rgb(43, 125, 233),
+                    amber_warn: Color32::from_rgb(217, 130, 11),
+                    red_danger: Color32::from_rgb(179, 38, 30),
+                    active_tint: tint_surface(bg_card, accent_yaru, 0.10),
+                    shadow_soft: Color32::from_black_alpha(16),
+                    shadow_popover: Color32::from_black_alpha(44),
+                    shadow_modal: Color32::from_black_alpha(56),
+                    scrim_modal: Color32::from_black_alpha(96),
+                }
+            }
         }
+    }
+
+    /// Canonical opaque tinted surface fill over `bg_card` (`0.21` in Dark, `0.11` in Light).
+    pub fn tinted_bg(&self, accent: Color32) -> Color32 {
+        tint_surface(self.bg_card, accent, if self.is_dark { 0.21 } else { 0.11 })
+    }
+
+    /// Canonical opaque tinted stroke over `border` (`0.55` blend toward `accent`).
+    pub fn tinted_border(&self, accent: Color32) -> Color32 {
+        tint_surface(self.border, accent, 0.55)
+    }
+
+    /// Convenience `(tinted_bg, tinted_border)` pair for chips, badges, toasts, and warning banners.
+    pub fn tinted_pair(&self, accent: Color32) -> (Color32, Color32) {
+        (self.tinted_bg(accent), self.tinted_border(accent))
+    }
+
+    /// Secondary/de-emphasized muted foreground (`70%` of `fg_muted`).
+    pub fn fg_subtle(&self) -> Color32 {
+        self.fg_muted.gamma_multiply(0.70)
+    }
+
+    /// Non-interactive / disabled foreground (`48%` of `fg_muted`).
+    pub fn fg_disabled(&self) -> Color32 {
+        self.fg_muted.gamma_multiply(0.48)
+    }
+
+    /// Soft hairline divider / secondary stroke (`68%` of `border`).
+    pub fn border_subtle(&self) -> Color32 {
+        self.border.gamma_multiply(0.68)
     }
 }
 
@@ -198,12 +284,12 @@ pub fn apply_gnome_yaru_theme(ctx: &Context, mode: ThemeMode) -> GnomeYaruPalett
     visuals.override_text_color = None;
     visuals.selection.bg_fill = pal.accent_yaru.gamma_multiply(0.24);
     visuals.selection.stroke = Stroke::new(1.0_f32, pal.accent_yaru);
-    visuals.window_corner_radius = CornerRadius::same(14);
-    visuals.menu_corner_radius = CornerRadius::same(12);
+    visuals.window_corner_radius = CornerRadius::same(TOKENS.popover_radius);
+    visuals.menu_corner_radius = CornerRadius::same(TOKENS.radius_lg);
     visuals.window_stroke = Stroke::new(1.0_f32, pal.border);
     visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
 
-    let rounding = CornerRadius::same(10);
+    let rounding = CornerRadius::same(TOKENS.radius_md);
     visuals.widgets.noninteractive.bg_fill = pal.bg_card;
     visuals.widgets.noninteractive.weak_bg_fill = pal.bg_card;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border);
@@ -225,14 +311,9 @@ pub fn apply_gnome_yaru_theme(ctx: &Context, mode: ThemeMode) -> GnomeYaruPalett
     visuals.widgets.hovered.corner_radius = rounding;
     visuals.widgets.hovered.expansion = 0.0;
 
-    let active_tint = if pal.is_dark {
-        Color32::from_rgb(76, 54, 46)
-    } else {
-        Color32::from_rgb(252, 236, 229)
-    };
     // `Visuals::strong_text_color()` reads `widgets.active.fg_stroke`, so keep it `pal.fg_primary`!
-    visuals.widgets.active.bg_fill = active_tint;
-    visuals.widgets.active.weak_bg_fill = active_tint;
+    visuals.widgets.active.bg_fill = pal.active_tint;
+    visuals.widgets.active.weak_bg_fill = pal.active_tint;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent_yaru);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.fg_primary);
     visuals.widgets.active.corner_radius = rounding;
@@ -251,19 +332,20 @@ pub fn apply_gnome_yaru_theme(ctx: &Context, mode: ThemeMode) -> GnomeYaruPalett
     style.spacing.tooltip_width = 240.0;
     style
         .text_styles
-        .insert(TextStyle::Small, FontId::proportional(13.0));
+        .insert(TextStyle::Small, FontId::proportional(TOKENS.font_sub));
     style
         .text_styles
-        .insert(TextStyle::Body, FontId::proportional(15.0));
+        .insert(TextStyle::Body, FontId::proportional(TOKENS.font_body));
     style
         .text_styles
-        .insert(TextStyle::Button, FontId::proportional(14.5));
+        .insert(TextStyle::Button, FontId::proportional(TOKENS.font_body));
+    style.text_styles.insert(
+        TextStyle::Heading,
+        FontId::proportional(TOKENS.font_heading),
+    );
     style
         .text_styles
-        .insert(TextStyle::Heading, FontId::proportional(19.0));
-    style
-        .text_styles
-        .insert(TextStyle::Monospace, FontId::monospace(13.0));
+        .insert(TextStyle::Monospace, FontId::monospace(TOKENS.font_label));
 
     ctx.set_style(style);
     pal
@@ -290,9 +372,9 @@ pub fn build_window_icon() -> IconData {
                     rgba[idx + 2] = 255;
                     rgba[idx + 3] = edge_alpha;
                 } else {
-                    rgba[idx] = 233;
-                    rgba[idx + 1] = 84;
-                    rgba[idx + 2] = 32;
+                    rgba[idx] = YARU_ACCENT_RGB.0;
+                    rgba[idx + 1] = YARU_ACCENT_RGB.1;
+                    rgba[idx + 2] = YARU_ACCENT_RGB.2;
                     rgba[idx + 3] = edge_alpha;
                 }
             }

@@ -9,14 +9,14 @@ use bmphone_core::{
 };
 use egui::{
     Align, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Margin, Order,
-    Pos2, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2,
+    Pos2, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use egui_phosphor::regular as ph;
 
 use crate::components::{
     card_frame, icon_badge, outline_icon_button, outline_pill_button, outline_pill_sized,
-    paint_segmented_track, solid_button, solid_button_enabled, solid_button_sized,
-    styled_input_clearable, tint_surface,
+    paint_segmented_track, paint_tinted_badge, popover_frame, solid_button, solid_button_enabled,
+    solid_button_sized, styled_input_clearable, tint_surface,
 };
 use crate::theme::{GnomeYaruPalette, TOKENS};
 use crate::ui::{now_ms, BmphoneApp};
@@ -30,7 +30,7 @@ impl BmphoneApp {
             Frame::new()
                 .fill(pal.bg_subtle)
                 .stroke(Stroke::new(1.0_f32, pal.border))
-                .corner_radius(CornerRadius::same(12))
+                .corner_radius(CornerRadius::same(TOKENS.radius_lg))
                 .inner_margin(Margin::same(4))
                 .show(ui, |ui| {
                     let count = snap.active_calls.len().min(2);
@@ -87,7 +87,7 @@ impl BmphoneApp {
 
                             col_ui.painter().rect(
                                 rect,
-                                CornerRadius::same(9),
+                                CornerRadius::same(TOKENS.radius_md),
                                 bg,
                                 border,
                                 StrokeKind::Inside,
@@ -111,7 +111,7 @@ impl BmphoneApp {
                             inner_ui.add(
                                 egui::Label::new(
                                     RichText::new(line_title)
-                                        .size(12.5)
+                                        .size(TOKENS.font_sub)
                                         .color(if is_active {
                                             pal.fg_primary
                                         } else {
@@ -128,7 +128,7 @@ impl BmphoneApp {
                                         "{} · {}",
                                         line.account_label, line.peer_target
                                     ))
-                                    .size(11.0)
+                                    .size(TOKENS.font_tiny)
                                     .color(pal.fg_muted),
                                 )
                                 .truncate(),
@@ -138,7 +138,7 @@ impl BmphoneApp {
                                 egui::Label::new(
                                     RichText::new(phase_text)
                                         .monospace()
-                                        .size(11.0)
+                                        .size(TOKENS.font_tiny)
                                         .color(phase_col)
                                         .strong(),
                                 )
@@ -229,7 +229,7 @@ impl BmphoneApp {
                             egui::Label::new(
                                 RichText::new(truncate_with_dots(&selected.peer_target, 28))
                                     .monospace()
-                                    .size(12.0)
+                                    .size(TOKENS.font_sub)
                                     .color(pal.fg_muted),
                             )
                             .truncate(),
@@ -265,7 +265,14 @@ impl BmphoneApp {
             paint_security_chip(ui, &pal, sig_icon, sig_label, sig_col, &sig_tip);
             paint_security_chip(ui, &pal, media_icon, media_label, media_col, &media_tip);
             let meta = format!("· {}", truncate_with_dots(&selected.account_label, 24));
-            ui.add(egui::Label::new(RichText::new(meta).size(12.0).color(pal.fg_muted)).truncate());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(meta)
+                        .size(TOKENS.font_sub)
+                        .color(pal.fg_muted),
+                )
+                .truncate(),
+            );
         });
 
         // Row 3 = Unified Audio Controls Row: `[ AEC: <Engine> ▾ ]  [ 🎚 AGC · DNR · ALC ▾ ]` (+ dev Dump)
@@ -332,7 +339,7 @@ impl BmphoneApp {
                             &dump_lbl,
                             snap.aec_dump.auto_record_calls,
                             Vec2::new(64.0, 26.0),
-                            11.0,
+                            TOKENS.font_tiny,
                         )
                         .on_hover_text(
                             "Record synchronized 5-WAV AEC dump stack into artifacts/aec-dump/",
@@ -363,67 +370,29 @@ impl BmphoneApp {
             && !selected.srtp_active
             && media_established
         {
-            ui.add_space(2.0);
-            let warn_bg = tint_surface(
-                pal.bg_card,
+            render_call_warning_banner(
+                ui,
+                &pal,
                 pal.red_danger,
-                if pal.is_dark { 0.20 } else { 0.10 },
+                &format!(
+                    "{} SRTP configured on '{}', but peer negotiated unencrypted RTP",
+                    ph::SHIELD_SLASH,
+                    truncate_with_dots(&selected.account_label, 14)
+                ),
+                "Remote endpoint did not accept SDES-SRTP. Set SRTP to 'Req' in Account Settings to block unencrypted calls.",
             );
-            let warn_border = tint_surface(pal.border, pal.red_danger, 0.55);
-            Frame::new()
-                .fill(warn_bg)
-                .stroke(Stroke::new(1.0_f32, warn_border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(8, 3))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "{} SRTP configured on '{}', but peer negotiated unencrypted RTP",
-                                ph::SHIELD_SLASH,
-                                truncate_with_dots(&selected.account_label, 14)
-                            ))
-                            .size(11.0)
-                            .color(pal.red_danger),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(
-                        "Remote endpoint did not accept SDES-SRTP. Set SRTP to 'Req' in Account Settings to block unencrypted calls.",
-                    );
-                });
         } else if selected.srtp_active && selected.signaling_transport != SipTransportKind::Tls {
-            ui.add_space(2.0);
-            let warn_bg = tint_surface(
-                pal.bg_card,
+            render_call_warning_banner(
+                ui,
+                &pal,
                 pal.amber_warn,
-                if pal.is_dark { 0.18 } else { 0.10 },
+                &format!(
+                    "{} Voice is SRTP, but SIP key exchange used unencrypted {}",
+                    ph::LOCK_SIMPLE_OPEN,
+                    selected.signaling_transport.label()
+                ),
+                "SDES-SRTP keys were exchanged over cleartext SIP (Lab mode). Enable TLS transport in Account Settings for full protection.",
             );
-            let warn_border = tint_surface(pal.border, pal.amber_warn, 0.50);
-            Frame::new()
-                .fill(warn_bg)
-                .stroke(Stroke::new(1.0_f32, warn_border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(8, 3))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "{} Voice is SRTP, but SIP key exchange used unencrypted {}",
-                                ph::LOCK_SIMPLE_OPEN,
-                                selected.signaling_transport.label()
-                            ))
-                            .size(11.0)
-                            .color(pal.amber_warn),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(
-                        "SDES-SRTP keys were exchanged over cleartext SIP (Lab mode). Enable TLS transport in Account Settings for full protection.",
-                    );
-                });
         }
 
         // Keyboard DTMF input (`0-9, *, #`) during an active call whenever no text box holds focus
@@ -590,7 +559,7 @@ impl BmphoneApp {
                                 egui::Label::new(
                                     RichText::new(sent_digits)
                                         .monospace()
-                                        .size(13.5)
+                                        .size(TOKENS.font_label)
                                         .color(pal.accent_yaru)
                                         .strong(),
                                 )
@@ -815,7 +784,7 @@ impl BmphoneApp {
                         RichText::new(
                             "Lines belong to different SIP accounts — end one line to transfer.",
                         )
-                        .size(11.5)
+                        .size(TOKENS.font_tiny)
                         .color(pal.fg_muted),
                     );
                 }
@@ -846,47 +815,36 @@ impl BmphoneApp {
             .fixed_pos(anchor)
             .show(ctx, |ui| {
                 ui.set_width(menu_w);
-                Frame::new()
-                    .fill(pal.bg_card)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(CornerRadius::same(TOKENS.popover_radius))
-                    .inner_margin(Margin::same(8))
-                    .shadow(Shadow {
-                        offset: [0, 6],
-                        blur: 18,
-                        spread: 0,
-                        color: Color32::from_black_alpha(if pal.is_dark { 96 } else { 44 }),
-                    })
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                popover_frame(&pal, 8).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(
+                        RichText::new("Echo Cancellation (AEC)")
+                            .size(TOKENS.font_tiny)
+                            .color(pal.fg_muted)
+                            .strong(),
+                    );
+                    if render_aec_menu_item(ui, &pal, "Off (Clean Audio)", !aec_on) {
+                        chosen_aec_action = Some(UiCommand::SetAecEnabled { enabled: false });
+                    }
+                    for backend in EchoCancellerBackend::ALL {
+                        let is_sel = aec_on && cur_backend == backend;
+                        if render_aec_menu_item(ui, &pal, backend.label(), is_sel) {
+                            chosen_aec_action = Some(UiCommand::SetAecBackend { backend });
+                        }
+                    }
+                    if aec_on {
+                        ui.add_space(2.0);
                         ui.label(
-                            RichText::new("Echo Cancellation (AEC)")
-                                .size(11.0)
-                                .color(pal.fg_muted)
-                                .strong(),
+                            RichText::new(format!(
+                                "Delay: {} ms · ERLE: {:.1} dB",
+                                snap.aec_delay_ms, snap.aec_erle_db
+                            ))
+                            .monospace()
+                            .size(TOKENS.font_micro)
+                            .color(pal.fg_muted),
                         );
-                        if render_aec_menu_item(ui, &pal, "Off (Clean Audio)", !aec_on) {
-                            chosen_aec_action = Some(UiCommand::SetAecEnabled { enabled: false });
-                        }
-                        for backend in EchoCancellerBackend::ALL {
-                            let is_sel = aec_on && cur_backend == backend;
-                            if render_aec_menu_item(ui, &pal, backend.label(), is_sel) {
-                                chosen_aec_action = Some(UiCommand::SetAecBackend { backend });
-                            }
-                        }
-                        if aec_on {
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Delay: {} ms · ERLE: {:.1} dB",
-                                    snap.aec_delay_ms, snap.aec_erle_db
-                                ))
-                                .monospace()
-                                .size(10.5)
-                                .color(pal.fg_muted),
-                            );
-                        }
-                    });
+                    }
+                });
             })
             .response;
 
@@ -930,75 +888,64 @@ impl BmphoneApp {
             .fixed_pos(anchor)
             .show(ctx, |ui| {
                 ui.set_width(menu_w);
-                Frame::new()
-                    .fill(pal.bg_card)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(CornerRadius::same(TOKENS.popover_radius))
-                    .inner_margin(Margin::same(10))
-                    .shadow(Shadow {
-                        offset: [0, 6],
-                        blur: 18,
-                        spread: 0,
-                        color: Color32::from_black_alpha(if pal.is_dark { 96 } else { 44 }),
-                    })
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
+                popover_frame(&pal, 10).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
 
-                        ui.label(
-                            RichText::new("Microphone")
-                                .size(11.0)
-                                .color(pal.fg_muted)
-                                .strong(),
-                        );
-                        prefs_changed |= super::settings_view::render_percentage_gain_slider(
-                            ui,
-                            &pal,
-                            "incall_mic_gain_slider",
-                            "Mic Gain",
-                            &mut prefs.audio.mic_gain_db,
-                            prefs.audio.mic_agc.is_active(),
-                        );
-                        let mut mic_agc = prefs.audio.mic_agc;
-                        if render_dsp_level_menu_row(
-                            ui,
-                            &pal,
-                            "incall_mic_agc_seg",
-                            "Auto Gain (AGC)",
-                            "Auto Mic Gain (Low +10 dB · Med +16 dB · High +24 dB) with residual-echo guard & limiter",
-                            &mut mic_agc,
-                        ) {
-                            dsp_cmd = Some(UiCommand::SetMicAgc { level: mic_agc });
-                        }
-                        let mut mic_ns = prefs.audio.mic_noise_suppression;
-                        if render_dsp_level_menu_row(
-                            ui,
-                            &pal,
-                            "incall_mic_ns_seg",
-                            "Noise Filter (DNR)",
-                            "Spectral Noise Suppression (Low ~6 dB · Med ~12 dB · High ~21 dB)",
-                            &mut mic_ns,
-                        ) {
-                            dsp_cmd = Some(UiCommand::SetMicNoiseSuppression { level: mic_ns });
-                        }
+                    ui.label(
+                        RichText::new("Microphone")
+                            .size(TOKENS.font_tiny)
+                            .color(pal.fg_muted)
+                            .strong(),
+                    );
+                    prefs_changed |= super::settings_view::render_percentage_gain_slider(
+                        ui,
+                        &pal,
+                        "incall_mic_gain_slider",
+                        "Mic Gain",
+                        &mut prefs.audio.mic_gain_db,
+                        prefs.audio.mic_agc.is_active(),
+                    );
+                    let mut mic_agc = prefs.audio.mic_agc;
+                    if render_dsp_level_menu_row(
+                        ui,
+                        &pal,
+                        "incall_mic_agc_seg",
+                        "Auto Gain (AGC)",
+                        "Auto Mic Gain (Low +10 dB · Med +16 dB · High +24 dB) with residual-echo guard & limiter",
+                        &mut mic_agc,
+                    ) {
+                        dsp_cmd = Some(UiCommand::SetMicAgc { level: mic_agc });
+                    }
+                    let mut mic_ns = prefs.audio.mic_noise_suppression;
+                    if render_dsp_level_menu_row(
+                        ui,
+                        &pal,
+                        "incall_mic_ns_seg",
+                        "Noise Filter (DNR)",
+                        "Spectral Noise Suppression (Low ~6 dB · Med ~12 dB · High ~21 dB)",
+                        &mut mic_ns,
+                    ) {
+                        dsp_cmd = Some(UiCommand::SetMicNoiseSuppression { level: mic_ns });
+                    }
 
-                        ui.add_space(2.0);
-                        let div_y = ui.cursor().top();
-                        let div_rect = ui.available_rect_before_wrap();
-                        ui.painter().line_segment(
-                            [
-                                Pos2::new(div_rect.left() + 2.0, div_y),
-                                Pos2::new(div_rect.right() - 2.0, div_y),
-                            ],
-                            Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)),
-                        );
-                        ui.add_space(4.0);
+                    ui.add_space(2.0);
+                    let div_y = ui.cursor().top();
+                    let div_rect = ui.available_rect_before_wrap();
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(div_rect.left() + 2.0, div_y),
+                            Pos2::new(div_rect.right() - 2.0, div_y),
+                        ],
+                        Stroke::new(1.0_f32, pal.border_subtle()),
+                    );
+                    ui.add_space(4.0);
 
-                        ui.label(
-                            RichText::new("Speakers")
-                                .size(11.0)
-                                .color(pal.fg_muted)
-                                .strong(),
-                        );
+                    ui.label(
+                        RichText::new("Speakers")
+                            .size(TOKENS.font_tiny)
+                            .color(pal.fg_muted)
+                            .strong(),
+                    );
                         prefs_changed |= super::settings_view::render_percentage_gain_slider(
                             ui,
                             &pal,
@@ -1058,7 +1005,7 @@ impl BmphoneApp {
                 Frame::new()
                     .fill(pal.bg_subtle)
                     .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(CornerRadius::same(12))
+                    .corner_radius(CornerRadius::same(TOKENS.radius_lg))
                     .inner_margin(Margin::symmetric(12, 4))
                     .show(ui, |ui| {
                         ui.label(
@@ -1066,7 +1013,7 @@ impl BmphoneApp {
                                 "Incoming Call · {}",
                                 truncate_with_dots(&call.account_label, 20)
                             ))
-                            .size(12.0)
+                            .size(TOKENS.font_sub)
                             .color(pal.fg_muted),
                         );
                     });
@@ -1448,6 +1395,65 @@ fn resolve_call_security_badges<'a>(
     )
 }
 
+/// Shared tinted warning strip for SRTP downgrade or cleartext SIP key-exchange alerts.
+fn render_call_warning_banner(
+    ui: &mut Ui,
+    pal: &GnomeYaruPalette,
+    accent: Color32,
+    text: &str,
+    tooltip: &str,
+) {
+    ui.add_space(2.0);
+    let (warn_bg, warn_border) = pal.tinted_pair(accent);
+    Frame::new()
+        .fill(warn_bg)
+        .stroke(Stroke::new(1.0_f32, warn_border))
+        .corner_radius(CornerRadius::same(TOKENS.radius_md))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(RichText::new(text).size(TOKENS.font_tiny).color(accent))
+                    .truncate(),
+            )
+            .on_hover_text(tooltip);
+        });
+}
+
+/// Shared background + border chrome for in-call dropdown pills (`[ AEC: … ▾ ]` and `[ 🎚 AGC · DNR · ALC ▾ ]`).
+fn paint_dropdown_chip_frame(
+    ui: &Ui,
+    pal: &GnomeYaruPalette,
+    rect: egui::Rect,
+    active: bool,
+    hovered: bool,
+) {
+    let base_fill = if active {
+        pal.tinted_bg(pal.accent_yaru)
+    } else {
+        pal.bg_card
+    };
+    let fill = if hovered {
+        tint_surface(base_fill, pal.accent_yaru, 0.12)
+    } else {
+        base_fill
+    };
+    let border_col = if active {
+        pal.accent_yaru
+    } else if hovered {
+        pal.tinted_border(pal.accent_yaru)
+    } else {
+        pal.border
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(TOKENS.radius_md),
+        fill,
+        Stroke::new(1.0_f32, border_col),
+        StrokeKind::Inside,
+    );
+}
+
 /// Unified dropdown pill button for Echo Cancellation (`[ AEC: <Engine> ▾ ]` / `[ AEC: Off ▾ ]`).
 fn render_aec_dropdown_pill(
     ui: &mut Ui,
@@ -1478,11 +1484,12 @@ fn render_aec_dropdown_pill(
     } else {
         ph::CARET_DOWN
     };
-    let lbl_galley = ui.fonts(|f| f.layout_no_wrap(label, FontId::proportional(11.5), fg_col));
+    let lbl_galley =
+        ui.fonts(|f| f.layout_no_wrap(label, FontId::proportional(TOKENS.font_tiny), fg_col));
     let chev_galley = ui.fonts(|f| {
         f.layout_no_wrap(
             chevron.to_string(),
-            FontId::proportional(10.5),
+            FontId::proportional(TOKENS.font_micro),
             if aec_on {
                 pal.accent_yaru
             } else {
@@ -1507,34 +1514,7 @@ fn render_aec_dropdown_pill(
     let ppp = ui.painter().pixels_per_point();
     let rect = raw_rect.round_to_pixels(ppp);
 
-    let base_fill = if active {
-        tint_surface(
-            pal.bg_card,
-            pal.accent_yaru,
-            if pal.is_dark { 0.20 } else { 0.10 },
-        )
-    } else {
-        pal.bg_card
-    };
-    let fill = if resp.hovered() {
-        tint_surface(base_fill, pal.accent_yaru, 0.12)
-    } else {
-        base_fill
-    };
-    let border_col = if active {
-        pal.accent_yaru
-    } else if resp.hovered() {
-        tint_surface(pal.border, pal.accent_yaru, 0.55)
-    } else {
-        pal.border
-    };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(9),
-        fill,
-        Stroke::new(1.0_f32, border_col),
-        StrokeKind::Inside,
-    );
+    paint_dropdown_chip_frame(ui, pal, rect, active, resp.hovered());
 
     let cy = rect.center().y;
     ui.painter().galley(
@@ -1567,30 +1547,19 @@ fn paint_codec_chip(
 ) {
     use egui::emath::GuiRounding as _;
 
-    let galley =
-        ui.fonts(|f| f.layout_no_wrap(codec_label.to_string(), FontId::monospace(10.5), accent));
+    let galley = ui.fonts(|f| {
+        f.layout_no_wrap(
+            codec_label.to_string(),
+            FontId::monospace(TOKENS.font_micro),
+            accent,
+        )
+    });
     let chip_w = (galley.size().x + 14.0).max(42.0);
     let chip_h = 21.0;
     let (raw_rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, chip_h), Sense::hover());
     let ppp = ui.painter().pixels_per_point();
     let rect = raw_rect.round_to_pixels(ppp);
-    let bg = tint_surface(pal.bg_card, accent, if pal.is_dark { 0.20 } else { 0.10 });
-    let border = tint_surface(pal.border, accent, 0.50);
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(7),
-        bg,
-        Stroke::new(1.0_f32, border),
-        StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        Pos2::new(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        accent,
-    );
+    paint_tinted_badge(ui.painter(), pal, rect, galley, accent);
     let _ = resp.on_hover_text(tooltip);
 }
 
@@ -1602,21 +1571,17 @@ fn render_aec_menu_item(ui: &mut Ui, pal: &GnomeYaruPalette, label: &str, select
     let hovered = resp.hovered();
 
     if selected {
-        let fill = tint_surface(
-            pal.bg_card,
-            pal.accent_yaru,
-            if pal.is_dark { 0.22 } else { 0.11 },
-        );
+        let (fill, border) = pal.tinted_pair(pal.accent_yaru);
         ui.painter().rect(
             rect,
-            CornerRadius::same(8),
+            CornerRadius::same(TOKENS.radius_sm),
             fill,
-            Stroke::new(1.0_f32, tint_surface(pal.border, pal.accent_yaru, 0.50)),
+            Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
     } else if hovered {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), pal.bg_subtle);
+            .rect_filled(rect, CornerRadius::same(TOKENS.radius_sm), pal.bg_subtle);
     }
 
     let text_col = if selected {
@@ -1628,7 +1593,7 @@ fn render_aec_menu_item(ui: &mut Ui, pal: &GnomeYaruPalette, label: &str, select
         Pos2::new(rect.left() + 9.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        FontId::proportional(12.5),
+        FontId::proportional(TOKENS.font_sub),
         text_col,
     );
     if selected {
@@ -1636,7 +1601,7 @@ fn render_aec_menu_item(ui: &mut Ui, pal: &GnomeYaruPalette, label: &str, select
             Pos2::new(rect.right() - 9.0, rect.center().y),
             egui::Align2::RIGHT_CENTER,
             ph::CHECK,
-            FontId::proportional(12.5),
+            FontId::proportional(TOKENS.font_sub),
             pal.accent_yaru,
         );
     }
@@ -1657,8 +1622,8 @@ fn render_voice_enhancers_pill(
 
     let any_on = mic_agc.is_active() || mic_ns.is_active() || speaker_agc.is_active();
     let active = any_on || menu_open;
-    let muted_off = pal.fg_muted.gamma_multiply(0.62);
-    let dot_col = pal.fg_muted.gamma_multiply(0.45);
+    let muted_off = pal.fg_subtle();
+    let dot_col = pal.fg_disabled();
     let main_icon_col = if active {
         pal.accent_yaru
     } else {
@@ -1670,12 +1635,12 @@ fn render_voice_enhancers_pill(
         ph::CARET_DOWN
     };
 
-    let font_badge = FontId::proportional(11.0);
-    let font_sep = FontId::proportional(11.0);
+    let font_badge = FontId::proportional(TOKENS.font_tiny);
+    let font_sep = FontId::proportional(TOKENS.font_tiny);
     let icon_g = ui.fonts(|f| {
         f.layout_no_wrap(
             ph::FADERS_HORIZONTAL.to_string(),
-            FontId::proportional(11.5),
+            FontId::proportional(TOKENS.font_tiny),
             main_icon_col,
         )
     });
@@ -1702,7 +1667,7 @@ fn render_voice_enhancers_pill(
     let chev_g = ui.fonts(|f| {
         f.layout_no_wrap(
             chev.to_string(),
-            FontId::proportional(10.5),
+            FontId::proportional(TOKENS.font_micro),
             if any_on {
                 pal.accent_yaru
             } else {
@@ -1740,34 +1705,7 @@ fn render_voice_enhancers_pill(
     let ppp = ui.painter().pixels_per_point();
     let rect = raw_rect.round_to_pixels(ppp);
 
-    let base_fill = if active {
-        tint_surface(
-            pal.bg_card,
-            pal.accent_yaru,
-            if pal.is_dark { 0.20 } else { 0.10 },
-        )
-    } else {
-        pal.bg_card
-    };
-    let fill = if resp.hovered() {
-        tint_surface(base_fill, pal.accent_yaru, 0.12)
-    } else {
-        base_fill
-    };
-    let border_col = if active {
-        pal.accent_yaru
-    } else if resp.hovered() {
-        tint_surface(pal.border, pal.accent_yaru, 0.55)
-    } else {
-        pal.border
-    };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(9),
-        fill,
-        Stroke::new(1.0_f32, border_col),
-        StrokeKind::Inside,
-    );
+    paint_dropdown_chip_frame(ui, pal, rect, active, resp.hovered());
 
     let cy = rect.center().y;
     let mut x = rect.left() + 9.0;
@@ -1826,7 +1764,7 @@ fn render_dsp_level_menu_row(
         Pos2::new(lbl_rect.left() + 4.0, lbl_rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        FontId::proportional(11.8),
+        FontId::proportional(TOKENS.font_tiny),
         text_col,
     );
 
@@ -1840,12 +1778,23 @@ fn render_dsp_level_menu_row(
         (bmphone_core::VoiceDspLevel::Medium, "Med"),
         (bmphone_core::VoiceDspLevel::High, "High"),
     ];
-    paint_segmented_track(ui, pal, id_salt, track_rect, 8, 6, 11.0, &opts, current)
+    paint_segmented_track(
+        ui,
+        pal,
+        id_salt,
+        track_rect,
+        TOKENS.radius_sm,
+        TOKENS.radius_xs,
+        TOKENS.font_tiny,
+        &opts,
+        current,
+    )
 }
 
 fn security_chip_width(ui: &Ui, icon: &str, label: &str) -> f32 {
     let text = format!("{icon} {label}");
-    let galley = ui.fonts(|f| f.layout_no_wrap(text, FontId::proportional(11.0), Color32::WHITE));
+    let galley = ui
+        .fonts(|f| f.layout_no_wrap(text, FontId::proportional(TOKENS.font_tiny), Color32::WHITE));
     (galley.size().x + 12.0).max(46.0)
 }
 
@@ -1860,29 +1809,14 @@ fn paint_security_chip(
     use egui::emath::GuiRounding as _;
 
     let text = format!("{icon} {label}");
-    let galley = ui.fonts(|f| f.layout_no_wrap(text, FontId::proportional(11.0), accent));
+    let galley =
+        ui.fonts(|f| f.layout_no_wrap(text, FontId::proportional(TOKENS.font_tiny), accent));
     let chip_w = (galley.size().x + 12.0).max(46.0);
     let chip_h = 21.0;
     let (raw_rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, chip_h), Sense::hover());
     let ppp = ui.painter().pixels_per_point();
     let rect = raw_rect.round_to_pixels(ppp);
-    let bg = tint_surface(pal.bg_card, accent, if pal.is_dark { 0.22 } else { 0.12 });
-    let border = tint_surface(pal.border, accent, 0.55);
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(7),
-        bg,
-        Stroke::new(1.0_f32, border),
-        StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        Pos2::new(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        accent,
-    );
+    paint_tinted_badge(ui.painter(), pal, rect, galley, accent);
     let _ = resp.on_hover_text(tooltip);
 }
 

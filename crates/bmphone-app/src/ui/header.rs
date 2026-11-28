@@ -3,15 +3,13 @@
 //! SAFETY_AND_RT: Pure immediate-mode UI rendering; dispatches typed `UiCommand` intents.
 
 use bmphone_core::{truncate_with_dots, AccountRegistrationStatus, AppStateSnapshot, UiCommand};
-use egui::{
-    Align, Color32, Context, CornerRadius, Frame, Id, Layout, Margin, Order, RichText, ScrollArea,
-    Sense, Shadow, Stroke, Ui, Vec2,
-};
+use egui::{Align, Color32, Context, Id, Layout, Order, RichText, ScrollArea, Sense, Ui, Vec2};
 use egui_phosphor::regular as ph;
 
 use crate::components::{
     circle_icon_button, dropdown_account_row, outline_icon_button, outline_pill_button,
-    paint_close_x, paint_hash_icon, paint_minimize_dash, solid_button_sized, status_dropdown_pill,
+    paint_close_x, paint_hash_icon, paint_minimize_dash, popover_frame, solid_button_sized,
+    status_dropdown_pill,
 };
 use crate::theme::TOKENS;
 use crate::ui::{BmphoneApp, PrimaryTab, SettingsSection};
@@ -190,151 +188,135 @@ impl BmphoneApp {
             .fixed_pos(anchor)
             .show(ctx, |ui| {
                 ui.set_width(drop_w);
-                Frame::new()
-                    .fill(pal.bg_card)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(CornerRadius::same(TOKENS.popover_radius))
-                    .inner_margin(Margin::same(12))
-                    .shadow(Shadow {
-                        offset: [0, 6],
-                        blur: 18,
-                        spread: 0,
-                        color: Color32::from_black_alpha(64),
-                    })
-                    .show(ui, |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("account-dropdown-list")
-                            .max_height(240.0)
-                            .show(ui, |ui| {
-                                let enabled_accounts: Vec<_> =
-                                    snap.accounts.iter().filter(|a| a.profile.enabled).collect();
-                                if snap.accounts.is_empty() {
-                                    ui.label(
-                                        RichText::new("No SIP accounts configured yet.")
-                                            .size(12.0)
-                                            .color(pal.fg_muted),
-                                    );
-                                } else if enabled_accounts.is_empty() {
-                                    ui.label(
-                                        RichText::new("No enabled SIP accounts.")
-                                            .size(12.0)
-                                            .color(pal.fg_muted),
-                                    );
-                                }
-                                let active_id = snap
-                                    .default_outbound_account
-                                    .as_ref()
-                                    .filter(|id| {
-                                        enabled_accounts.iter().any(|a| &a.profile.id == *id)
-                                    })
-                                    .or_else(|| enabled_accounts.first().map(|a| &a.profile.id));
-                                let multi_accounts = enabled_accounts.len() > 1;
-                                for acc in enabled_accounts {
-                                    let dnd_on = acc.profile.do_not_disturb
-                                        || snap.preferences.do_not_disturb;
-                                    let status_color = account_dot_color(&pal, &acc.status, dnd_on);
-                                    let is_active = active_id == Some(&acc.profile.id);
-                                    let can_switch = multi_accounts && !is_active;
-                                    let state_str = if dnd_on {
-                                        "DND"
-                                    } else {
-                                        acc.status.short_label()
-                                    };
-                                    let detail = format!(
-                                        "({}) · {state_str}",
-                                        truncate_with_dots(&acc.profile.username, 16)
-                                    );
-                                    let mut select_clicked = false;
-                                    let mut toggle_dnd = false;
-                                    let mut reconnect_clicked = false;
-
-                                    ui.horizontal(|ui| {
-                                        let label_w = (ui.available_width() - 68.0).max(90.0);
-                                        let resp = dropdown_account_row(
-                                            ui,
-                                            ctx,
-                                            &pal,
-                                            label_w,
-                                            status_color,
-                                            &acc.profile.label,
-                                            &detail,
-                                            is_active,
-                                            can_switch,
-                                        );
-                                        if can_switch && resp.clicked() {
-                                            select_clicked = true;
-                                        }
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                ui.spacing_mut().item_spacing.x = 5.0;
-                                                if outline_icon_button(
-                                                    ui,
-                                                    &pal,
-                                                    ph::ARROWS_CLOCKWISE,
-                                                    28.0,
-                                                    false,
-                                                    false,
-                                                )
-                                                .on_hover_text("Reconnect this SIP line")
-                                                .clicked()
-                                                {
-                                                    reconnect_clicked = true;
-                                                }
-                                                if outline_icon_button(
-                                                    ui,
-                                                    &pal,
-                                                    ph::BELL_SLASH,
-                                                    28.0,
-                                                    dnd_on,
-                                                    dnd_on,
-                                                )
-                                                .on_hover_text("Do Not Disturb for this line")
-                                                .clicked()
-                                                {
-                                                    toggle_dnd = true;
-                                                }
-                                            },
-                                        );
-                                    });
-
-                                    if select_clicked {
-                                        self.dispatch(UiCommand::SetDefaultOutboundAccount {
-                                            account_id: Some(acc.profile.id.clone()),
-                                        });
-                                        self.header_menu_open = false;
-                                    } else if toggle_dnd {
-                                        self.dispatch(UiCommand::SetAccountDnd {
-                                            account_id: acc.profile.id.clone(),
-                                            enabled: !dnd_on,
-                                        });
-                                    } else if reconnect_clicked {
-                                        self.dispatch(UiCommand::ReconnectAccount {
-                                            account_id: acc.profile.id.clone(),
-                                        });
-                                    }
-                                }
-                            });
-
-                        ui.separator();
-                        if outline_pill_button(
-                            ui,
-                            &pal,
-                            &format!("{}  Manage", ph::SLIDERS_HORIZONTAL),
-                            false,
-                            TOKENS.row_btn_height,
-                        )
-                        .clicked()
-                        {
-                            self.header_menu_open = false;
-                            self.dismiss_call_overlay = true;
-                            if snap.last_call_outcome.is_some() {
-                                self.dispatch(UiCommand::DismissLastCallOutcome);
+                popover_frame(&pal, 12).show(ui, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("account-dropdown-list")
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            let enabled_accounts: Vec<_> =
+                                snap.accounts.iter().filter(|a| a.profile.enabled).collect();
+                            if snap.accounts.is_empty() {
+                                ui.label(
+                                    RichText::new("No SIP accounts configured yet.")
+                                        .size(TOKENS.font_sub)
+                                        .color(pal.fg_muted),
+                                );
+                            } else if enabled_accounts.is_empty() {
+                                ui.label(
+                                    RichText::new("No enabled SIP accounts.")
+                                        .size(TOKENS.font_sub)
+                                        .color(pal.fg_muted),
+                                );
                             }
-                            self.tab = PrimaryTab::Settings;
-                            self.settings_section = SettingsSection::Accounts;
+                            let active_id = snap
+                                .default_outbound_account
+                                .as_ref()
+                                .filter(|id| enabled_accounts.iter().any(|a| &a.profile.id == *id))
+                                .or_else(|| enabled_accounts.first().map(|a| &a.profile.id));
+                            let multi_accounts = enabled_accounts.len() > 1;
+                            for acc in enabled_accounts {
+                                let dnd_on =
+                                    acc.profile.do_not_disturb || snap.preferences.do_not_disturb;
+                                let status_color = account_dot_color(&pal, &acc.status, dnd_on);
+                                let is_active = active_id == Some(&acc.profile.id);
+                                let can_switch = multi_accounts && !is_active;
+                                let state_str = if dnd_on {
+                                    "DND"
+                                } else {
+                                    acc.status.short_label()
+                                };
+                                let detail = format!(
+                                    "({}) · {state_str}",
+                                    truncate_with_dots(&acc.profile.username, 16)
+                                );
+                                let mut select_clicked = false;
+                                let mut toggle_dnd = false;
+                                let mut reconnect_clicked = false;
+
+                                ui.horizontal(|ui| {
+                                    let label_w = (ui.available_width() - 68.0).max(90.0);
+                                    let resp = dropdown_account_row(
+                                        ui,
+                                        ctx,
+                                        &pal,
+                                        label_w,
+                                        status_color,
+                                        &acc.profile.label,
+                                        &detail,
+                                        is_active,
+                                        can_switch,
+                                    );
+                                    if can_switch && resp.clicked() {
+                                        select_clicked = true;
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        if outline_icon_button(
+                                            ui,
+                                            &pal,
+                                            ph::ARROWS_CLOCKWISE,
+                                            28.0,
+                                            false,
+                                            false,
+                                        )
+                                        .on_hover_text("Reconnect this SIP line")
+                                        .clicked()
+                                        {
+                                            reconnect_clicked = true;
+                                        }
+                                        if outline_icon_button(
+                                            ui,
+                                            &pal,
+                                            ph::BELL_SLASH,
+                                            28.0,
+                                            dnd_on,
+                                            dnd_on,
+                                        )
+                                        .on_hover_text("Do Not Disturb for this line")
+                                        .clicked()
+                                        {
+                                            toggle_dnd = true;
+                                        }
+                                    });
+                                });
+
+                                if select_clicked {
+                                    self.dispatch(UiCommand::SetDefaultOutboundAccount {
+                                        account_id: Some(acc.profile.id.clone()),
+                                    });
+                                    self.header_menu_open = false;
+                                } else if toggle_dnd {
+                                    self.dispatch(UiCommand::SetAccountDnd {
+                                        account_id: acc.profile.id.clone(),
+                                        enabled: !dnd_on,
+                                    });
+                                } else if reconnect_clicked {
+                                    self.dispatch(UiCommand::ReconnectAccount {
+                                        account_id: acc.profile.id.clone(),
+                                    });
+                                }
+                            }
+                        });
+
+                    ui.separator();
+                    if outline_pill_button(
+                        ui,
+                        &pal,
+                        &format!("{}  Manage", ph::SLIDERS_HORIZONTAL),
+                        false,
+                        TOKENS.row_btn_height,
+                    )
+                    .clicked()
+                    {
+                        self.header_menu_open = false;
+                        self.dismiss_call_overlay = true;
+                        if snap.last_call_outcome.is_some() {
+                            self.dispatch(UiCommand::DismissLastCallOutcome);
                         }
-                    });
+                        self.tab = PrimaryTab::Settings;
+                        self.settings_section = SettingsSection::Accounts;
+                    }
+                });
             })
             .response;
 

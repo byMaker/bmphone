@@ -133,7 +133,7 @@ impl BmphoneApp {
                         &format!("{} Clear", ph::TRASH),
                         false,
                         Vec2::new(76.0, COMPACT_SEGMENTED_HEIGHT),
-                        13.0,
+                        TOKENS.font_sub,
                     )
                     .clicked()
                 {
@@ -283,7 +283,7 @@ impl BmphoneApp {
                             Pos2::new(row_rect.left() + 10.0, row_rect.center().y),
                             Align2::CENTER_CENTER,
                             dir_icon,
-                            FontId::proportional(18.5),
+                            FontId::proportional(TOKENS.font_heading),
                             dir_accent,
                         );
 
@@ -302,13 +302,18 @@ impl BmphoneApp {
                         text_ui.spacing_mut().item_spacing.y = 1.0;
                         text_ui.add(
                             egui::Label::new(
-                                RichText::new(title).size(13.5).color(title_col).strong(),
+                                RichText::new(title)
+                                    .size(TOKENS.font_label)
+                                    .color(title_col)
+                                    .strong(),
                             )
                             .truncate(),
                         );
                         text_ui.add(
                             egui::Label::new(
-                                RichText::new(&meta_line).size(11.5).color(pal.fg_muted),
+                                RichText::new(&meta_line)
+                                    .size(TOKENS.font_tiny)
+                                    .color(pal.fg_muted),
                             )
                             .truncate(),
                         );
@@ -316,7 +321,7 @@ impl BmphoneApp {
                             egui::Label::new(
                                 RichText::new(&line_meta)
                                     .monospace()
-                                    .size(11.0)
+                                    .size(TOKENS.font_tiny)
                                     .color(pal.fg_muted),
                             )
                             .truncate(),

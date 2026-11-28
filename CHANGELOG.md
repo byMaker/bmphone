@@ -5,6 +5,15 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] - 2026-11-28
+
+### Changed
+- `bmphone-app::theme`, `bmphone-app::components`, `bmphone-app::ui`, & `bmphone-app::visualizer`: consolidated design tokens (`UiTokens` `radius_xs..radius_lg`, `font_label`, `font_micro`) and semantic palette helpers (`GnomeYaruPalette::tinted_pair`, `fg_subtle`, `fg_disabled`, `border_subtle`, `popover_frame`, `paint_tinted_badge`), unifying popovers, tinted status/security chips, warning banners, shadows, and typography across all views.
+- `bmphone-platform::linux_tray`: synchronized system tray status badge colors with `GnomeYaruPalette` and added a `48x48` ARGB32 icon alongside `24x24` for sharp HiDPI tray rendering.
+
+### Fixed
+- `bmphone-app::ui::settings_view`: replaced the inverted `Layout::bottom_up` container in `Settings -> Logs` with a top-down `ScrollArea` and measured footer height reserve so the log card, `AEC Call Dump`, and `Export Call Black-Box JSON` stack cleanly without card overlap or bottom-nav clipping.
+
 ## [0.7.1] - 2026-11-28
 
 ### Added

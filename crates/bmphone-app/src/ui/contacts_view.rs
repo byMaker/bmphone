@@ -713,7 +713,7 @@ fn render_contact_directory_row(
     let line_col = if is_custom_line {
         pal.accent_yaru
     } else {
-        pal.fg_muted.gamma_multiply(0.72)
+        pal.fg_subtle()
     };
 
     ui.horizontal(|ui| {
@@ -732,9 +732,13 @@ fn render_contact_directory_row(
             .x
         });
         let suffix_w = ui.fonts(|f| {
-            f.layout_no_wrap(inline_suffix.clone(), FontId::proportional(11.5), line_col)
-                .size()
-                .x
+            f.layout_no_wrap(
+                inline_suffix.clone(),
+                FontId::proportional(TOKENS.font_tiny),
+                line_col,
+            )
+            .size()
+            .x
         });
         let fits_inline = (target_w + suffix_w + 2.0) <= text_w;
         let row_h = if fits_inline {
@@ -779,7 +783,7 @@ fn render_contact_directory_row(
                         Pos2::new(tx + tw, cy),
                         Align2::LEFT_CENTER,
                         inline_suffix,
-                        FontId::proportional(11.5),
+                        FontId::proportional(TOKENS.font_tiny),
                         line_col,
                     );
                 } else {
@@ -793,8 +797,12 @@ fn render_contact_directory_row(
                         .truncate(),
                     );
                     ui.add(
-                        egui::Label::new(RichText::new(short_line).size(11.5).color(line_col))
-                            .truncate(),
+                        egui::Label::new(
+                            RichText::new(short_line)
+                                .size(TOKENS.font_tiny)
+                                .color(line_col),
+                        )
+                        .truncate(),
                     );
                 }
             },

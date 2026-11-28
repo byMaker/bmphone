@@ -11,18 +11,19 @@ use bmphone_core::{
     RINGTONE_PRESETS, UI_SCALE_STEPS_PCT,
 };
 use egui::{
-    Align, Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Margin,
-    OpenUrl, Order, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, Ui, Vec2,
+    Align, Align2, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Margin, OpenUrl,
+    Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use egui_phosphor::regular as ph;
 
 use crate::components::{
-    animated_collapsible, card_frame, compact_input_with, icon_badge, inline_pill_selector,
-    labeled_control_row, labeled_input_row, labeled_password_row, lerp_color, list_row_3line,
-    outline_button_sized, outline_icon_button, outline_icon_button_enabled, outline_pill_button,
-    outline_pill_sized, paint_segmented_track, section_header, segmented_tabs,
-    segmented_tabs_compact, solid_button, solid_button_sized_enabled, tint_surface, ToastKind,
-    COMPACT_INPUT_HEIGHT, COMPACT_SEGMENTED_HEIGHT,
+    animated_collapsible, card_frame, circle_icon_button, compact_input_with, icon_badge,
+    inline_pill_selector, labeled_control_row, labeled_input_row, labeled_password_row, lerp_color,
+    list_row_3line, outline_button_sized, outline_icon_button, outline_icon_button_enabled,
+    outline_pill_button, outline_pill_sized, paint_close_x, paint_segmented_track, popover_frame,
+    section_header, segmented_tabs, segmented_tabs_compact, solid_button,
+    solid_button_sized_enabled, tint_surface, ToastKind, COMPACT_INPUT_HEIGHT,
+    COMPACT_SEGMENTED_HEIGHT,
 };
 use crate::theme::{ControlSize, TOKENS};
 use crate::ui::{
@@ -757,8 +758,11 @@ impl BmphoneApp {
                     ui.add_space(3.0);
                     let vu_w = ui.available_width();
                     let (vu_rect, _) = ui.allocate_exact_size(Vec2::new(vu_w, 8.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(vu_rect, CornerRadius::same(4), pal.bg_subtle);
+                    ui.painter().rect_filled(
+                        vu_rect,
+                        CornerRadius::same(TOKENS.radius_xs),
+                        pal.bg_subtle,
+                    );
                     let vu_level = snap.mic_vu_level.clamp(0.0, 1.0);
                     if vu_level > 0.01 {
                         let fill_rect = egui::Rect::from_min_size(
@@ -772,8 +776,11 @@ impl BmphoneApp {
                         } else {
                             pal.green_online
                         };
-                        ui.painter()
-                            .rect_filled(fill_rect, CornerRadius::same(4), vu_color);
+                        ui.painter().rect_filled(
+                            fill_rect,
+                            CornerRadius::same(TOKENS.radius_xs),
+                            vu_color,
+                        );
                     }
 
                     changed |= render_percentage_gain_slider(
@@ -978,7 +985,7 @@ impl BmphoneApp {
                             Pos2::new(avail_r.left() + 2.0, div_y),
                             Pos2::new(avail_r.right() - 2.0, div_y),
                         ],
-                        Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)),
+                        Stroke::new(1.0_f32, pal.border_subtle()),
                     );
                     ui.add_space(5.0);
 
@@ -1301,71 +1308,54 @@ impl BmphoneApp {
             .fixed_pos(Pos2::new(x, y))
             .show(ctx, |ui| {
                 ui.set_width(pop_w);
-                Frame::new()
-                    .fill(pal.bg_card)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(CornerRadius::same(TOKENS.popover_radius))
-                    .inner_margin(Margin::same(12))
-                    .shadow(Shadow {
-                        offset: [0, 6],
-                        blur: 18,
-                        spread: 0,
-                        color: Color32::from_black_alpha(if pal.is_dark { 104 } else { 48 }),
-                    })
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                popover_frame(&pal, 12).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            RichText::new(ph::QUESTION)
+                                .size(TOKENS.font_body)
+                                .color(pal.accent_yaru),
+                        );
+                        ui.label(
+                            RichText::new(title)
+                                .size(TOKENS.font_label)
+                                .color(pal.fg_primary)
+                                .strong(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if circle_icon_button(ui, &pal, 20.0, false, |p, c, col| {
+                                paint_close_x(p, c, 8.5, col);
+                            })
+                            .clicked()
+                            {
+                                close_clicked = true;
+                            }
+                        });
+                    });
+                    ui.add_space(5.0);
+                    ui.label(
+                        RichText::new(summary)
+                            .size(TOKENS.font_sub)
+                            .color(pal.fg_muted),
+                    );
+                    ui.add_space(6.0);
+                    for bullet in bullets {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
                             ui.label(
-                                RichText::new(ph::QUESTION)
-                                    .size(14.5)
-                                    .color(pal.accent_yaru),
-                            );
-                            ui.label(
-                                RichText::new(title)
-                                    .size(13.0)
-                                    .color(pal.fg_primary)
+                                RichText::new("•")
+                                    .size(TOKENS.font_tiny)
+                                    .color(pal.accent_yaru)
                                     .strong(),
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let (x_rect, x_resp) =
-                                    ui.allocate_exact_size(Vec2::splat(20.0), Sense::CLICK);
-                                let x_resp = x_resp.on_hover_cursor(CursorIcon::PointingHand);
-                                if x_resp.hovered() {
-                                    ui.painter()
-                                        .circle_filled(x_rect.center(), 9.5, pal.bg_subtle);
-                                }
-                                ui.painter().text(
-                                    x_rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    ph::X,
-                                    FontId::proportional(11.5),
-                                    if x_resp.hovered() {
-                                        pal.fg_primary
-                                    } else {
-                                        pal.fg_muted
-                                    },
-                                );
-                                if x_resp.clicked() {
-                                    close_clicked = true;
-                                }
-                            });
+                            ui.label(
+                                RichText::new(bullet)
+                                    .size(TOKENS.font_tiny)
+                                    .color(pal.fg_primary),
+                            );
                         });
-                        ui.add_space(5.0);
-                        ui.label(RichText::new(summary).size(12.0).color(pal.fg_muted));
-                        ui.add_space(6.0);
-                        for bullet in bullets {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                ui.label(
-                                    RichText::new("•")
-                                        .size(11.8)
-                                        .color(pal.accent_yaru)
-                                        .strong(),
-                                );
-                                ui.label(RichText::new(bullet).size(11.5).color(pal.fg_primary));
-                            });
-                        }
-                    });
+                    }
+                });
             })
             .response;
 
@@ -1407,7 +1397,7 @@ impl BmphoneApp {
                     &format!("{} Clear", ph::TRASH),
                     false,
                     Vec2::new(76.0, COMPACT_SEGMENTED_HEIGHT),
-                    13.0,
+                    TOKENS.font_sub,
                 )
                 .clicked()
                 {
@@ -1419,7 +1409,7 @@ impl BmphoneApp {
                     &format!("{} Copy", ph::COPY),
                     false,
                     Vec2::new(74.0, COMPACT_SEGMENTED_HEIGHT),
-                    13.0,
+                    TOKENS.font_sub,
                 )
                 .clicked()
                 {
@@ -1443,101 +1433,40 @@ impl BmphoneApp {
             });
         }
 
-        ui.add_space(4.0);
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if let Some((acc_id, call_id)) = snap.last_black_box_call.clone() {
-                if outline_pill_button(
-                    ui,
-                    &pal,
-                    &format!("{}  Export Call Black-Box JSON", ph::DOWNLOAD_SIMPLE),
-                    false,
-                    34.0,
-                )
-                .clicked()
-                {
-                    self.dispatch(UiCommand::ExportCallBlackBox {
-                        account_id: acc_id,
-                        call_id,
-                    });
-                }
-                ui.add_space(TOKENS.section_gap);
-            }
+        ui.add_space(TOKENS.section_gap.min(8.0));
+        let avail_h = ui.available_height();
+        let item_gap = ui.spacing().item_spacing.y;
+        let has_dump = crate::IS_DEV_MODE;
+        let has_export = snap.last_black_box_call.is_some();
+        let has_footer = has_dump || has_export;
+        let footer_id = ui.id().with(("logs_footer_h", has_dump, has_export));
+        let est_footer_h =
+            (if has_dump { 142.0 } else { 0.0 }) + (if has_export { 44.0 } else { 0.0 });
+        let measured_footer_h = if has_footer {
+            ui.ctx()
+                .data(|d| d.get_temp::<f32>(footer_id))
+                .unwrap_or(est_footer_h)
+        } else {
+            0.0
+        };
+        let log_card_chrome = f32::from(TOKENS.card_margin) * 2.0 + 4.0;
+        let gap_to_footer = if has_footer {
+            (TOKENS.section_gap - item_gap).max(0.0)
+        } else {
+            0.0
+        };
+        let footer_reserve = if has_footer {
+            measured_footer_h + gap_to_footer + item_gap * 2.0
+        } else {
+            0.0
+        };
+        let log_scroll_h = (avail_h - footer_reserve - log_card_chrome - 4.0).max(72.0);
 
-            if crate::IS_DEV_MODE {
+        ScrollArea::vertical()
+            .id_salt("logs-page-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
                 card_frame(&pal).show(ui, |ui| {
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        let mut auto_dump = snap.aec_dump.auto_record_calls;
-                        let prev_auto = auto_dump;
-                        inline_pill_selector(
-                            ui,
-                            &pal,
-                            "aec_dump_auto_calls",
-                            "AEC Call Dump",
-                            &[(false, "Manual"), (true, "Auto")],
-                            &mut auto_dump,
-                        );
-                        if auto_dump != prev_auto {
-                            self.dispatch(UiCommand::SetAecDumpAuto { enabled: auto_dump });
-                        }
-
-                        ui.add_space(4.0);
-                        if snap.aec_dump.is_recording {
-                            let secs = snap.aec_dump.recorded_ms / 1_000;
-                            let tenths = (snap.aec_dump.recorded_ms % 1_000) / 100;
-                            if solid_button(
-                                ui,
-                                &format!(
-                                    "{}  Stop & Save 5-WAV Stack ({secs}.{tenths}s)",
-                                    ph::STOP_CIRCLE
-                                ),
-                                pal.red_danger,
-                                34.0,
-                            )
-                            .clicked()
-                            {
-                                self.dispatch(UiCommand::StopAecDump);
-                            }
-                        } else if outline_pill_button(
-                            ui,
-                            &pal,
-                            &format!("{}  Start New 5-WAV AEC Dump", ph::RECORD),
-                            false,
-                            34.0,
-                        )
-                        .clicked()
-                        {
-                            self.dispatch(UiCommand::StartAecDump);
-                        }
-
-                        let status_note = if let Some(ref folder) = snap.aec_dump.last_saved_folder
-                        {
-                            format!(
-                                "Saved {} · {}/{folder}",
-                                snap.aec_dump.saved_count, snap.aec_dump.base_dir_display
-                            )
-                        } else {
-                            format!(
-                                "Output: {}/<date>_dump-NNN/ (5 WAV + meta.json)",
-                                snap.aec_dump.base_dir_display
-                            )
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(status_note)
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(pal.fg_muted),
-                            )
-                            .truncate(),
-                        );
-                    });
-                });
-                ui.add_space(TOKENS.section_gap);
-            }
-
-            let log_scroll_h = (ui.available_height() - 28.0).max(64.0);
-            card_frame(&pal).show(ui, |ui| {
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ScrollArea::vertical()
                         .id_salt("logs-scroll")
                         .max_height(log_scroll_h)
@@ -1549,7 +1478,7 @@ impl BmphoneApp {
                                 ui.label(
                                     RichText::new("No log entries at selected level.")
                                         .monospace()
-                                        .size(13.0)
+                                        .size(TOKENS.font_sub)
                                         .color(pal.fg_muted),
                                 );
                             } else {
@@ -1562,15 +1491,116 @@ impl BmphoneApp {
                                     ui.label(
                                         RichText::new(entry.format_line())
                                             .monospace()
-                                            .size(13.0)
+                                            .size(TOKENS.font_sub)
                                             .color(col),
                                     );
                                 }
                             }
                         });
                 });
+
+                if has_footer {
+                    ui.add_space(gap_to_footer);
+                    let footer_resp = ui.vertical(|ui| {
+                        if crate::IS_DEV_MODE {
+                            card_frame(&pal).show(ui, |ui| {
+                                let mut auto_dump = snap.aec_dump.auto_record_calls;
+                                let prev_auto = auto_dump;
+                                inline_pill_selector(
+                                    ui,
+                                    &pal,
+                                    "aec_dump_auto_calls",
+                                    "AEC Call Dump",
+                                    &[(false, "Manual"), (true, "Auto")],
+                                    &mut auto_dump,
+                                );
+                                if auto_dump != prev_auto {
+                                    self.dispatch(UiCommand::SetAecDumpAuto { enabled: auto_dump });
+                                }
+
+                                ui.add_space(4.0);
+                                if snap.aec_dump.is_recording {
+                                    let secs = snap.aec_dump.recorded_ms / 1_000;
+                                    let tenths = (snap.aec_dump.recorded_ms % 1_000) / 100;
+                                    if solid_button(
+                                        ui,
+                                        &format!(
+                                            "{}  Stop & Save 5-WAV Stack ({secs}.{tenths}s)",
+                                            ph::STOP_CIRCLE
+                                        ),
+                                        pal.red_danger,
+                                        34.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.dispatch(UiCommand::StopAecDump);
+                                    }
+                                } else if outline_pill_button(
+                                    ui,
+                                    &pal,
+                                    &format!("{}  Start New 5-WAV AEC Dump", ph::RECORD),
+                                    false,
+                                    34.0,
+                                )
+                                .clicked()
+                                {
+                                    self.dispatch(UiCommand::StartAecDump);
+                                }
+
+                                let status_note = if let Some(ref folder) =
+                                    snap.aec_dump.last_saved_folder
+                                {
+                                    format!(
+                                        "Saved {} · {}/{folder}",
+                                        snap.aec_dump.saved_count, snap.aec_dump.base_dir_display
+                                    )
+                                } else {
+                                    format!(
+                                        "Output: {}/<date>_dump-NNN/ (5 WAV + meta.json)",
+                                        snap.aec_dump.base_dir_display
+                                    )
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(status_note)
+                                            .monospace()
+                                            .size(TOKENS.font_tiny)
+                                            .color(pal.fg_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        }
+
+                        if let Some((acc_id, call_id)) = snap.last_black_box_call.clone() {
+                            if crate::IS_DEV_MODE {
+                                ui.add_space(TOKENS.section_gap);
+                            }
+                            if outline_pill_button(
+                                ui,
+                                &pal,
+                                &format!("{}  Export Call Black-Box JSON", ph::DOWNLOAD_SIMPLE),
+                                false,
+                                34.0,
+                            )
+                            .clicked()
+                            {
+                                self.dispatch(UiCommand::ExportCallBlackBox {
+                                    account_id: acc_id,
+                                    call_id,
+                                });
+                            }
+                        }
+                    });
+
+                    let actual_footer_h = footer_resp.response.rect.height();
+                    if (actual_footer_h - measured_footer_h).abs() > 0.5 {
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(footer_id, actual_footer_h));
+                        ui.ctx().request_repaint();
+                    }
+                }
             });
-        });
     }
 
     fn render_settings_about(&mut self, ui: &mut Ui, ctx: &Context) {
@@ -1708,22 +1738,17 @@ impl BmphoneApp {
                 // License & Commercial Terms Card
                 card_frame(&pal).show(ui, |ui| {
                     section_header(ui, &pal, "License", TOKENS.font_body, 24.0, |ui| {
-                        let lic_bg = tint_surface(
-                            pal.bg_card,
-                            pal.green_online,
-                            if pal.is_dark { 0.20 } else { 0.12 },
-                        );
-                        let lic_border = tint_surface(pal.border, pal.green_online, 0.50);
+                        let (lic_bg, lic_border) = pal.tinted_pair(pal.green_online);
                         Frame::new()
                             .fill(lic_bg)
                             .stroke(Stroke::new(1.0_f32, lic_border))
-                            .corner_radius(CornerRadius::same(7))
+                            .corner_radius(CornerRadius::same(TOKENS.radius_sm))
                             .inner_margin(Margin::symmetric(8, 2))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new("AGPL-3.0-only")
                                         .monospace()
-                                        .size(11.0)
+                                        .size(TOKENS.font_micro)
                                         .color(pal.green_online)
                                         .strong(),
                                 );
@@ -1741,7 +1766,7 @@ impl BmphoneApp {
                         RichText::new(
                             "This program is free software distributed under the GNU Affero General Public License v3.0 (AGPL-3.0-only), without any warranty.",
                         )
-                        .size(12.0)
+                        .size(TOKENS.font_sub)
                         .color(pal.fg_muted),
                     );
                     ui.add_space(4.0);
@@ -1749,7 +1774,7 @@ impl BmphoneApp {
                         RichText::new(
                             "Commercial Licensing: Dual-licensing for closed-source or proprietary integrations is available from the copyright holder at git@bymaker.com.",
                         )
-                        .size(12.0)
+                        .size(TOKENS.font_sub)
                         .color(pal.fg_muted),
                     );
                 });
@@ -1883,14 +1908,14 @@ impl BmphoneApp {
                                     ui.label(
                                         RichText::new(crate_name)
                                             .monospace()
-                                            .size(12.0)
+                                            .size(TOKENS.font_sub)
                                             .color(pal.fg_primary)
                                             .strong(),
                                     );
                                     ui.label(
                                         RichText::new(format!("({license_tag})"))
                                             .monospace()
-                                            .size(11.0)
+                                            .size(TOKENS.font_tiny)
                                             .color(pal.accent_yaru),
                                     );
                                     ui.with_layout(
@@ -1912,14 +1937,18 @@ impl BmphoneApp {
                                         },
                                     );
                                 });
-                                ui.label(RichText::new(desc).size(11.5).color(pal.fg_muted));
+                                ui.label(
+                                    RichText::new(desc)
+                                        .size(TOKENS.font_tiny)
+                                        .color(pal.fg_muted),
+                                );
                                 let short_url = url.strip_prefix("https://").unwrap_or(url);
                                 if ui
                                     .add(
                                         egui::Label::new(
                                             RichText::new(short_url)
                                                 .monospace()
-                                                .size(11.0)
+                                                .size(TOKENS.font_tiny)
                                                 .color(pal.accent_yaru)
                                                 .underline(),
                                         )
@@ -1958,21 +1987,29 @@ fn render_about_kv_row(
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
-                ui.label(RichText::new(icon).size(15.0).color(pal.fg_muted));
+                ui.label(
+                    RichText::new(icon)
+                        .size(TOKENS.font_section)
+                        .color(pal.fg_muted),
+                );
                 ui.allocate_ui_with_layout(
                     Vec2::new(64.0, 32.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.add(
-                            egui::Label::new(RichText::new(label).size(12.5).color(pal.fg_muted))
-                                .truncate(),
+                            egui::Label::new(
+                                RichText::new(label)
+                                    .size(TOKENS.font_sub)
+                                    .color(pal.fg_muted),
+                            )
+                            .truncate(),
                         );
                     },
                 );
                 ui.add(
                     egui::Label::new(
                         RichText::new(value)
-                            .size(12.5)
+                            .size(TOKENS.font_sub)
                             .color(pal.fg_primary)
                             .strong(),
                     )
@@ -2120,11 +2157,11 @@ pub(super) fn render_percentage_gain_slider(
 
             // 1. Center 100% detent tick mark (painted behind rail & knob so tips peek cleanly above/below)
             let tick_col = if auto_controlled {
-                pal.fg_muted.gamma_multiply(0.35)
+                pal.fg_disabled()
             } else if pct == 100 {
                 pal.accent_yaru.gamma_multiply(0.85)
             } else {
-                pal.fg_muted.gamma_multiply(0.65)
+                pal.fg_subtle()
             };
             painter.line_segment(
                 [Pos2::new(mid_x, cy - 11.5), Pos2::new(mid_x, cy + 11.5)],
@@ -2136,7 +2173,7 @@ pub(super) fn render_percentage_gain_slider(
                 Pos2::new(rail_left - 3.0, cy - 3.0),
                 Pos2::new(rail_right + 3.0, cy + 3.0),
             );
-            painter.rect_filled(rail_rect, CornerRadius::same(3), pal.bg_subtle);
+            painter.rect_filled(rail_rect, CornerRadius::same(TOKENS.radius_xs), pal.bg_subtle);
 
             // 3. Circular handle
             let shown_pct = if auto_controlled { 100 } else { pct };
@@ -2305,11 +2342,7 @@ fn render_inline_help_button(
         let hovered = resp.hovered();
         if active || hovered {
             let fill = if active {
-                tint_surface(
-                    pal.bg_card,
-                    pal.accent_yaru,
-                    if pal.is_dark { 0.28 } else { 0.14 },
-                )
+                pal.tinted_bg(pal.accent_yaru)
             } else {
                 pal.bg_subtle
             };
@@ -2324,7 +2357,7 @@ fn render_inline_help_button(
             rect.center(),
             Align2::CENTER_CENTER,
             ph::QUESTION,
-            FontId::proportional(13.0),
+            FontId::proportional(TOKENS.font_label),
             col,
         );
         resp.clicked().then_some(rect)
@@ -2353,12 +2386,29 @@ fn inline_pill_selector_with_help<T: Copy + PartialEq>(
             .layout(Layout::left_to_right(Align::Center)),
     );
     lbl_ui.spacing_mut().item_spacing.x = 3.0;
-    lbl_ui.add(egui::Label::new(RichText::new(label).size(13.5).color(pal.fg_muted)).truncate());
+    lbl_ui.add(
+        egui::Label::new(
+            RichText::new(label)
+                .size(TOKENS.font_label)
+                .color(pal.fg_muted),
+        )
+        .truncate(),
+    );
     let help_clicked = render_inline_help_button(&mut lbl_ui, pal, help_active, id_salt);
 
     let ctrl_left = row_rect.left() + label_w + 8.0;
     let track_rect = Rect::from_min_max(Pos2::new(ctrl_left, row_rect.top()), row_rect.max);
-    let changed = paint_segmented_track(ui, pal, id_salt, track_rect, 10, 8, 13.5, items, current);
+    let changed = paint_segmented_track(
+        ui,
+        pal,
+        id_salt,
+        track_rect,
+        TOKENS.radius_md,
+        TOKENS.radius_sm,
+        TOKENS.font_label,
+        items,
+        current,
+    );
     (changed, help_clicked)
 }
 
@@ -2377,7 +2427,7 @@ fn labeled_control_row_with_help<R>(
     let lbl_col = if enabled {
         pal.fg_muted
     } else {
-        pal.fg_muted.gamma_multiply(0.55)
+        pal.fg_disabled()
     };
 
     let mut help_clicked = None;
@@ -2391,7 +2441,10 @@ fn labeled_control_row_with_help<R>(
                     .layout(Layout::left_to_right(Align::Center)),
             );
             lbl_ui.spacing_mut().item_spacing.x = 3.0;
-            lbl_ui.add(egui::Label::new(RichText::new(label).size(13.5).color(lbl_col)).truncate());
+            lbl_ui.add(
+                egui::Label::new(RichText::new(label).size(TOKENS.font_label).color(lbl_col))
+                    .truncate(),
+            );
             help_clicked = render_inline_help_button(&mut lbl_ui, pal, help_active, label);
 
             ui.spacing_mut().interact_size.y = row_h;

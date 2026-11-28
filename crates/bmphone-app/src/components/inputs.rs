@@ -36,12 +36,20 @@ pub fn segmented_tabs<T: Copy + PartialEq>(
         ui.allocate_exact_size(Vec2::new(total_w, SEGMENTED_TABS_HEIGHT), Sense::hover());
     let col_w = (total_w - 6.0) / (items.len() as f32).max(1.0);
     let font_size = if items.len() >= 5 && col_w < 78.0 {
-        12.5
+        TOKENS.font_sub
     } else {
-        13.5
+        TOKENS.font_label
     };
     paint_segmented_track(
-        ui, pal, id_salt, track_rect, 10, 8, font_size, items, current,
+        ui,
+        pal,
+        id_salt,
+        track_rect,
+        TOKENS.radius_md,
+        TOKENS.radius_sm,
+        font_size,
+        items,
+        current,
     )
 }
 
@@ -58,7 +66,17 @@ pub fn segmented_tabs_compact<T: Copy + PartialEq>(
         Vec2::new(width.max(100.0), COMPACT_SEGMENTED_HEIGHT),
         Sense::hover(),
     );
-    paint_segmented_track(ui, pal, id_salt, track_rect, 10, 8, 12.5, items, current)
+    paint_segmented_track(
+        ui,
+        pal,
+        id_salt,
+        track_rect,
+        TOKENS.radius_md,
+        TOKENS.radius_sm,
+        TOKENS.font_sub,
+        items,
+        current,
+    )
 }
 
 /// Horizontally scrollable Libadwaita segmented tab bar (`36 px` tall) with `‹` / `›` arrow buttons,
@@ -88,7 +106,7 @@ pub fn scrollable_segmented_tabs<T: Clone + PartialEq>(
         ui.multiply_opacity(alpha);
         ui.painter().rect(
             track_rect,
-            CornerRadius::same(10),
+            CornerRadius::same(TOKENS.radius_md),
             pal.bg_subtle,
             Stroke::new(1.0_f32, pal.border),
             StrokeKind::Inside,
@@ -102,9 +120,13 @@ pub fn scrollable_segmented_tabs<T: Clone + PartialEq>(
                 cursor_x += gap;
             }
             let text_w = ui.fonts(|f| {
-                f.layout_no_wrap(label.clone(), FontId::proportional(13.0), pal.fg_primary)
-                    .size()
-                    .x
+                f.layout_no_wrap(
+                    label.clone(),
+                    FontId::proportional(TOKENS.font_label),
+                    pal.fg_primary,
+                )
+                .size()
+                .x
             });
             let pill_w = (text_w + 22.0).max(48.0);
             laid_out.push((val, label.clone(), cursor_x, pill_w));
@@ -205,7 +227,7 @@ pub fn scrollable_segmented_tabs<T: Clone + PartialEq>(
             if is_sel {
                 clipped_painter.rect(
                     pill_rect,
-                    CornerRadius::same(8),
+                    CornerRadius::same(TOKENS.radius_sm),
                     lerp_color(pal.bg_card, pal.bg_subtle, 0.25 * press_t),
                     Stroke::new(1.0_f32, pal.border),
                     StrokeKind::Inside,
@@ -217,7 +239,7 @@ pub fn scrollable_segmented_tabs<T: Clone + PartialEq>(
                     pal.accent_yaru,
                     (if pal.is_dark { 0.20 } else { 0.12 }) * press_t,
                 );
-                clipped_painter.rect_filled(pill_rect, CornerRadius::same(8), fill);
+                clipped_painter.rect_filled(pill_rect, CornerRadius::same(TOKENS.radius_sm), fill);
             }
 
             let text_col = if is_sel {
@@ -229,7 +251,7 @@ pub fn scrollable_segmented_tabs<T: Clone + PartialEq>(
                 pill_rect.center(),
                 Align2::CENTER_CENTER,
                 label,
-                FontId::proportional(13.0),
+                FontId::proportional(TOKENS.font_label),
                 text_col,
             );
 
@@ -279,8 +301,8 @@ pub fn scrollable_segmented_tabs<T: Clone + PartialEq>(
             let fill = tint_surface(pal.bg_subtle, pal.bg_card, 0.85 * h_t);
             let rounding = if is_left {
                 CornerRadius {
-                    nw: 8,
-                    sw: 8,
+                    nw: TOKENS.radius_sm,
+                    sw: TOKENS.radius_sm,
                     ne: 0,
                     se: 0,
                 }
@@ -288,8 +310,8 @@ pub fn scrollable_segmented_tabs<T: Clone + PartialEq>(
                 CornerRadius {
                     nw: 0,
                     sw: 0,
-                    ne: 8,
-                    se: 8,
+                    ne: TOKENS.radius_sm,
+                    se: TOKENS.radius_sm,
                 }
             };
             ui.painter().rect_filled(btn_rect, rounding, fill);
@@ -303,7 +325,7 @@ pub fn scrollable_segmented_tabs<T: Clone + PartialEq>(
                     Pos2::new(div_x, btn_rect.top() + 4.0),
                     Pos2::new(div_x, btn_rect.bottom() - 4.0),
                 ],
-                Stroke::new(1.0_f32, pal.border.gamma_multiply(0.8)),
+                Stroke::new(1.0_f32, pal.border_subtle()),
             );
             let icon = if is_left {
                 egui_phosphor::regular::CARET_LEFT
@@ -315,7 +337,7 @@ pub fn scrollable_segmented_tabs<T: Clone + PartialEq>(
                 btn_rect.center(),
                 Align2::CENTER_CENTER,
                 icon,
-                FontId::proportional(13.0),
+                FontId::proportional(TOKENS.font_label),
                 icon_col,
             );
             if resp.clicked() {
@@ -362,11 +384,28 @@ pub fn inline_pill_selector<T: Copy + PartialEq>(
             .max_rect(label_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    lbl_ui.add(egui::Label::new(RichText::new(label).size(13.5).color(pal.fg_muted)).truncate());
+    lbl_ui.add(
+        egui::Label::new(
+            RichText::new(label)
+                .size(TOKENS.font_label)
+                .color(pal.fg_muted),
+        )
+        .truncate(),
+    );
 
     let ctrl_left = row_rect.left() + label_w + 8.0;
     let track_rect = Rect::from_min_max(Pos2::new(ctrl_left, row_rect.top()), row_rect.max);
-    changed |= paint_segmented_track(ui, pal, id_salt, track_rect, 10, 8, 13.5, items, current);
+    changed |= paint_segmented_track(
+        ui,
+        pal,
+        id_salt,
+        track_rect,
+        TOKENS.radius_md,
+        TOKENS.radius_sm,
+        TOKENS.font_label,
+        items,
+        current,
+    );
     changed
 }
 
@@ -530,7 +569,7 @@ pub fn labeled_control_row<R>(
     let lbl_col = if enabled {
         pal.fg_muted
     } else {
-        pal.fg_muted.gamma_multiply(0.55)
+        pal.fg_disabled()
     };
 
     ui.horizontal(|ui| {
@@ -540,7 +579,7 @@ pub fn labeled_control_row<R>(
             Pos2::new(lbl_rect.left(), lbl_rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(13.5),
+            FontId::proportional(TOKENS.font_label),
             lbl_col,
         );
         ui.spacing_mut().interact_size.y = row_h;
@@ -809,11 +848,7 @@ fn styled_input_custom_with_style(
     }
 
     let base_border = box_style.idle_border_tint.unwrap_or(pal.border);
-    let idle_hover_border = lerp_color(
-        base_border,
-        tint_surface(pal.border, pal.accent_yaru, 0.55),
-        hover_t,
-    );
+    let idle_hover_border = lerp_color(base_border, pal.tinted_border(pal.accent_yaru), hover_t);
     let border_col = lerp_color(idle_hover_border, pal.accent_yaru, focus_t);
     ui.painter().rect(
         outer_rect,
@@ -954,7 +989,7 @@ pub fn bottom_nav_bar<T: Copy + PartialEq>(
                     Pos2::new(col_rect.left(), cy - 10.0),
                     Pos2::new(col_rect.left(), cy + 10.0),
                 ],
-                Stroke::new(1.0_f32, pal.border.gamma_multiply(0.65)),
+                Stroke::new(1.0_f32, pal.border_subtle()),
             );
         }
 
@@ -990,7 +1025,7 @@ pub fn bottom_nav_bar<T: Copy + PartialEq>(
             );
             ui.painter().rect_filled(
                 col_rect.shrink2(Vec2::new(8.0, 6.0)),
-                CornerRadius::same(10),
+                CornerRadius::same(TOKENS.radius_md),
                 bg,
             );
         }
@@ -1001,7 +1036,7 @@ pub fn bottom_nav_bar<T: Copy + PartialEq>(
                 Vec2::new(44.0, 3.0),
             );
             ui.painter()
-                .rect_filled(ind, CornerRadius::same(2), pal.accent_yaru);
+                .rect_filled(ind, CornerRadius::same(TOKENS.radius_xs), pal.accent_yaru);
         }
 
         let label_col = if is_selected {

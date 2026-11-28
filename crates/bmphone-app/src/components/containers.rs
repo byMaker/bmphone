@@ -10,7 +10,7 @@ use egui::{
 use egui_phosphor::regular as ph;
 
 use crate::components::buttons::{
-    circle_icon_button, fit_galley_with_dots, outline_pill_button, solid_button, tint_surface,
+    circle_icon_button, fit_galley_with_dots, outline_pill_button, solid_button,
 };
 use crate::components::icons::{icon_badge, paint_close_x};
 use crate::theme::{GnomeYaruPalette, TOKENS};
@@ -22,6 +22,44 @@ pub enum ToastKind {
     Success,
     Warning,
     Error,
+}
+
+/// Standardized elevated popover / dropdown / tooltip container (`TOKENS.popover_radius`, `pal.shadow_popover`).
+pub fn popover_frame(pal: &GnomeYaruPalette, inner_margin: i8) -> Frame {
+    Frame::new()
+        .fill(pal.bg_card)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .corner_radius(CornerRadius::same(TOKENS.popover_radius))
+        .inner_margin(Margin::same(inner_margin))
+        .shadow(Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: pal.shadow_popover,
+        })
+}
+
+/// Paints a standardized compact tinted pill badge (`TOKENS.radius_sm`, `pal.tinted_pair(accent)`).
+pub fn paint_tinted_badge(
+    painter: &egui::Painter,
+    pal: &GnomeYaruPalette,
+    rect: Rect,
+    galley: std::sync::Arc<egui::Galley>,
+    accent: Color32,
+) {
+    let (bg, border) = pal.tinted_pair(accent);
+    painter.rect(
+        rect,
+        CornerRadius::same(TOKENS.radius_sm),
+        bg,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    let text_pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, accent);
 }
 
 /// Floating web-app style mini toast card anchored at the top center of the window (`Order::Tooltip`) with slide-down & fade animations.
@@ -40,8 +78,7 @@ pub fn floating_toast_overlay(
         ToastKind::Warning => (ph::ARROWS_CLOCKWISE, pal.amber_warn),
         ToastKind::Error => (ph::WARNING_CIRCLE, pal.red_danger),
     };
-    let bg = tint_surface(pal.bg_card, accent, if pal.is_dark { 0.22 } else { 0.11 });
-    let border = tint_surface(pal.border, accent, if pal.is_dark { 0.65 } else { 0.55 });
+    let (bg, border) = pal.tinted_pair(accent);
     let screen = ctx.screen_rect();
     let max_toast_w = (screen.width() - 28.0).clamp(210.0, 356.0);
     let y_offset = 60.0 - (1.0 - anim_alpha) * 10.0;
@@ -54,13 +91,13 @@ pub fn floating_toast_overlay(
             Frame::new()
                 .fill(bg)
                 .stroke(Stroke::new(1.0_f32, border))
-                .corner_radius(CornerRadius::same(12))
+                .corner_radius(CornerRadius::same(TOKENS.radius_lg))
                 .inner_margin(Margin::symmetric(12, 8))
                 .shadow(Shadow {
                     offset: [0, 6],
                     blur: 18,
                     spread: 0,
-                    color: Color32::from_black_alpha(if pal.is_dark { 110 } else { 38 }),
+                    color: pal.shadow_popover,
                 })
                 .show(ui, |ui| {
                     ui.set_max_width(max_toast_w);
@@ -71,14 +108,19 @@ pub fn floating_toast_overlay(
                         Layout::left_to_right(Align::Center)
                     };
                     ui.with_layout(row_layout, |ui| {
-                        ui.label(RichText::new(icon).size(15.5).color(accent).strong());
+                        ui.label(
+                            RichText::new(icon)
+                                .size(TOKENS.font_section)
+                                .color(accent)
+                                .strong(),
+                        );
                         ui.vertical(|ui| {
                             ui.set_max_width(text_w);
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(title)
-                                        .size(12.5)
+                                        .size(TOKENS.font_sub)
                                         .color(pal.fg_primary)
                                         .strong(),
                                 )
@@ -90,7 +132,7 @@ pub fn floating_toast_overlay(
                                         egui::Label::new(
                                             RichText::new(sub)
                                                 .monospace()
-                                                .size(11.0)
+                                                .size(TOKENS.font_tiny)
                                                 .color(pal.fg_muted),
                                         )
                                         .wrap(),
@@ -226,7 +268,11 @@ pub fn list_row_3line(
 
                 let badge_info = title_badge.map(|(b_text, b_color)| {
                     let g = ui.fonts(|f| {
-                        f.layout_no_wrap(b_text.to_string(), FontId::proportional(10.5), b_color)
+                        f.layout_no_wrap(
+                            b_text.to_string(),
+                            FontId::proportional(TOKENS.font_micro),
+                            b_color,
+                        )
                     });
                     let bw = g.size().x + 10.0;
                     (g, bw, b_color)
@@ -251,27 +297,7 @@ pub fn list_row_3line(
                     let badge_rect =
                         Rect::from_min_size(Pos2::new(bx, cy - bh * 0.5), Vec2::new(bw, bh))
                             .round_to_pixels(ppp);
-                    let badge_bg = tint_surface(
-                        pal.bg_card,
-                        badge_color,
-                        if pal.is_dark { 0.22 } else { 0.12 },
-                    );
-                    let badge_border = tint_surface(pal.border, badge_color, 0.55);
-                    painter.rect(
-                        badge_rect,
-                        CornerRadius::same(6),
-                        badge_bg,
-                        Stroke::new(1.0_f32, badge_border),
-                        StrokeKind::Inside,
-                    );
-                    painter.galley(
-                        Pos2::new(
-                            badge_rect.left() + 5.0,
-                            badge_rect.center().y - badge_galley.size().y * 0.5,
-                        ),
-                        badge_galley,
-                        badge_color,
-                    );
+                    paint_tinted_badge(&painter, pal, badge_rect, badge_galley, badge_color);
                 }
 
                 ui.add(
@@ -287,7 +313,7 @@ pub fn list_row_3line(
                     egui::Label::new(
                         RichText::new(line3)
                             .monospace()
-                            .size(11.5)
+                            .size(TOKENS.font_tiny)
                             .color(pal.fg_muted),
                     )
                     .truncate(),
@@ -438,7 +464,7 @@ pub fn confirm_modal(
             ui.painter().rect_filled(
                 scrim_rect,
                 CornerRadius::same(TOKENS.window_radius),
-                Color32::from_black_alpha(if pal.is_dark { 145 } else { 96 }),
+                pal.scrim_modal,
             );
             resp
         })
@@ -458,7 +484,7 @@ pub fn confirm_modal(
                     offset: [0, 8],
                     blur: 22,
                     spread: 0,
-                    color: Color32::from_black_alpha(72),
+                    color: pal.shadow_modal,
                 })
                 .show(ui, |ui| {
                     ui.set_width(modal_w - 32.0);
@@ -474,7 +500,7 @@ pub fn confirm_modal(
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(title)
-                                .size(16.0)
+                                .size(TOKENS.font_section)
                                 .color(pal.fg_primary)
                                 .strong(),
                         );

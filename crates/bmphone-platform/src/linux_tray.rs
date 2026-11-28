@@ -14,6 +14,13 @@ use ksni::{Category, Handle, Icon, Status, ToolTip, Tray, TrayService};
 use crate::desktop::{TrayAction, TrayBackend, TrayState};
 use crate::linux_dbus::has_status_notifier_watcher;
 
+/// Tray status badge RGB colors synchronized with `GnomeYaruPalette` status tokens.
+const TRAY_IN_CALL_RGB: (u8, u8, u8) = (98, 160, 234);
+const TRAY_ALERT_RGB: (u8, u8, u8) = (198, 46, 36);
+const TRAY_ONLINE_RGB: (u8, u8, u8) = (46, 194, 126);
+const TRAY_REGISTERING_RGB: (u8, u8, u8) = (245, 194, 17);
+const TRAY_OFFLINE_RGB: (u8, u8, u8) = (158, 157, 154);
+
 struct SniTrayModel {
     state: TrayState,
     actions: Arc<Mutex<VecDeque<TrayAction>>>,
@@ -49,17 +56,20 @@ impl Tray for SniTrayModel {
 
     fn icon_pixmap(&self) -> Vec<Icon> {
         let (r, g, b) = if self.state.in_call {
-            (53, 132, 228) // GNOME Blue during active call
+            TRAY_IN_CALL_RGB
         } else if self.state.do_not_disturb || self.state.has_error {
-            (224, 27, 36) // Red for DND or registration error
+            TRAY_ALERT_RGB
         } else if self.state.online_accounts > 0 {
-            (46, 194, 126) // Emerald green when registered
+            TRAY_ONLINE_RGB
         } else if self.state.total_enabled_accounts > 0 {
-            (245, 194, 17) // Amber while registering
+            TRAY_REGISTERING_RGB
         } else {
-            (130, 130, 135) // Neutral gray when no accounts enabled
+            TRAY_OFFLINE_RGB
         };
-        vec![build_argb32_badge_icon(24, r, g, b)]
+        vec![
+            build_argb32_badge_icon(24, r, g, b),
+            build_argb32_badge_icon(48, r, g, b),
+        ]
     }
 
     fn tool_tip(&self) -> ToolTip {

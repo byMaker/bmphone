@@ -505,26 +505,21 @@ pub fn paint_background_visualizer(
 }
 
 fn highlight_dtmf_color(base: Color32, pal: &GnomeYaruPalette, amount: f32) -> Color32 {
-    let t = amount.clamp(0.0, 1.0);
-    let target = pal.amber_warn;
-    let r = base.r() as f32 + (target.r() as f32 - base.r() as f32) * t;
-    let g = base.g() as f32 + (target.g() as f32 - base.g() as f32) * t;
-    let b = base.b() as f32 + (target.b() as f32 - base.b() as f32) * t;
-    Color32::from_rgba_unmultiplied(r.round() as u8, g.round() as u8, b.round() as u8, base.a())
+    let target = Color32::from_rgba_unmultiplied(
+        pal.amber_warn.r(),
+        pal.amber_warn.g(),
+        pal.amber_warn.b(),
+        base.a(),
+    );
+    crate::theme::lerp_color(base, target, amount)
 }
 
 fn blend_tx_rx(pal: &GnomeYaruPalette, mix: f32, alpha: f32) -> Color32 {
-    let m = mix.clamp(0.0, 1.0);
-    let a = pal.accent_yaru;
-    let b = pal.blue_peer;
-    let r = a.r() as f32 + (b.r() as f32 - a.r() as f32) * m;
-    let g = a.g() as f32 + (b.g() as f32 - a.g() as f32) * m;
-    let bl = a.b() as f32 + (b.b() as f32 - a.b() as f32) * m;
-
+    let mixed = crate::theme::lerp_color(pal.accent_yaru, pal.blue_peer, mix);
     Color32::from_rgba_unmultiplied(
-        r.round() as u8,
-        g.round() as u8,
-        bl.round() as u8,
+        mixed.r(),
+        mixed.g(),
+        mixed.b(),
         (alpha.clamp(0.0, 1.0) * 255.0) as u8,
     )
 }
