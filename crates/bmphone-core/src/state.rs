@@ -5,7 +5,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use bmphone_audio::{AecDumpStatus, AudioDeviceList, MicTestPhase, VoiceVisSnapshot};
+use bmphone_audio::{
+    AecDumpStatus, AecEngineKind, AudioDeviceList, DspLevel, MicTestPhase, VoiceVisSnapshot,
+};
 use bmphone_platform::{LogEntry, LogLevel, RedactedSecret};
 use bmphone_storage::{
     AccountId, AccountProfile, AppPreferences, CallDirectionRecord, CallHistoryEntry, ContactEntry,
@@ -331,4 +333,25 @@ pub enum UiCommand {
     DismissLastCallOutcome,
     ReconnectNetwork,
     Shutdown,
+}
+
+/// Converts a persisted [`EchoCancellerBackend`] choice into its runtime [`AecEngineKind`].
+#[inline]
+pub const fn to_aec_engine_kind(backend: EchoCancellerBackend) -> AecEngineKind {
+    match backend {
+        EchoCancellerBackend::BuiltIn => AecEngineKind::BuiltIn,
+        EchoCancellerBackend::Sonora => AecEngineKind::Sonora,
+        EchoCancellerBackend::WebrtcAec3 => AecEngineKind::WebrtcAec3,
+    }
+}
+
+/// Converts a persisted [`VoiceDspLevel`] choice into its runtime [`DspLevel`].
+#[inline]
+pub const fn to_dsp_level(level: VoiceDspLevel) -> DspLevel {
+    match level {
+        VoiceDspLevel::Off => DspLevel::Off,
+        VoiceDspLevel::Low => DspLevel::Low,
+        VoiceDspLevel::Medium => DspLevel::Medium,
+        VoiceDspLevel::High => DspLevel::High,
+    }
 }

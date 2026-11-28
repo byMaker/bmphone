@@ -9,6 +9,7 @@ pub mod aec_backends;
 pub mod aec_dump;
 pub mod engine;
 pub mod resample;
+pub mod ringtone_decoder;
 pub mod router;
 pub mod telemetry;
 pub mod tones;
@@ -23,6 +24,10 @@ pub use engine::{
     MicTestPhase,
 };
 pub use resample::{DriftCompensator, LinearResampler};
+pub use ringtone_decoder::{
+    decode_custom_ringtone_bytes, decode_custom_ringtone_file, DecodedCustomRingtone,
+    CUSTOM_RINGTONE_ID, SUPPORTED_RINGTONE_EXTENSIONS,
+};
 pub use router::{
     AudioFocusTarget, EngineAudioBridge, RealtimeAudioEndpoints, SingleFocusAudioHub,
     SPSC_RING_CAPACITY_SAMPLES,
@@ -30,11 +35,7 @@ pub use router::{
 pub use telemetry::{
     compute_frame_vis_metrics, SharedVoiceTelemetry, VoiceVisSnapshot, VIS_SPECTRUM_BANDS,
 };
-pub use tones::{
-    decode_custom_ringtone_bytes, decode_custom_ringtone_file, dtmf_frequencies_hz,
-    find_ringtone_preset, RingtonePreset, CUSTOM_RINGTONE_ID, RINGTONE_PRESETS,
-    SUPPORTED_RINGTONE_EXTENSIONS,
-};
+pub use tones::{dtmf_frequencies_hz, find_ringtone_preset, RingtonePreset, RINGTONE_PRESETS};
 pub use voice_dsp::{DspLevel, RxVoiceNormalizer, TxVoiceProcessor};
 
 /// Canonical internal voice processing sample rate (`48 000 Hz`).

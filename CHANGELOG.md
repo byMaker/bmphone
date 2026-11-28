@@ -5,6 +5,11 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.5] - 2026-11-28
+
+### Changed
+- `bmphone-core` & `bmphone-audio`: decomposed monolithic `controller.rs` into `controller/{mod,commands,events,network,classify}`, split `audio/engine.rs` into `engine/{mod,devices,streams,worker}` isolating real-time `cpal` callbacks inside `streams.rs`, extracted file/codec ringtone decoding into `ringtone_decoder.rs`, and centralized storage-to-audio enum conversions (`to_aec_engine_kind`, `to_dsp_level`).
+
 ## [0.7.4] - 2026-11-28
 
 ### Changed

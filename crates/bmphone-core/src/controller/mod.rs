@@ -1,0 +1,703 @@
+//! MODULE_CONTRACT: Multi-account `SipEngine` supervisor (`PhoneController`) state shell, startup/tick/snapshot lifecycle, debounced preference flushing, and submodule coordination (`commands`, `events`, `network`, `classify`).
+//! INVARIANTS: `#![forbid(unsafe_code)]`; every enabled `AccountProfile` owns an isolated `SipEngine`; secrets are registered with `AppLogBuffer` before engine startup; `snapshot()` shares immutable collections via `Arc`.
+//! SAFETY_AND_RT: Drains `EngineEvent` queues via non-blocking `try_recv_event`; flushes pending preferences and joins all worker threads deterministically on `Shutdown` or `Drop`.
+
+mod classify;
+mod commands;
+mod events;
+mod network;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bmphone_audio::{
+    AlertToneMode, AudioCallState, AudioDeviceList, AudioEngineSettings, AudioRuntime,
+    MicTestPhase, SingleFocusAudioHub,
+};
+use bmphone_platform::{
+    AppLogBuffer, CredentialStore, LogLevel, NotificationAction, NotificationBackend, TrayAction,
+    TrayBackend, TrayState,
+};
+use bmphone_storage::{
+    sort_contacts, AccountId, AccountProfile, AppPreferences, CallDirectionRecord,
+    CallHistoryEntry, ContactEntry, SipTransportKind, SrtpPolicy, StorageManager,
+};
+use bmsip_engine::{EngineEvent, SipEngine};
+
+use crate::error::CoreError;
+use crate::state::{
+    to_aec_engine_kind, to_dsp_level, AccountRegistrationStatus, AccountRuntimeSummary,
+    ActiveCallLine, AppStateSnapshot, CallLinePhase, CallTransferProgress, LastCallOutcome,
+    UiCommand,
+};
+
+use events::{format_dtmf_history, now_epoch_ms};
+
+pub(super) const MAX_CACHED_BLACK_BOXES: usize = 32;
+const PREFERENCES_FLUSH_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Result emitted by [`spawn_custom_ringtone_picker_and_decode`] off the GUI thread.
+#[derive(Debug)]
+pub enum CustomRingtonePickerResult {
+    Cancelled,
+    Loaded {
+        display_name: String,
+        extension: String,
+        raw_bytes: Vec<u8>,
+        pcm: Arc<[i16]>,
+    },
+    Failed(String),
+}
+
+/// Spawns a non-blocking worker that opens the native file picker and decodes/resamples the chosen
+/// audio file (`MP3`, `WAV`, `OGG`, `Opus`, `FLAC`, `M4A`) off the UI thread.
+pub fn spawn_custom_ringtone_picker_and_decode(
+) -> std::sync::mpsc::Receiver<CustomRingtonePickerResult> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("bmphone-ringtone-loader".to_string())
+        .spawn(move || {
+            let picker_rx = bmphone_platform::spawn_ringtone_file_picker();
+            let outcome = match picker_rx.recv() {
+                Ok(Some(path)) => {
+                    let display_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    match bmphone_audio::decode_custom_ringtone_file(&path) {
+                        Ok((raw_bytes, extension, pcm)) => CustomRingtonePickerResult::Loaded {
+                            display_name: display_name
+                                .unwrap_or_else(|| format!("custom.{extension}")),
+                            extension,
+                            raw_bytes,
+                            pcm,
+                        },
+                        Err(err) => CustomRingtonePickerResult::Failed(err),
+                    }
+                }
+                Ok(None) | Err(_) => CustomRingtonePickerResult::Cancelled,
+            };
+            let _ = tx.send(outcome);
+        });
+    rx
+}
+
+/// Platform & audio dependencies injected into [`PhoneController`].
+pub struct ControllerDeps {
+    pub storage: StorageManager,
+    pub credentials: Arc<dyn CredentialStore>,
+    pub logs: Arc<AppLogBuffer>,
+    pub audio_hub: Arc<SingleFocusAudioHub>,
+    pub audio_runtime: Option<Arc<AudioRuntime>>,
+    pub tray: Arc<dyn TrayBackend>,
+    pub notifications: Arc<dyn NotificationBackend>,
+    pub bind_ip: IpAddr,
+}
+
+pub(super) struct RunningAccount {
+    pub(super) engine: SipEngine,
+    pub(super) status: AccountRegistrationStatus,
+    pub(super) local_sip_addr: SocketAddr,
+    pub(super) registrar_addr: SocketAddr,
+    pub(super) pending_outbound: VecDeque<(Option<String>, String)>,
+}
+
+pub(super) struct TrackedCall {
+    pub(super) account_id: AccountId,
+    pub(super) account_label: String,
+    pub(super) call_id: String,
+    pub(super) direction: CallDirectionRecord,
+    pub(super) peer_display: Option<String>,
+    pub(super) peer_target: String,
+    pub(super) phase: CallLinePhase,
+    pub(super) local_hold: bool,
+    pub(super) remote_hold: bool,
+    pub(super) started_at_epoch_ms: u64,
+    pub(super) connected_at_epoch_ms: Option<u64>,
+    pub(super) negotiated_codec: Option<String>,
+    pub(super) srtp_active: bool,
+    pub(super) locally_declined: bool,
+    pub(super) locally_cancelled: bool,
+    pub(super) locally_hung_up: bool,
+    pub(super) tx_dtmf: String,
+    pub(super) rx_dtmf: String,
+    pub(super) last_transfer_status: Option<CallTransferProgress>,
+}
+
+/// Headless multi-account SIP softphone controller.
+pub struct PhoneController {
+    pub(super) storage: StorageManager,
+    pub(super) credentials: Arc<dyn CredentialStore>,
+    pub(super) logs: Arc<AppLogBuffer>,
+    pub(super) audio_hub: Arc<SingleFocusAudioHub>,
+    pub(super) audio_runtime: Option<Arc<AudioRuntime>>,
+    pub(super) custom_ringtone_pcm: Option<Arc<[i16]>>,
+    pub(super) tray: Arc<dyn TrayBackend>,
+    pub(super) notifications: Arc<dyn NotificationBackend>,
+    pub(super) bind_ip: IpAddr,
+    pub(super) accounts: Vec<AccountProfile>,
+    pub(super) contacts: Arc<[ContactEntry]>,
+    pub(super) recents: Arc<[CallHistoryEntry]>,
+    pub(super) preferences: Arc<AppPreferences>,
+    pub(super) dirty_prefs_since: Option<Instant>,
+    pub(super) log_filter_level: LogLevel,
+    pub(super) engines: HashMap<AccountId, RunningAccount>,
+    pub(super) failed_accounts: HashMap<AccountId, AccountRegistrationStatus>,
+    pub(super) accounts_with_password: HashSet<AccountId>,
+    pub(super) calls: Vec<TrackedCall>,
+    pub(super) focused_call: Option<(AccountId, String)>,
+    pub(super) last_call_outcome: Option<LastCallOutcome>,
+    pub(super) outcome_seq: u64,
+    pub(super) black_box_order: VecDeque<(AccountId, String)>,
+    pub(super) black_boxes: HashMap<(AccountId, String), String>,
+    pub(super) next_id_seq: u64,
+    pub(super) last_audio_call_state: AudioCallState,
+    pub(super) last_route_probe_at: Instant,
+    pub(super) last_route_ip: Option<IpAddr>,
+    pub(super) window_raise_requested: bool,
+    pub(super) should_quit: bool,
+}
+
+impl PhoneController {
+    /// Loads persisted state and starts `SipEngine` instances for all enabled accounts.
+    pub fn boot(deps: ControllerDeps) -> Result<Self, CoreError> {
+        let accounts = deps.storage.load_accounts()?;
+        let mut loaded_contacts = deps.storage.load_contacts()?;
+        let recents: Arc<[CallHistoryEntry]> = deps.storage.load_recents()?.into();
+        let mut preferences = deps.storage.load_preferences()?;
+        sort_contacts(&mut loaded_contacts, preferences.contact_sort_order);
+        let contacts: Arc<[ContactEntry]> = loaded_contacts.into();
+
+        let default_is_enabled = preferences
+            .default_outbound_account
+            .as_ref()
+            .is_some_and(|id| accounts.iter().any(|a| &a.id == id && a.enabled));
+        if !default_is_enabled {
+            preferences.default_outbound_account =
+                accounts.iter().find(|a| a.enabled).map(|a| a.id.clone());
+        }
+
+        let custom_ringtone_pcm = preferences
+            .audio
+            .custom_ringtone_path
+            .as_deref()
+            .map(std::path::Path::new)
+            .and_then(|p| bmphone_audio::decode_custom_ringtone_file(p).ok())
+            .map(|(_, _, pcm)| pcm);
+        if preferences.audio.ringtone_id == bmphone_audio::CUSTOM_RINGTONE_ID
+            && custom_ringtone_pcm.is_none()
+        {
+            preferences.audio.ringtone_id = bmphone_audio::RINGTONE_PRESETS[0].id.to_string();
+        }
+
+        let mut controller = Self {
+            storage: deps.storage,
+            credentials: deps.credentials,
+            logs: deps.logs,
+            audio_hub: deps.audio_hub,
+            audio_runtime: deps.audio_runtime,
+            custom_ringtone_pcm,
+            tray: deps.tray,
+            notifications: deps.notifications,
+            bind_ip: deps.bind_ip,
+            accounts,
+            contacts,
+            recents,
+            preferences: Arc::new(preferences),
+            dirty_prefs_since: None,
+            log_filter_level: LogLevel::Info,
+            engines: HashMap::new(),
+            failed_accounts: HashMap::new(),
+            accounts_with_password: HashSet::new(),
+            calls: Vec::new(),
+            focused_call: None,
+            last_call_outcome: None,
+            outcome_seq: 0,
+            black_box_order: VecDeque::new(),
+            black_boxes: HashMap::new(),
+            next_id_seq: 1,
+            last_audio_call_state: AudioCallState::default(),
+            last_route_probe_at: Instant::now(),
+            last_route_ip: None,
+            window_raise_requested: false,
+            should_quit: false,
+        };
+
+        controller.sync_audio_preferences();
+        let initial_accounts = controller.accounts.clone();
+        for profile in &initial_accounts {
+            if let Ok(Some(secret)) = controller.credentials.get_sip_password(profile.id.as_str()) {
+                if !secret.expose_secret().is_empty() {
+                    controller
+                        .logs
+                        .register_secret_token(secret.expose_secret());
+                    controller.accounts_with_password.insert(profile.id.clone());
+                }
+            }
+            if profile.enabled {
+                controller.start_account_engine(profile);
+            }
+        }
+        controller.sync_tray_state();
+        controller.sync_audio_call_state();
+        Ok(controller)
+    }
+
+    /// Convenience constructor binding to `0.0.0.0` for standard desktop networking.
+    pub fn default_bind_ip() -> IpAddr {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    }
+
+    pub fn should_quit(&self) -> bool {
+        self.should_quit
+    }
+
+    /// Consumes any pending request (from tray click, notification click, or incoming call) to unhide and focus the window.
+    pub fn take_window_raise_request(&mut self) -> bool {
+        let req = self.window_raise_requested;
+        self.window_raise_requested = false;
+        req
+    }
+
+    pub fn log_buffer(&self) -> &Arc<AppLogBuffer> {
+        &self.logs
+    }
+
+    pub fn audio_hub(&self) -> &Arc<SingleFocusAudioHub> {
+        &self.audio_hub
+    }
+
+    /// Returns the local bound SIP socket address for a running account (useful for P2P tests and diagnostics).
+    pub fn account_local_sip_addr(&self, account_id: &AccountId) -> Option<SocketAddr> {
+        self.engines.get(account_id).map(|r| r.local_sip_addr)
+    }
+
+    /// Non-blocking poll draining tray actions, notification actions, and all `SipEngine` event queues.
+    pub fn tick(&mut self) {
+        while let Some(action) = self.tray.poll_action() {
+            match action {
+                TrayAction::ShowWindow => {
+                    self.window_raise_requested = true;
+                }
+                TrayAction::ToggleDoNotDisturb => {
+                    let next = !self.preferences.do_not_disturb;
+                    let _ = self.handle_command(UiCommand::SetDoNotDisturb { enabled: next });
+                }
+                TrayAction::SelectOutboundAccount(raw_id) => {
+                    if let Ok(id) = AccountId::new(raw_id) {
+                        let _ = self.handle_command(UiCommand::SetDefaultOutboundAccount {
+                            account_id: Some(id),
+                        });
+                    }
+                }
+                TrayAction::QuitApplication => {
+                    let _ = self.handle_command(UiCommand::Shutdown);
+                }
+            }
+        }
+
+        while let Some(n_act) = self.notifications.poll_action() {
+            match n_act {
+                NotificationAction::Answer {
+                    account_id,
+                    call_id,
+                } => {
+                    self.window_raise_requested = true;
+                    if let Ok(acc_id) = AccountId::new(account_id) {
+                        let _ = self.handle_command(UiCommand::Answer {
+                            account_id: acc_id,
+                            call_id,
+                        });
+                    }
+                }
+                NotificationAction::Decline {
+                    account_id,
+                    call_id,
+                } => {
+                    if let Ok(acc_id) = AccountId::new(account_id) {
+                        let _ = self.handle_command(UiCommand::Hangup {
+                            account_id: acc_id,
+                            call_id,
+                        });
+                    }
+                }
+                NotificationAction::FocusWindow => {
+                    self.window_raise_requested = true;
+                }
+            }
+        }
+
+        let mut batch: Vec<(AccountId, EngineEvent)> = Vec::new();
+        for (acc_id, running) in &self.engines {
+            while let Some(ev) = running.engine.try_recv_event() {
+                batch.push((acc_id.clone(), ev));
+            }
+        }
+
+        let had_events = !batch.is_empty();
+        for (acc_id, event) in batch {
+            self.process_engine_event(&acc_id, event);
+        }
+
+        if had_events {
+            self.sync_tray_state();
+        }
+        if self
+            .dirty_prefs_since
+            .is_some_and(|since| since.elapsed() >= PREFERENCES_FLUSH_DEBOUNCE)
+        {
+            let _ = self.flush_dirty_preferences();
+        }
+        self.probe_outbound_route_change();
+        self.sync_audio_call_state();
+    }
+
+    /// Immediately writes any debounced preference changes to disk (`preferences.json`).
+    pub fn flush_dirty_preferences(&mut self) -> Result<(), CoreError> {
+        if self.dirty_prefs_since.take().is_some() {
+            self.storage.save_preferences(&self.preferences)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_preferences_now(&mut self) -> Result<(), CoreError> {
+        self.dirty_prefs_since = None;
+        self.storage.save_preferences(&self.preferences)?;
+        Ok(())
+    }
+
+    pub(super) fn set_sorted_contacts(&mut self, mut list: Vec<ContactEntry>) {
+        sort_contacts(&mut list, self.preferences.contact_sort_order);
+        self.contacts = list.into();
+    }
+
+    /// Produces an immutable [`AppStateSnapshot`] for UI rendering or test inspection.
+    pub fn snapshot(&self) -> AppStateSnapshot {
+        let mut account_summaries = Vec::with_capacity(self.accounts.len());
+        let mut online_count = 0usize;
+
+        for profile in &self.accounts {
+            let (status, local_sip_addr) = if !profile.enabled {
+                (AccountRegistrationStatus::Disabled, None)
+            } else if let Some(running) = self.engines.get(&profile.id) {
+                (running.status.clone(), Some(running.local_sip_addr))
+            } else if let Some(failed) = self.failed_accounts.get(&profile.id) {
+                (failed.clone(), None)
+            } else {
+                (AccountRegistrationStatus::Disabled, None)
+            };
+
+            if status.is_online() {
+                online_count += 1;
+            }
+            let is_default_outbound =
+                self.preferences.default_outbound_account.as_ref() == Some(&profile.id);
+            account_summaries.push(AccountRuntimeSummary {
+                profile: profile.clone(),
+                status,
+                local_sip_addr,
+                is_default_outbound,
+                has_password: self.accounts_with_password.contains(&profile.id),
+            });
+        }
+
+        let active_calls = self
+            .calls
+            .iter()
+            .map(|c| {
+                let has_audio_focus = self
+                    .focused_call
+                    .as_ref()
+                    .is_some_and(|(acc, cid)| acc == &c.account_id && cid == &c.call_id);
+                let (signaling_transport, configured_srtp) = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == c.account_id)
+                    .map(|a| (a.transport, a.srtp_policy))
+                    .unwrap_or((SipTransportKind::Udp, SrtpPolicy::Disabled));
+                ActiveCallLine {
+                    account_id: c.account_id.clone(),
+                    account_label: c.account_label.clone(),
+                    call_id: c.call_id.clone(),
+                    direction: c.direction,
+                    peer_display: c.peer_display.clone(),
+                    peer_target: c.peer_target.clone(),
+                    phase: c.phase.clone(),
+                    started_at_epoch_ms: c.started_at_epoch_ms,
+                    connected_at_epoch_ms: c.connected_at_epoch_ms,
+                    negotiated_codec: c.negotiated_codec.clone(),
+                    signaling_transport,
+                    configured_srtp,
+                    srtp_active: c.srtp_active,
+                    has_audio_focus,
+                    dtmf_history: format_dtmf_history(&c.tx_dtmf, &c.rx_dtmf),
+                    last_transfer_status: c.last_transfer_status.clone(),
+                }
+            })
+            .collect();
+
+        let (
+            audio_devices,
+            mic_vu_level,
+            mic_test_phase,
+            tone_playing,
+            aec_delay_ms,
+            aec_erle_db,
+            aec_dump,
+        ) = if let Some(rt) = &self.audio_runtime {
+            let metrics = rt.aec_metrics();
+            (
+                rt.devices_arc(),
+                rt.mic_vu_level(),
+                rt.mic_test_phase(),
+                rt.is_tone_playing(),
+                metrics.delay_ms,
+                (metrics.erle_db_x10 as f32) / 10.0,
+                rt.aec_dump_status(),
+            )
+        } else {
+            (
+                Arc::new(AudioDeviceList::default()),
+                0.0,
+                MicTestPhase::Idle,
+                false,
+                0,
+                0.0,
+                bmphone_audio::AecDumpStatus::default(),
+            )
+        };
+
+        let last_black_box_call = self
+            .focused_call
+            .clone()
+            .or_else(|| {
+                self.calls
+                    .first()
+                    .map(|c| (c.account_id.clone(), c.call_id.clone()))
+            })
+            .or_else(|| self.black_box_order.back().cloned());
+
+        AppStateSnapshot {
+            accounts: account_summaries,
+            default_outbound_account: self.preferences.default_outbound_account.clone(),
+            online_account_count: online_count,
+            contacts: Arc::clone(&self.contacts),
+            recents: Arc::clone(&self.recents),
+            active_calls,
+            focused_call: self.focused_call.clone(),
+            last_call_outcome: self.last_call_outcome.clone(),
+            last_black_box_call,
+            muted: self.audio_hub.is_muted(),
+            preferences: Arc::clone(&self.preferences),
+            voice_vis: self.audio_hub.voice_telemetry(),
+            audio_devices,
+            mic_vu_level,
+            mic_test_phase,
+            tone_playing,
+            aec_delay_ms,
+            aec_erle_db,
+            aec_dump,
+            logs: self.logs.snapshot_arc(self.log_filter_level),
+            tray_available: self.tray.is_available(),
+        }
+    }
+
+    pub(super) fn cache_black_box(&mut self, account_id: AccountId, call_id: String, json: String) {
+        let key = (account_id, call_id);
+        if !self.black_boxes.contains_key(&key) {
+            if self.black_box_order.len() >= MAX_CACHED_BLACK_BOXES {
+                if let Some(oldest) = self.black_box_order.pop_front() {
+                    self.black_boxes.remove(&oldest);
+                }
+            }
+            self.black_box_order.push_back(key.clone());
+        }
+        self.black_boxes.insert(key, json);
+    }
+
+    pub(super) fn sync_tray_state(&self) {
+        let total_enabled = self.accounts.iter().filter(|a| a.enabled).count();
+        let online_accounts = self
+            .engines
+            .values()
+            .filter(|r| r.status.is_online())
+            .count();
+        let has_error =
+            !self.failed_accounts.is_empty() || self.engines.values().any(|r| r.status.is_error());
+        let active_outbound_label = self
+            .preferences
+            .default_outbound_account
+            .as_ref()
+            .and_then(|id| self.accounts.iter().find(|a| &a.id == id && a.enabled))
+            .or_else(|| self.accounts.iter().find(|a| a.enabled))
+            .map(|a| format!("{} ({})", a.label, a.username))
+            .unwrap_or_else(|| "No Active Line".to_string());
+
+        self.tray.update_state(&TrayState {
+            active_outbound_label,
+            online_accounts,
+            total_enabled_accounts: total_enabled,
+            has_error,
+            do_not_disturb: self.preferences.do_not_disturb,
+            in_call: !self.calls.is_empty(),
+        });
+    }
+
+    pub(super) fn next_unique_token(&mut self) -> String {
+        let seq = self.next_id_seq;
+        self.next_id_seq = self.next_id_seq.saturating_add(1);
+        format!("{}-{seq}", now_epoch_ms())
+    }
+
+    pub(super) fn sync_audio_preferences(&self) {
+        if let Some(rt) = &self.audio_runtime {
+            let a = &self.preferences.audio;
+            rt.apply_settings(AudioEngineSettings {
+                input_device: a.input_device.clone(),
+                output_device: a.output_device.clone(),
+                ringtone_id: a.ringtone_id.clone(),
+                custom_ringtone_pcm: self.custom_ringtone_pcm.clone(),
+                aec3_enabled: a.aec3_enabled,
+                aec_engine: to_aec_engine_kind(a.aec_backend),
+                mic_gain_db: a.mic_gain_db,
+                speaker_gain_db: a.speaker_gain_db,
+                mic_agc: to_dsp_level(a.mic_agc),
+                mic_noise_suppression: to_dsp_level(a.mic_noise_suppression),
+                speaker_agc: to_dsp_level(a.speaker_agc),
+            });
+        }
+    }
+
+    fn compute_audio_call_state(&self) -> AudioCallState {
+        let focused = self.focused_call.as_ref().and_then(|(acc, cid)| {
+            self.calls
+                .iter()
+                .find(|c| &c.account_id == acc && &c.call_id == cid)
+        });
+        let voice_active = focused
+            .is_some_and(|c| matches!(c.phase, CallLinePhase::EarlyMedia | CallLinePhase::Active));
+        let alert_tone = if voice_active {
+            AlertToneMode::None
+        } else if focused.is_some_and(|c| matches!(c.phase, CallLinePhase::Ringing)) {
+            AlertToneMode::OutboundRingback
+        } else if !self.preferences.do_not_disturb
+            && self
+                .calls
+                .iter()
+                .any(|c| matches!(c.phase, CallLinePhase::Incoming))
+        {
+            AlertToneMode::IncomingRingtone
+        } else {
+            AlertToneMode::None
+        };
+        AudioCallState {
+            voice_active,
+            alert_tone,
+        }
+    }
+
+    pub(super) fn sync_audio_call_state(&mut self) {
+        if self.should_quit {
+            return;
+        }
+        let next = self.compute_audio_call_state();
+        if next != self.last_audio_call_state {
+            self.last_audio_call_state = next;
+            if let Some(rt) = &self.audio_runtime {
+                rt.set_call_state(next);
+            }
+        }
+    }
+
+    pub(super) fn install_decoded_custom_ringtone(
+        &mut self,
+        display_name: String,
+        ext: &str,
+        raw_bytes: &[u8],
+        pcm: Arc<[i16]>,
+    ) -> Result<(), CoreError> {
+        let dest = self.storage.install_custom_ringtone_bytes(ext, raw_bytes)?;
+        let p = Arc::make_mut(&mut self.preferences);
+        p.audio.custom_ringtone_path = Some(dest.to_string_lossy().into_owned());
+        p.audio.custom_ringtone_name = Some(display_name.clone());
+        p.audio.ringtone_id = bmphone_audio::CUSTOM_RINGTONE_ID.to_string();
+        self.custom_ringtone_pcm = Some(pcm);
+        self.save_preferences_now()?;
+        self.sync_audio_preferences();
+        self.logs.push(
+            LogLevel::Info,
+            "AUDIO",
+            format!("Loaded custom ringtone: {display_name}"),
+        );
+        Ok(())
+    }
+
+    pub(super) fn shutdown_all_engines(&mut self) {
+        let _ = self.flush_dirty_preferences();
+        let ids: Vec<AccountId> = self.engines.keys().cloned().collect();
+        for id in ids {
+            self.stop_account_engine(&id);
+        }
+        self.audio_hub.clear_focus();
+        if let Some(rt) = &self.audio_runtime {
+            rt.set_call_state(AudioCallState::default());
+            rt.shutdown();
+        }
+    }
+}
+
+impl Drop for PhoneController {
+    fn drop(&mut self) {
+        self.shutdown_all_engines();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_reuses_arc_slices_and_debounces_preference_flushes() {
+        let dir = std::env::temp_dir().join(format!(
+            "bmphone-stage1-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let cfg_dir = dir.join("cfg");
+        let data_dir = dir.join("data");
+        let storage = StorageManager::new(&cfg_dir, &data_dir);
+        let deps = ControllerDeps {
+            storage: storage.clone(),
+            credentials: Arc::new(bmphone_platform::InMemoryCredentialStore::default()),
+            logs: Arc::new(AppLogBuffer::default()),
+            audio_hub: Arc::new(SingleFocusAudioHub::new()),
+            audio_runtime: None,
+            tray: Arc::new(bmphone_platform::NoopTrayBackend),
+            notifications: Arc::new(bmphone_platform::NoopNotificationBackend),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let mut ctrl = PhoneController::boot(deps).expect("boot");
+        let s1 = ctrl.snapshot();
+        let s2 = ctrl.snapshot();
+        assert!(Arc::ptr_eq(&s1.contacts, &s2.contacts));
+        assert!(Arc::ptr_eq(&s1.preferences, &s2.preferences));
+        assert!(Arc::ptr_eq(&s1.logs, &s2.logs));
+
+        let mut updated = (*s2.preferences).clone();
+        updated.audio.mic_gain_db = 9.5;
+        ctrl.handle_command(UiCommand::UpdatePreferences {
+            preferences: updated,
+        })
+        .expect("update prefs");
+        // In-memory snapshot reflects new gain immediately, while disk write is debounced until flush/drop.
+        assert!((ctrl.snapshot().preferences.audio.mic_gain_db - 9.5).abs() < 1e-4);
+        assert!((storage.load_preferences().expect("load").audio.mic_gain_db - 6.0).abs() < 1e-4);
+
+        drop(ctrl);
+        assert!((storage.load_preferences().expect("load").audio.mic_gain_db - 9.5).abs() < 1e-4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
