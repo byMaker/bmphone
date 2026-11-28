@@ -16,9 +16,11 @@ RUN apk add --no-cache asterisk asterisk-srtp asterisk-opus asterisk-sounds-en a
        -subj "/CN=asterisk" \
        -addext "subjectAltName=DNS:asterisk,DNS:localhost,IP:127.0.0.1,IP:172.21.0.3" \
     && chown -R asterisk:asterisk /etc/asterisk/keys \
-    && chmod 600 /etc/asterisk/keys/asterisk.key
+    && chmod 600 /etc/asterisk/keys/asterisk.key \
+    && mkdir -p /var/spool/asterisk/voicemail \
+    && chown -R asterisk:asterisk /var/spool/asterisk
 
-COPY modules.conf pjsip.conf extensions.conf musiconhold.conf rtp.conf logger.conf /etc/asterisk/
+COPY modules.conf pjsip.conf extensions.conf voicemail.conf musiconhold.conf rtp.conf logger.conf /etc/asterisk/
 
 EXPOSE 5060/udp 5060/tcp 5061/tcp 10000-10020/udp
 

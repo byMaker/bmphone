@@ -5,6 +5,20 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-11-28
+
+### Added
+- **SIP Voicemail & Message Waiting Indication (RFC 3842 / RFC 6665):**
+  - `bmphone-storage`: added `VoicemailMwiPolicy` (`Auto`, `Subscribe`, `Unsolicited`, `Disabled`) and optional `voicemail_target` (backwards-compatible `accounts.json` defaults) plus `AccountProfile::resolve_voicemail_target` with automatic filtering of unconfigured `sip:asterisk@...` placeholders.
+  - `bmphone-platform`: added DND-aware `NotificationBackend::notify_voicemail` (with actionable `"Call Voicemail"` D-Bus button and in-place `replaces_id` updates), `NotificationAction::DialVoicemail`, `TrayState::unread_voicemails`, and `TrayAction::CallVoicemail` (`Call Voicemail (N)` menu item + tooltip count).
+  - `bmphone-core`: added `AccountVoicemailSummary`, `AppStateSnapshot::{total_unread_voicemails, has_urgent_voicemail}`, `ActiveCallLine::is_voicemail_call`, `UiCommand::{DialVoicemail, RefreshVoicemail}`, automatic `MwiMode` wiring, and DND-guarded unread increase tracking.
+  - `bmphone-app`: added a zero-clutter HeaderBar voicemail badge (amber/red, hidden when `0`), per-line voicemail dial action & count tooltip in the account switcher, auto-opening in-call `DTMF` keypad on voicemail retrieval calls, `· N VM` badge on account cards, and `Voicemail` + `MWI` controls in `Settings -> Accounts`.
+  - `.devcontainer/asterisk` & `bmphone-core`: configured Asterisk `app_voicemail` (Unsolicited `1001` on `endpoint`, Solicited `1002` on `aor` with `voicemail_extension=*97`, `*97`/`*98`/`*1001..*1004` dialplan) and added `asterisk_voicemail_unsolicited_and_solicited_mwi_and_retrieval_if_lab_available`.
+
+### Changed
+- `Cargo.toml`: upgraded `bmsip` (`bmsip-core`, `bmsip-media`, `bmsip-engine`) to `v0.17.0` (`c4dc5dd`) and added workspace/crate package metadata (`authors`, `homepage`, `repository`, `description`).
+- `bmphone-app::ui::settings::audio`: separated `Voice Clarity` and `Ringtone` into dedicated settings cards.
+
 ## [0.7.6] - 2026-11-28
 
 ### Changed

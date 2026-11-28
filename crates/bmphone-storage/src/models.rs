@@ -143,6 +143,28 @@ impl DtmfMode {
     }
 }
 
+/// SIP Message Waiting Indication (RFC 3842 / RFC 6665) mode configured per [`AccountProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoicemailMwiPolicy {
+    #[default]
+    Auto,
+    Subscribe,
+    Unsolicited,
+    Disabled,
+}
+
+impl VoicemailMwiPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Subscribe => "Sub",
+            Self::Unsolicited => "Push",
+            Self::Disabled => "Off",
+        }
+    }
+}
+
 /// Built-in audio codec selection order for an [`AccountProfile`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -204,6 +226,10 @@ pub struct AccountProfile {
     pub dtmf_mode: DtmfMode,
     #[serde(default)]
     pub do_not_disturb: bool,
+    #[serde(default)]
+    pub voicemail_mwi: VoicemailMwiPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voicemail_target: Option<String>,
 }
 
 impl AccountProfile {
@@ -234,6 +260,8 @@ impl AccountProfile {
             preferred_codecs: CodecChoice::default_priority(),
             dtmf_mode: DtmfMode::Rfc4733,
             do_not_disturb: false,
+            voicemail_mwi: VoicemailMwiPolicy::Auto,
+            voicemail_target: None,
         }
     }
 
@@ -273,6 +301,12 @@ impl AccountProfile {
             *sni = sni.trim().chars().take(MAX_HOST_DOMAIN_CHARS).collect();
             if sni.is_empty() {
                 self.tls_server_name = None;
+            }
+        }
+        if let Some(ref mut vm) = self.voicemail_target {
+            *vm = vm.trim().chars().take(MAX_SIP_TARGET_CHARS).collect();
+            if vm.is_empty() {
+                self.voicemail_target = None;
             }
         }
     }
@@ -341,7 +375,90 @@ impl AccountProfile {
                 "at least one audio codec must be enabled".to_string(),
             ));
         }
+        if let Some(ref vm) = self.voicemail_target {
+            let trimmed = vm.trim();
+            if trimmed.chars().count() > MAX_SIP_TARGET_CHARS {
+                return Err(StorageError::Validation(format!(
+                    "voicemail target must be at most {MAX_SIP_TARGET_CHARS} characters"
+                )));
+            }
+            if trimmed.chars().any(char::is_whitespace) {
+                return Err(StorageError::Validation(
+                    "voicemail target must not contain spaces".to_string(),
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// Resolves the dialable voicemail retrieval number/URI using profile override first,
+    /// falling back to a non-placeholder `Message-Account` URI received from the PBX via MWI.
+    pub fn resolve_voicemail_target(&self, mwi_message_account: Option<&str>) -> Option<String> {
+        if let Some(ref custom) = self.voicemail_target {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_whitespace) {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Some(raw) = mwi_message_account {
+            let cleaned = raw
+                .trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .trim();
+            if !cleaned.is_empty() && !cleaned.chars().any(char::is_whitespace) {
+                let lower = cleaned.to_ascii_lowercase();
+                let without_scheme = lower
+                    .strip_prefix("sips:")
+                    .or_else(|| lower.strip_prefix("sip:"))
+                    .or_else(|| lower.strip_prefix("tel:"))
+                    .unwrap_or(&lower);
+                let before_params = without_scheme
+                    .split([';', '?'])
+                    .next()
+                    .unwrap_or(without_scheme);
+                let user_part = before_params
+                    .split('@')
+                    .next()
+                    .unwrap_or(before_params)
+                    .trim();
+                // Asterisk emits `sip:asterisk@<host>` when `voicemail_extension` is not configured.
+                if !user_part.is_empty() && !user_part.eq_ignore_ascii_case("asterisk") {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    /// Formats a voicemail target concisely (e.g. `*97` instead of `sip:*97@asterisk`) for tooltips.
+    pub fn compact_voicemail_target_label(&self, target: &str) -> String {
+        let cleaned = target
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .trim();
+        let lower = cleaned.to_ascii_lowercase();
+        let without_scheme = if lower.starts_with("sips:") {
+            &cleaned[5..]
+        } else if lower.starts_with("sip:") || lower.starts_with("tel:") {
+            &cleaned[4..]
+        } else {
+            cleaned
+        };
+        let without_params = without_scheme
+            .split([';', '?'])
+            .next()
+            .unwrap_or(without_scheme);
+        if let Some((user, host_port)) = without_params.split_once('@') {
+            let host_only = host_port.split(':').next().unwrap_or(host_port).trim();
+            if host_only.eq_ignore_ascii_case(self.effective_domain())
+                || host_only.eq_ignore_ascii_case(self.registrar_host.trim())
+            {
+                return user.to_string();
+            }
+        }
+        without_params.to_string()
     }
 
     /// Returns the explicit SIP domain if configured, or virtually falls back to `registrar_host`.
@@ -845,5 +962,55 @@ mod tests {
         let parsed: AppPreferences = serde_json::from_str(&json).expect("deserialize prefs");
         assert_eq!(parsed.last_contact_group.as_deref(), Some("Engineering"));
         assert!(parsed.audio.visualizer.enabled);
+    }
+
+    #[test]
+    fn account_profile_voicemail_migration_and_target_resolution() {
+        let legacy_json = r#"{
+            "id": "work",
+            "label": "Work",
+            "enabled": true,
+            "username": "1001",
+            "domain": "asterisk",
+            "registrar_host": "asterisk",
+            "registrar_port": 5060,
+            "display_name": null,
+            "transport": "udp",
+            "srtp_policy": "disabled",
+            "allow_lab_cleartext_sdes": false,
+            "tls_accept_invalid_certs": false,
+            "tls_server_name": null,
+            "tls_ca_cert_pem": null,
+            "expires_secs": 300,
+            "preferred_codecs": ["opus", "pcmu"]
+        }"#;
+        let mut acc: AccountProfile =
+            serde_json::from_str(legacy_json).expect("deserialize legacy account");
+        assert_eq!(acc.voicemail_mwi, VoicemailMwiPolicy::Auto);
+        assert_eq!(acc.voicemail_target, None);
+
+        // Rejects Asterisk unconfigured placeholder `sip:asterisk@...`
+        assert_eq!(
+            acc.resolve_voicemail_target(Some("sip:asterisk@172.21.0.3")),
+            None
+        );
+        // Accepts valid PBX-supplied Message-Account
+        assert_eq!(
+            acc.resolve_voicemail_target(Some("<sip:*97@asterisk>"))
+                .as_deref(),
+            Some("sip:*97@asterisk")
+        );
+        assert_eq!(
+            acc.compact_voicemail_target_label("sip:*97@asterisk"),
+            "*97"
+        );
+
+        // Explicit manual override wins over Message-Account
+        acc.voicemail_target = Some("*98".to_string());
+        assert_eq!(
+            acc.resolve_voicemail_target(Some("sip:*97@asterisk"))
+                .as_deref(),
+            Some("*98")
+        );
     }
 }

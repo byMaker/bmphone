@@ -30,7 +30,10 @@ docker network inspect bmphone_bmphone-net --format '{{range .Containers}}{{prin
 | `607` / `707` | Asterisk / FreeSWITCH | Reject `486 Busy Here` |
 | `608` / `708` | Asterisk / FreeSWITCH | Reject `603 Decline` |
 | `609` / `709` | Asterisk / FreeSWITCH | Interactive `100 Hz..14 kHz` generator (Ast) / `261..3200 Hz` sweep (FS) |
-| `1001..1004` | Active server | Direct P2P / bridged user call |
+| `*97` | Asterisk | Own mailbox `VoiceMailMain` (`PIN = 1001..1004`; `1` listen, `7` delete) |
+| `*98` | Asterisk | Any mailbox `VoiceMailMain` prompt |
+| `*1001..*1004` | Asterisk | Immediate voicemail deposit after `beep` (`VoiceMail(...,s)`) |
+| `1001..1004` | Active server | Direct P2P / bridged user call (`1001` Unsolicited MWI, `1002` Solicited MWI on unanswered/busy Asterisk calls) |
 
 **Kamailio Proxy (`172.21.0.2`) automatic routing:** `600–609` -> Asterisk, `700–709` -> FreeSWITCH, `1001–1004` -> registered Kamailio clients.  
 *(FreeSWITCH also keeps legacy `600`/`601` aliases for direct tests.)*
@@ -56,7 +59,9 @@ docker network inspect bmphone_bmphone-net --format '{{range .Containers}}{{prin
 docker exec -it bmphone-asterisk-1 asterisk -rvvv
 # Inside CLI:
 #   pjsip show endpoints
+#   pjsip show aor 1002
 #   pjsip show contacts
+#   voicemail show users
 #   pjsip set logger on
 #   core show channels
 

@@ -73,7 +73,7 @@ impl Tray for SniTrayModel {
     }
 
     fn tool_tip(&self) -> ToolTip {
-        let subtitle = if self.state.do_not_disturb {
+        let mut subtitle = if self.state.do_not_disturb {
             "Do Not Disturb".to_string()
         } else if self.state.total_enabled_accounts == 0 {
             "No SIP accounts enabled".to_string()
@@ -85,6 +85,9 @@ impl Tray for SniTrayModel {
                 self.state.total_enabled_accounts
             )
         };
+        if !self.state.do_not_disturb && self.state.unread_voicemails > 0 {
+            subtitle.push_str(&format!(" · {} voicemail", self.state.unread_voicemails));
+        }
         ToolTip {
             icon_name: String::new(),
             icon_pixmap: Vec::new(),
@@ -107,7 +110,7 @@ impl Tray for SniTrayModel {
             )
         };
 
-        vec![
+        let mut items = vec![
             StandardItem {
                 label: status_label,
                 enabled: false,
@@ -126,6 +129,25 @@ impl Tray for SniTrayModel {
                 ..Default::default()
             }
             .into(),
+        ];
+
+        if self.state.unread_voicemails > 0 {
+            items.push(
+                StandardItem {
+                    label: format!("Call Voicemail ({})", self.state.unread_voicemails),
+                    activate: Box::new(|this: &mut Self| {
+                        this.actions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(TrayAction::CallVoicemail);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        items.extend([
             CheckmarkItem {
                 label: "Do Not Disturb".to_string(),
                 checked: self.state.do_not_disturb,
@@ -150,7 +172,9 @@ impl Tray for SniTrayModel {
                 ..Default::default()
             }
             .into(),
-        ]
+        ]);
+
+        items
     }
 }
 

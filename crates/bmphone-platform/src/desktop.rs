@@ -36,6 +36,7 @@ pub struct TrayState {
     pub has_error: bool,
     pub do_not_disturb: bool,
     pub in_call: bool,
+    pub unread_voicemails: u32,
 }
 
 /// User actions triggered from the system tray menu.
@@ -43,6 +44,7 @@ pub struct TrayState {
 pub enum TrayAction {
     ShowWindow,
     ToggleDoNotDisturb,
+    CallVoicemail,
     SelectOutboundAccount(String),
     QuitApplication,
 }
@@ -88,6 +90,7 @@ pub struct IncomingCallNotification {
 pub enum NotificationAction {
     Answer { account_id: String, call_id: String },
     Decline { account_id: String, call_id: String },
+    DialVoicemail { account_id: String },
     FocusWindow,
 }
 
@@ -99,6 +102,14 @@ pub trait NotificationBackend: Send + Sync {
     fn dismiss_incoming_call(&self, account_id: &str, call_id: &str);
 
     fn notify_missed_call(&self, caller_display: &str, account_label: &str);
+
+    fn notify_voicemail(
+        &self,
+        account_id: &str,
+        account_label: &str,
+        new_count: u32,
+        urgent_count: u32,
+    );
 
     fn poll_action(&self) -> Option<NotificationAction>;
 }
@@ -113,6 +124,15 @@ impl NotificationBackend for NoopNotificationBackend {
     fn dismiss_incoming_call(&self, _account_id: &str, _call_id: &str) {}
 
     fn notify_missed_call(&self, _caller_display: &str, _account_label: &str) {}
+
+    fn notify_voicemail(
+        &self,
+        _account_id: &str,
+        _account_label: &str,
+        _new_count: u32,
+        _urgent_count: u32,
+    ) {
+    }
 
     fn poll_action(&self) -> Option<NotificationAction> {
         None

@@ -9,7 +9,7 @@ use bmphone_core::{
 };
 use egui::{
     Align, Align2, Context, CornerRadius, CursorIcon, FontId, Id, Layout, Pos2, Rect, RichText,
-    ScrollArea, Sense, Stroke, Ui, Vec2,
+    ScrollArea, Sense, Ui, Vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -281,14 +281,7 @@ impl BmphoneApp {
 
                 ui.add_space(TOKENS.section_gap);
                 card_frame(&pal).show(ui, |ui| {
-                    section_header(
-                        ui,
-                        &pal,
-                        "Voice Clarity & Ringtone",
-                        TOKENS.font_body,
-                        22.0,
-                        |_ui| {},
-                    );
+                    section_header(ui, &pal, "Voice Clarity", TOKENS.font_body, 22.0, |_ui| {});
 
                     let selected_aec_text = if !prefs.audio.aec3_enabled {
                         "Off (Clean Audio)"
@@ -359,19 +352,10 @@ impl BmphoneApp {
                             btn_rect,
                         );
                     }
+                });
 
-                    ui.add_space(4.0);
-                    let div_y = ui.cursor().top();
-                    let avail_r = ui.available_rect_before_wrap();
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(avail_r.left() + 2.0, div_y),
-                            Pos2::new(avail_r.right() - 2.0, div_y),
-                        ],
-                        Stroke::new(1.0_f32, pal.border_subtle()),
-                    );
-                    ui.add_space(5.0);
-
+                ui.add_space(TOKENS.section_gap);
+                card_frame(&pal).show(ui, |ui| {
                     let custom_name = prefs.audio.custom_ringtone_name.clone();
                     let has_custom = custom_name.is_some();
                     let is_custom_active =

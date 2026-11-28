@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bmphone_platform::{IncomingCallNotification, LogLevel};
 use bmphone_storage::{
     AccountId, CallDirectionRecord, CallHistoryEntry, CallOutcomeRecord, SrtpPolicy,
+    VoicemailMwiPolicy,
 };
 use bmsip_core::dialog::RegistrationState;
 use bmsip_engine::{EngineCommand, EngineEvent};
@@ -17,7 +18,7 @@ use crate::uri_util::{extract_peer_identity, resolve_dial_target_uri};
 use super::classify::{
     classify_terminal_call_state, classify_transfer_progress, describe_call_end_reason,
 };
-use super::{PhoneController, TrackedCall};
+use super::{AccountMwiState, PendingOutboundMeta, PhoneController, TrackedCall};
 
 impl PhoneController {
     /// Places every non-held active/early-media call except `keep` onto SIP `Hold`.
@@ -117,19 +118,24 @@ impl PhoneController {
                 }
             }
             EngineEvent::OutboundCallStarted { call_id } => {
-                let (peer_display, peer_target) = self
+                let meta = self
                     .engines
                     .get_mut(account_id)
                     .and_then(|r| r.pending_outbound.pop_front())
-                    .unwrap_or_else(|| (None, call_id.clone()));
+                    .unwrap_or_else(|| PendingOutboundMeta {
+                        peer_display: None,
+                        peer_target: call_id.clone(),
+                        is_voicemail_call: false,
+                    });
 
                 self.calls.push(TrackedCall {
                     account_id: account_id.clone(),
                     account_label,
                     call_id: call_id.clone(),
                     direction: CallDirectionRecord::Outbound,
-                    peer_display,
-                    peer_target,
+                    peer_display: meta.peer_display,
+                    peer_target: meta.peer_target,
+                    is_voicemail_call: meta.is_voicemail_call,
                     phase: CallLinePhase::Dialing,
                     local_hold: false,
                     remote_hold: false,
@@ -234,6 +240,7 @@ impl PhoneController {
                     direction: CallDirectionRecord::Inbound,
                     peer_display,
                     peer_target,
+                    is_voicemail_call: false,
                     phase: CallLinePhase::Incoming,
                     local_hold: false,
                     remote_hold: false,
@@ -536,7 +543,11 @@ impl PhoneController {
                             let _ = running
                                 .engine
                                 .send_command(EngineCommand::Dial { target_uri });
-                            running.pending_outbound.push_back((None, canonical));
+                            running.pending_outbound.push_back(PendingOutboundMeta {
+                                peer_display: None,
+                                peer_target: canonical,
+                                is_voicemail_call: false,
+                            });
                         }
                     }
                 }
@@ -591,6 +602,61 @@ impl PhoneController {
                     "DTMF",
                     format!("Received '{ch}' on call {call_id}"),
                 );
+            }
+            EngineEvent::VoicemailUpdated {
+                messages_waiting,
+                message_account,
+                new_messages,
+                old_messages,
+                urgent_new,
+                urgent_old,
+            } => {
+                let Some(profile) = self.accounts.iter().find(|a| &a.id == account_id).cloned()
+                else {
+                    return;
+                };
+                if !profile.enabled || profile.voicemail_mwi == VoicemailMwiPolicy::Disabled {
+                    return;
+                }
+                let next_unread = if messages_waiting {
+                    new_messages.max(1)
+                } else {
+                    0
+                };
+                let prev_unread = self
+                    .voicemail_states
+                    .get(account_id)
+                    .map_or(0, |s| s.prev_unread);
+                self.voicemail_states.insert(
+                    account_id.clone(),
+                    AccountMwiState {
+                        messages_waiting,
+                        new_messages,
+                        old_messages,
+                        urgent_new,
+                        urgent_old,
+                        message_account,
+                        prev_unread: next_unread,
+                    },
+                );
+                self.logs.push(
+                    LogLevel::Info,
+                    "MWI",
+                    format!(
+                        "'{account_label}' MWI: waiting={messages_waiting}, new={new_messages}, saved={old_messages}, urgent={urgent_new}"
+                    ),
+                );
+                if next_unread > prev_unread
+                    && !self.preferences.do_not_disturb
+                    && !profile.do_not_disturb
+                {
+                    self.notifications.notify_voicemail(
+                        account_id.as_str(),
+                        &account_label,
+                        next_unread,
+                        urgent_new,
+                    );
+                }
             }
             EngineEvent::Warning(msg) => {
                 self.logs

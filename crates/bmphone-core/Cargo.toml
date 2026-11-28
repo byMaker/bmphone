@@ -3,6 +3,10 @@ name = "bmphone-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Headless multi-account SIP softphone controller, single-focus Hold arbitration, and MWI supervisor for bmphone"
 
 [dependencies]
 bmphone-storage.workspace = true

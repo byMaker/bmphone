@@ -3,6 +3,10 @@ name = "bmphone-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Minimalist Linux desktop SIP & SRTP softphone with 48 kHz pure-Rust AEC, multi-line call control, and Voicemail MWI"
 
 [[bin]]
 name = "bmphone"

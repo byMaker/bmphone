@@ -4,14 +4,16 @@
 
 use bmphone_core::{truncate_with_dots, AccountRegistrationStatus, AppStateSnapshot, UiCommand};
 use egui::{
-    Align, Color32, Context, Id, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Ui, Vec2,
+    Align, Color32, Context, CornerRadius, CursorIcon, FontId, Id, Layout, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use egui_phosphor::regular as ph;
 
+use crate::components::buttons::control_radius;
 use crate::components::{
     anchored_popover, circle_icon_button, dropdown_account_row, outline_icon_button,
     outline_pill_button, paint_close_x, paint_hash_icon, paint_minimize_dash, solid_button_sized,
-    status_dropdown_pill,
+    status_dropdown_pill, tint_surface,
 };
 use crate::theme::TOKENS;
 use crate::ui::{ActivePopover, BmphoneApp, PrimaryTab, SettingsSection};
@@ -78,8 +80,12 @@ impl BmphoneApp {
             };
 
             let show_return_call = !snap.active_calls.is_empty() && self.dismiss_call_overlay;
-            let right_reserve = if show_return_call { 206.0 } else { 120.0 };
-            let max_pill_w = (ui.available_width() - right_reserve - 20.0).clamp(120.0, 224.0);
+            let show_voicemail_pill = snap.total_unread_voicemails > 0;
+            let mut right_reserve = if show_return_call { 206.0 } else { 120.0 };
+            if show_voicemail_pill {
+                right_reserve += 58.0;
+            }
+            let max_pill_w = (ui.available_width() - right_reserve - 20.0).clamp(112.0, 224.0);
             let is_open = matches!(self.active_popover, Some(ActivePopover::HeaderAccounts(_)));
             let (raw_rect, pill_resp) = status_dropdown_pill(
                 ui,
@@ -160,6 +166,67 @@ impl BmphoneApp {
                     };
                 }
 
+                if show_voicemail_pill {
+                    let vm_accent = if snap.has_urgent_voicemail {
+                        pal.red_danger
+                    } else {
+                        pal.amber_warn
+                    };
+                    let (vm_bg, vm_border) = pal.tinted_pair(vm_accent);
+                    let vm_label = format!("{} {}", ph::VOICEMAIL, snap.total_unread_voicemails);
+                    let galley = ui.fonts(|f| {
+                        f.layout_no_wrap(vm_label, FontId::proportional(TOKENS.font_sub), vm_accent)
+                    });
+                    let pill_w = (galley.size().x + 18.0).clamp(44.0, 74.0);
+                    let (vm_rect, vm_resp) = ui.allocate_exact_size(
+                        Vec2::new(pill_w, TOKENS.header_btn_size),
+                        Sense::click(),
+                    );
+                    let vm_resp = vm_resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let fill = if vm_resp.hovered() {
+                        tint_surface(vm_bg, vm_accent, 0.14)
+                    } else {
+                        vm_bg
+                    };
+                    ui.painter().rect(
+                        vm_rect,
+                        CornerRadius::same(control_radius(TOKENS.header_btn_size)),
+                        fill,
+                        Stroke::new(1.0_f32, vm_border),
+                        StrokeKind::Inside,
+                    );
+                    let text_pos = Pos2::new(
+                        vm_rect.center().x - galley.size().x * 0.5,
+                        vm_rect.center().y - galley.size().y * 0.5,
+                    );
+                    ui.painter().galley(text_pos, galley, vm_accent);
+                    let vm_tip = format!(
+                        "{} unread voicemail{} — click to listen",
+                        snap.total_unread_voicemails,
+                        if snap.total_unread_voicemails == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    );
+                    if vm_resp.on_hover_text(vm_tip).clicked() {
+                        let unread_accounts: Vec<_> = snap
+                            .accounts
+                            .iter()
+                            .filter(|a| a.profile.enabled && a.voicemail.unread_count() > 0)
+                            .map(|a| a.profile.id.clone())
+                            .collect();
+                        if unread_accounts.len() == 1 {
+                            self.dismiss_call_overlay = false;
+                            self.dispatch(UiCommand::DialVoicemail {
+                                account_id: Some(unread_accounts[0].clone()),
+                            });
+                        } else {
+                            self.active_popover = Some(ActivePopover::HeaderAccounts(raw_rect));
+                        }
+                    }
+                }
+
                 if show_return_call
                     && solid_button_sized(
                         ui,
@@ -235,12 +302,17 @@ impl BmphoneApp {
                                 "({}) · {state_str}",
                                 truncate_with_dots(&acc.profile.username, 16)
                             );
+                            let has_unread = acc.voicemail.unread_count() > 0;
+                            let show_vm_btn =
+                                has_unread || acc.voicemail.effective_target.is_some();
+                            let right_btns_w = if show_vm_btn { 101.0 } else { 68.0 };
                             let mut select_clicked = false;
                             let mut toggle_dnd = false;
                             let mut reconnect_clicked = false;
+                            let mut call_vm_clicked = false;
 
                             ui.horizontal(|ui| {
-                                let label_w = (ui.available_width() - 68.0).max(90.0);
+                                let label_w = (ui.available_width() - right_btns_w).max(86.0);
                                 let resp = dropdown_account_row(
                                     ui,
                                     ctx,
@@ -283,6 +355,45 @@ impl BmphoneApp {
                                     {
                                         toggle_dnd = true;
                                     }
+                                    if show_vm_btn {
+                                        let target_hint = acc
+                                            .voicemail
+                                            .effective_target
+                                            .as_deref()
+                                            .map(|t| acc.profile.compact_voicemail_target_label(t));
+                                        let vm_tip = if has_unread {
+                                            match target_hint {
+                                                Some(ref tgt) => format!(
+                                                    "Voicemail: {} new, {} saved ({tgt}) — click to call",
+                                                    acc.voicemail.unread_count(),
+                                                    acc.voicemail.old_messages
+                                                ),
+                                                None => format!(
+                                                    "Voicemail: {} new, {} saved — set number in Settings",
+                                                    acc.voicemail.unread_count(),
+                                                    acc.voicemail.old_messages
+                                                ),
+                                            }
+                                        } else {
+                                            match target_hint {
+                                                Some(ref tgt) => format!("Call Voicemail ({tgt})"),
+                                                None => "Call Voicemail".to_string(),
+                                            }
+                                        };
+                                        if outline_icon_button(
+                                            ui,
+                                            &pal,
+                                            ph::VOICEMAIL,
+                                            28.0,
+                                            has_unread,
+                                            false,
+                                        )
+                                        .on_hover_text(vm_tip)
+                                        .clicked()
+                                        {
+                                            call_vm_clicked = true;
+                                        }
+                                    }
                                 });
                             });
 
@@ -291,6 +402,12 @@ impl BmphoneApp {
                                     account_id: Some(acc.profile.id.clone()),
                                 });
                                 self.active_popover = None;
+                            } else if call_vm_clicked {
+                                self.active_popover = None;
+                                self.dismiss_call_overlay = false;
+                                self.dispatch(UiCommand::DialVoicemail {
+                                    account_id: Some(acc.profile.id.clone()),
+                                });
                             } else if toggle_dnd {
                                 self.dispatch(UiCommand::SetAccountDnd {
                                     account_id: acc.profile.id.clone(),

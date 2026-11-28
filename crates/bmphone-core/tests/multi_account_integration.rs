@@ -4,21 +4,26 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bmphone_core::{
     AccountId, AccountProfile, AccountRegistrationStatus, AppLogBuffer, CallLinePhase,
-    CallOutcomeRecord, CodecChoice, ControllerDeps, DtmfMode, InMemoryCredentialStore, LogLevel,
-    NoopNotificationBackend, NoopTrayBackend, PhoneController, RedactedSecret, SingleFocusAudioHub,
-    SipTransportKind, SrtpPolicy, StorageManager, UiCommand,
+    CallOutcomeRecord, CodecChoice, ControllerDeps, DtmfMode, InMemoryCredentialStore,
+    IncomingCallNotification, LogLevel, NoopNotificationBackend, NoopTrayBackend,
+    NotificationAction, NotificationBackend, PhoneController, RedactedSecret, SingleFocusAudioHub,
+    SipTransportKind, SrtpPolicy, StorageManager, TrayAction, TrayBackend, TrayState, UiCommand,
 };
 use bmsip_core::dialog::UaConfig;
 use bmsip_core::sdp::RtpCodec;
 use bmsip_core::sip::SipUri;
-use bmsip_engine::{EngineCommand, EngineConfig, EngineEvent, NullAudioPort, SipEngine};
-use bmsip_media::DtmfDigit;
+use bmsip_engine::{
+    EngineCommand, EngineConfig, EngineEvent, NullAudioPort, SipEngine, WavAudioPort,
+};
+use bmsip_media::{DtmfDigit, WavPcm16};
+
+static LAB_TEST_MUTEX: Mutex<()> = Mutex::new(());
 
 fn temp_test_root(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -298,6 +303,7 @@ fn asterisk_multi_account_registration_and_tls_srtp_call_if_lab_available() {
     if ("asterisk", 5060).to_socket_addrs().is_err() {
         return;
     }
+    let _lab_guard = LAB_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
     let root = temp_test_root("asterisk-lab");
     let deps = ControllerDeps {
@@ -423,6 +429,7 @@ fn multi_pbx_freeswitch_and_kamailio_proxy_routing_and_srtp_if_lab_available() {
     {
         return;
     }
+    let _lab_guard = LAB_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
     let root = temp_test_root("multi-pbx-lab");
     let deps = ControllerDeps {
@@ -746,6 +753,448 @@ fn stage4_codec_priority_dtmf_attended_transfer_and_network_recovery() {
 
     let _ = peer1.shutdown();
     let _ = peer2.shutdown();
+    controller.handle_command(UiCommand::Shutdown).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[derive(Default)]
+struct RecordingNotificationBackend {
+    voicemails: Mutex<Vec<(String, String, u32, u32)>>,
+}
+
+impl NotificationBackend for RecordingNotificationBackend {
+    fn show_incoming_call(&self, _call: &IncomingCallNotification) {}
+    fn dismiss_incoming_call(&self, _account_id: &str, _call_id: &str) {}
+    fn notify_missed_call(&self, _caller_display: &str, _account_label: &str) {}
+    fn notify_voicemail(
+        &self,
+        account_id: &str,
+        account_label: &str,
+        new_count: u32,
+        urgent_count: u32,
+    ) {
+        self.voicemails.lock().unwrap().push((
+            account_id.to_string(),
+            account_label.to_string(),
+            new_count,
+            urgent_count,
+        ));
+    }
+    fn poll_action(&self) -> Option<NotificationAction> {
+        None
+    }
+}
+
+#[derive(Default)]
+struct RecordingTrayBackend {
+    states: Mutex<Vec<TrayState>>,
+}
+
+impl TrayBackend for RecordingTrayBackend {
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn update_state(&self, state: &TrayState) {
+        self.states.lock().unwrap().push(state.clone());
+    }
+    fn poll_action(&self) -> Option<TrayAction> {
+        None
+    }
+}
+
+fn spawn_tone_asterisk_caller(
+    username: &str,
+    password: &str,
+    asterisk_addr: SocketAddr,
+) -> SipEngine {
+    let bind_ip = PhoneController::default_bind_ip();
+    let mut ua = UaConfig::new(
+        username,
+        password,
+        "asterisk",
+        SipUri::new("asterisk").with_port(asterisk_addr.port()),
+        bind_ip.to_string(),
+        0,
+    );
+    ua.expires_secs = 60;
+    ua.supported_codecs = vec![
+        RtpCodec::pcmu(),
+        RtpCodec::pcma(),
+        RtpCodec::telephone_event(101),
+    ];
+    let mut samples = Vec::with_capacity(8_000);
+    for idx in 0..8_000 {
+        let t = (idx as f32) / 8_000.0;
+        let sample = ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 12_000.0) as i16;
+        samples.push(sample);
+    }
+    let (port, _) = WavAudioPort::new(WavPcm16::new(8_000, samples), true);
+    let cfg = EngineConfig::new(ua, asterisk_addr, bind_ip, 0);
+    let eng = SipEngine::spawn(cfg, Box::new(port)).unwrap();
+    eng.send_command(EngineCommand::Register).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut registered = false;
+    while Instant::now() < deadline {
+        while let Some(ev) = eng.try_recv_event() {
+            if matches!(
+                ev,
+                EngineEvent::RegistrationChanged(
+                    bmsip_core::dialog::RegistrationState::Registered { .. }
+                )
+            ) {
+                registered = true;
+            }
+        }
+        if registered {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(registered, "helper caller {username} failed to register");
+    eng
+}
+
+fn leave_voicemail_via_helper(caller: &SipEngine, target_ext: &str, asterisk_addr: SocketAddr) {
+    let target_uri = SipUri::new(asterisk_addr.ip().to_string())
+        .with_user(target_ext)
+        .with_port(asterisk_addr.port());
+    caller
+        .send_command(EngineCommand::Dial { target_uri })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut established_id: Option<String> = None;
+    while Instant::now() < deadline {
+        while let Some(ev) = caller.try_recv_event() {
+            if let EngineEvent::CallEstablished { call_id, .. } = ev {
+                established_id = Some(call_id);
+            }
+        }
+        if established_id.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let call_id = established_id.unwrap_or_else(|| {
+        panic!("expected voicemail deposit call to {target_ext} to establish");
+    });
+
+    // Wait past Asterisk prompt/beep + minsecs=1 while streaming 440 Hz PCM tone.
+    thread::sleep(Duration::from_millis(2_500));
+    caller
+        .send_command(EngineCommand::Hangup {
+            call_id: call_id.clone(),
+        })
+        .unwrap();
+
+    let end_dl = Instant::now() + Duration::from_secs(5);
+    let mut terminated = false;
+    while Instant::now() < end_dl {
+        while let Some(ev) = caller.try_recv_event() {
+            if matches!(ev, EngineEvent::CallTerminated { call_id: cid, .. } if cid == call_id) {
+                terminated = true;
+            }
+        }
+        if terminated {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(terminated, "deposit call to {target_ext} did not terminate");
+}
+
+#[test]
+fn asterisk_voicemail_unsolicited_and_solicited_mwi_and_retrieval_if_lab_available() {
+    let Ok(mut addrs) = ("asterisk", 5060).to_socket_addrs() else {
+        return;
+    };
+    let Some(asterisk_addr) = addrs.next() else {
+        return;
+    };
+    let _lab_guard = LAB_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+    let root = temp_test_root("asterisk-voicemail");
+    let notifs = Arc::new(RecordingNotificationBackend::default());
+    let tray = Arc::new(RecordingTrayBackend::default());
+    let deps = ControllerDeps {
+        storage: StorageManager::single_root(&root),
+        credentials: Arc::new(InMemoryCredentialStore::new()),
+        logs: Arc::new(AppLogBuffer::new(512)),
+        audio_hub: Arc::new(SingleFocusAudioHub::new()),
+        audio_runtime: None,
+        tray: Arc::clone(&tray) as Arc<dyn TrayBackend>,
+        notifications: Arc::clone(&notifs) as Arc<dyn NotificationBackend>,
+        bind_ip: PhoneController::default_bind_ip(),
+    };
+    let mut controller = PhoneController::boot(deps).unwrap();
+
+    // 1001: Unsolicited MWI in Asterisk (`mailboxes` on endpoint) with `VoicemailMwiPolicy::Auto`.
+    let acc1_id = AccountId::new("ast-1001").unwrap();
+    let acc1 = AccountProfile::new(
+        acc1_id.clone(),
+        "Asterisk 1001",
+        "1001",
+        "asterisk",
+        "asterisk",
+    );
+    controller
+        .handle_command(UiCommand::UpsertAccount {
+            profile: acc1,
+            password: Some(RedactedSecret::new("secret1001")),
+        })
+        .unwrap();
+
+    // 1002: Solicited MWI in Asterisk (`mailboxes` on aor) with `VoicemailMwiPolicy::Auto`.
+    let acc2_id = AccountId::new("ast-1002").unwrap();
+    let acc2 = AccountProfile::new(
+        acc2_id.clone(),
+        "Asterisk 1002",
+        "1002",
+        "asterisk",
+        "asterisk",
+    );
+    controller
+        .handle_command(UiCommand::UpsertAccount {
+            profile: acc2,
+            password: Some(RedactedSecret::new("secret1002")),
+        })
+        .unwrap();
+
+    assert!(
+        wait_until(&mut controller, Duration::from_secs(10), |c| {
+            let s = c.snapshot();
+            s.online_account_count == 2
+                && s.accounts
+                    .iter()
+                    .all(|a| matches!(a.status, AccountRegistrationStatus::Registered { .. }))
+        }),
+        "expected 1001 and 1002 to register cleanly; logs:\n{}",
+        controller.log_buffer().export_text(LogLevel::Info)
+    );
+
+    // Wait briefly so both Unsolicited (1001) and Auto Solicited SUBSCRIBE (1002, after 1.5s) settle.
+    wait_until(&mut controller, Duration::from_secs(4), |c| {
+        c.snapshot()
+            .accounts
+            .iter()
+            .all(|a| a.voicemail.message_account.is_some())
+    });
+
+    // Clear any pre-existing messages from prior aborted runs on 1001 & 1002 before counting fresh deposits,
+    // or assert strictly relative/exact after cleanup: let's drain up to 1 message if already waiting.
+    for (acc_id, pin) in [(&acc1_id, "1001"), (&acc2_id, "1002")] {
+        while controller
+            .snapshot()
+            .accounts
+            .iter()
+            .find(|a| &a.profile.id == acc_id)
+            .is_some_and(|a| a.voicemail.unread_count() > 0)
+        {
+            controller
+                .handle_command(UiCommand::DialVoicemail {
+                    account_id: Some(acc_id.clone()),
+                })
+                .unwrap();
+            assert!(wait_until(&mut controller, Duration::from_secs(6), |c| {
+                c.snapshot()
+                    .active_calls
+                    .iter()
+                    .any(|l| &l.account_id == acc_id && l.phase == CallLinePhase::Active)
+            }));
+            let cid = controller.snapshot().active_calls[0].call_id.clone();
+            thread::sleep(Duration::from_millis(800));
+            for digit in pin.chars().chain(std::iter::once('#')) {
+                controller
+                    .handle_command(UiCommand::SendDtmf {
+                        account_id: acc_id.clone(),
+                        call_id: cid.clone(),
+                        digit,
+                    })
+                    .unwrap();
+                thread::sleep(Duration::from_millis(160));
+            }
+            thread::sleep(Duration::from_millis(1_800));
+            controller
+                .handle_command(UiCommand::SendDtmf {
+                    account_id: acc_id.clone(),
+                    call_id: cid.clone(),
+                    digit: '1',
+                })
+                .unwrap();
+            thread::sleep(Duration::from_millis(900));
+            controller
+                .handle_command(UiCommand::SendDtmf {
+                    account_id: acc_id.clone(),
+                    call_id: cid.clone(),
+                    digit: '7',
+                })
+                .unwrap();
+            thread::sleep(Duration::from_millis(500));
+            controller
+                .handle_command(UiCommand::Hangup {
+                    account_id: acc_id.clone(),
+                    call_id: cid,
+                })
+                .unwrap();
+            assert!(wait_until(&mut controller, Duration::from_secs(6), |c| {
+                c.snapshot().active_calls.is_empty()
+            }));
+            wait_until(&mut controller, Duration::from_secs(3), |c| {
+                c.snapshot()
+                    .accounts
+                    .iter()
+                    .find(|a| &a.profile.id == acc_id)
+                    .is_some_and(|a| !a.voicemail.messages_waiting)
+            });
+        }
+    }
+
+    notifs.voicemails.lock().unwrap().clear();
+
+    // Caller 1003 leaves one real voice tone message in *1001 and *1002.
+    let caller = spawn_tone_asterisk_caller("1003", "secret1003", asterisk_addr);
+    leave_voicemail_via_helper(&caller, "*1001", asterisk_addr);
+    leave_voicemail_via_helper(&caller, "*1002", asterisk_addr);
+    let _ = caller.shutdown();
+
+    // Both accounts (1001 Unsolicited + 1002 Solicited) must receive RFC 3842 MWI NOTIFY!
+    assert!(
+        wait_until(&mut controller, Duration::from_secs(10), |c| {
+            let s = c.snapshot();
+            let a1 = s.accounts.iter().find(|a| a.profile.id == acc1_id).unwrap();
+            let a2 = s.accounts.iter().find(|a| a.profile.id == acc2_id).unwrap();
+            a1.voicemail.messages_waiting
+                && a1.voicemail.new_messages >= 1
+                && a2.voicemail.messages_waiting
+                && a2.voicemail.new_messages >= 1
+                && s.total_unread_voicemails >= 2
+        }),
+        "expected both Unsolicited (1001) and Solicited (1002) MWI NOTIFYs; accounts={:?}\nlogs:\n{}",
+        controller.snapshot().accounts,
+        controller.log_buffer().export_text(LogLevel::Info)
+    );
+
+    let snap_after_deposit = controller.snapshot();
+    for acc in &snap_after_deposit.accounts {
+        assert!(
+            acc.voicemail
+                .effective_target
+                .as_deref()
+                .is_some_and(|t| t.contains("*97")),
+            "expected effective_target with *97 for {}, got {:?}",
+            acc.profile.id.0,
+            acc.voicemail.effective_target
+        );
+    }
+    assert!(
+        tray.states
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.unread_voicemails >= 2),
+        "expected tray backend to observe unread_voicemails >= 2"
+    );
+    {
+        let recorded = notifs.voicemails.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|(id, _, n, _)| id == "ast-1001" && *n >= 1),
+            "expected desktop notification for 1001, got {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(id, _, n, _)| id == "ast-1002" && *n >= 1),
+            "expected desktop notification for 1002, got {recorded:?}"
+        );
+    }
+
+    // Dial Voicemail on 1001 and 1002 via UiCommand::DialVoicemail, send PIN + 1 (listen) + 7 (delete),
+    // and verify Asterisk resets `Messages-Waiting: no` / `new_messages == 0`.
+    for (acc_id, pin) in [(&acc1_id, "1001"), (&acc2_id, "1002")] {
+        controller
+            .handle_command(UiCommand::DialVoicemail {
+                account_id: Some(acc_id.clone()),
+            })
+            .unwrap();
+
+        assert!(
+            wait_until(&mut controller, Duration::from_secs(6), |c| {
+                c.snapshot()
+                    .active_calls
+                    .iter()
+                    .any(|l| &l.account_id == acc_id && l.phase == CallLinePhase::Active)
+            }),
+            "DialVoicemail call for {} did not become Active; logs:\n{}",
+            acc_id.0,
+            controller.log_buffer().export_text(LogLevel::Info)
+        );
+
+        let vm_call = controller
+            .snapshot()
+            .active_calls
+            .into_iter()
+            .find(|l| &l.account_id == acc_id)
+            .unwrap();
+        assert!(vm_call.is_voicemail_call);
+        assert_eq!(vm_call.peer_display.as_deref(), Some("Voicemail"));
+
+        thread::sleep(Duration::from_millis(800));
+        for digit in pin.chars().chain(std::iter::once('#')) {
+            controller
+                .handle_command(UiCommand::SendDtmf {
+                    account_id: acc_id.clone(),
+                    call_id: vm_call.call_id.clone(),
+                    digit,
+                })
+                .unwrap();
+            thread::sleep(Duration::from_millis(160));
+        }
+        thread::sleep(Duration::from_millis(1_800));
+        controller
+            .handle_command(UiCommand::SendDtmf {
+                account_id: acc_id.clone(),
+                call_id: vm_call.call_id.clone(),
+                digit: '1',
+            })
+            .unwrap();
+        thread::sleep(Duration::from_millis(900));
+        controller
+            .handle_command(UiCommand::SendDtmf {
+                account_id: acc_id.clone(),
+                call_id: vm_call.call_id.clone(),
+                digit: '7',
+            })
+            .unwrap();
+        thread::sleep(Duration::from_millis(500));
+        controller
+            .handle_command(UiCommand::Hangup {
+                account_id: acc_id.clone(),
+                call_id: vm_call.call_id,
+            })
+            .unwrap();
+
+        assert!(wait_until(&mut controller, Duration::from_secs(6), |c| {
+            c.snapshot().active_calls.is_empty()
+        }));
+
+        assert!(
+            wait_until(&mut controller, Duration::from_secs(8), |c| {
+                c.snapshot()
+                    .accounts
+                    .iter()
+                    .find(|a| &a.profile.id == acc_id)
+                    .is_some_and(|a| !a.voicemail.messages_waiting && a.voicemail.new_messages == 0)
+            }),
+            "expected MWI counter for {} to reset to 0 after VoiceMailMain delete; accounts={:?}\nlogs:\n{}",
+            acc_id.0,
+            controller.snapshot().accounts,
+            controller.log_buffer().export_text(LogLevel::Info)
+        );
+    }
+
+    assert_eq!(controller.snapshot().total_unread_voicemails, 0);
     controller.handle_command(UiCommand::Shutdown).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }

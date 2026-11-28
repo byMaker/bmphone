@@ -15,7 +15,7 @@ pub use models::{
     AppPreferences, AudioPreferences, CallDirectionRecord, CallHistoryEntry, CallOutcomeRecord,
     CodecChoice, ContactEntry, ContactId, ContactSortOrder, DtmfMode, EchoCancellerBackend,
     RecentsFilter, SipTransportKind, SrtpPolicy, VisualizerConfig, VisualizerStyle, VoiceDspLevel,
-    MAX_ACCOUNT_LABEL_CHARS, MAX_CONTACT_GROUP_CHARS, MAX_DISPLAY_NAME_CHARS,
+    VoicemailMwiPolicy, MAX_ACCOUNT_LABEL_CHARS, MAX_CONTACT_GROUP_CHARS, MAX_DISPLAY_NAME_CHARS,
     MAX_HOST_DOMAIN_CHARS, MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS, MAX_SIP_TARGET_CHARS,
     MAX_SIP_USERNAME_CHARS, MAX_UI_SCALE, MIN_UI_SCALE, UI_SCALE_STEPS_PCT,
 };

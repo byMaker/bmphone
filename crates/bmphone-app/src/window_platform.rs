@@ -12,4 +12,3 @@ pub fn configure_off_main_thread_event_loop() -> eframe::EventLoopBuilderHook {
         }
     })
 }
-

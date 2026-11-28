@@ -26,6 +26,12 @@ enum NotifyWorkerCmd {
         caller: String,
         account_label: String,
     },
+    Voicemail {
+        account_id: String,
+        account_label: String,
+        new_count: u32,
+        urgent_count: u32,
+    },
     Stop,
 }
 
@@ -57,12 +63,18 @@ impl LinuxNotificationBackend {
                     Arc::new(Mutex::new(HashMap::new()));
                 let reverse_ids: Arc<Mutex<HashMap<(String, String), u32>>> =
                     Arc::new(Mutex::new(HashMap::new()));
+                let vm_active_ids: Arc<Mutex<HashMap<u32, String>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
+                let vm_reverse_ids: Arc<Mutex<HashMap<String, u32>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
 
                 let mut rule =
                     MatchRule::new_signal("org.freedesktop.Notifications", "ActionInvoked");
                 rule.path = Some("/org/freedesktop/Notifications".into());
                 let cb_ids = Arc::clone(&active_ids);
                 let cb_rev = Arc::clone(&reverse_ids);
+                let cb_vm_ids = Arc::clone(&vm_active_ids);
+                let cb_vm_rev = Arc::clone(&vm_reverse_ids);
                 let cb_actions = Arc::clone(&worker_actions);
 
                 let _ = conn.start_receive(
@@ -87,6 +99,25 @@ impl LinuxNotificationBackend {
                                         account_id: acc_id,
                                         call_id: cid,
                                     },
+                                    _ => NotificationAction::FocusWindow,
+                                };
+                                cb_actions
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push_back(mapped);
+                            } else if let Some(acc_id) = cb_vm_ids
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&notif_id)
+                            {
+                                cb_vm_rev
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&acc_id);
+                                let mapped = match action_key.as_str() {
+                                    "listen" => {
+                                        NotificationAction::DialVoicemail { account_id: acc_id }
+                                    }
                                     _ => NotificationAction::FocusWindow,
                                 };
                                 cb_actions
@@ -226,6 +257,71 @@ impl LinuxNotificationBackend {
                                     ),
                                 );
                             }
+                            NotifyWorkerCmd::Voicemail {
+                                account_id,
+                                account_label,
+                                new_count,
+                                urgent_count,
+                            } => {
+                                let proxy = conn.with_proxy(
+                                    "org.freedesktop.Notifications",
+                                    "/org/freedesktop/Notifications",
+                                    Duration::from_millis(800),
+                                );
+                                let mut hints = PropMap::new();
+                                hints.insert(
+                                    "desktop-entry".to_string(),
+                                    Variant(Box::new("bmphone".to_string()) as Box<dyn RefArg>),
+                                );
+                                hints.insert(
+                                    "category".to_string(),
+                                    Variant(Box::new("im.received".to_string()) as Box<dyn RefArg>),
+                                );
+                                let replaces_id = vm_reverse_ids
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(&account_id)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let summary = if urgent_count > 0 {
+                                    format!("Urgent Voicemail ({new_count} new)")
+                                } else if new_count == 1 {
+                                    "New Voicemail Message".to_string()
+                                } else {
+                                    format!("{new_count} New Voicemails")
+                                };
+                                let body = if urgent_count > 0 {
+                                    format!("Line: {account_label} · {urgent_count} urgent")
+                                } else {
+                                    format!("Line: {account_label}")
+                                };
+                                let actions_vec =
+                                    vec!["listen", "Call Voicemail", "default", "Open bmphone"];
+                                let res: Result<(u32,), _> = proxy.method_call(
+                                    "org.freedesktop.Notifications",
+                                    "Notify",
+                                    (
+                                        "bmphone",
+                                        replaces_id,
+                                        "mail-unread",
+                                        summary.as_str(),
+                                        body.as_str(),
+                                        actions_vec,
+                                        hints,
+                                        8_000i32,
+                                    ),
+                                );
+                                if let Ok((id,)) = res {
+                                    vm_active_ids
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(id, account_id.clone());
+                                    vm_reverse_ids
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(account_id, id);
+                                }
+                            }
                             NotifyWorkerCmd::Stop => return,
                         }
                     }
@@ -255,6 +351,21 @@ impl NotificationBackend for LinuxNotificationBackend {
         let _ = self.cmd_tx.send(NotifyWorkerCmd::Missed {
             caller: caller_display.to_string(),
             account_label: account_label.to_string(),
+        });
+    }
+
+    fn notify_voicemail(
+        &self,
+        account_id: &str,
+        account_label: &str,
+        new_count: u32,
+        urgent_count: u32,
+    ) {
+        let _ = self.cmd_tx.send(NotifyWorkerCmd::Voicemail {
+            account_id: account_id.to_string(),
+            account_label: account_label.to_string(),
+            new_count,
+            urgent_count,
         });
     }
 

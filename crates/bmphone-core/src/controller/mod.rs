@@ -23,14 +23,15 @@ use bmphone_platform::{
 use bmphone_storage::{
     sort_contacts, AccountId, AccountProfile, AppPreferences, CallDirectionRecord,
     CallHistoryEntry, ContactEntry, SipTransportKind, SrtpPolicy, StorageManager,
+    VoicemailMwiPolicy,
 };
 use bmsip_engine::{EngineEvent, SipEngine};
 
 use crate::error::CoreError;
 use crate::state::{
     to_aec_engine_kind, to_dsp_level, AccountRegistrationStatus, AccountRuntimeSummary,
-    ActiveCallLine, AppStateSnapshot, CallLinePhase, CallTransferProgress, LastCallOutcome,
-    UiCommand,
+    AccountVoicemailSummary, ActiveCallLine, AppStateSnapshot, CallLinePhase, CallTransferProgress,
+    LastCallOutcome, UiCommand,
 };
 
 use events::{format_dtmf_history, now_epoch_ms};
@@ -99,12 +100,39 @@ pub struct ControllerDeps {
     pub bind_ip: IpAddr,
 }
 
+pub(super) struct PendingOutboundMeta {
+    pub(super) peer_display: Option<String>,
+    pub(super) peer_target: String,
+    pub(super) is_voicemail_call: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct AccountMwiState {
+    pub(super) messages_waiting: bool,
+    pub(super) new_messages: u32,
+    pub(super) old_messages: u32,
+    pub(super) urgent_new: u32,
+    pub(super) urgent_old: u32,
+    pub(super) message_account: Option<String>,
+    pub(super) prev_unread: u32,
+}
+
+impl AccountMwiState {
+    pub(super) fn unread_count(&self) -> u32 {
+        if self.messages_waiting {
+            self.new_messages.max(1)
+        } else {
+            0
+        }
+    }
+}
+
 pub(super) struct RunningAccount {
     pub(super) engine: SipEngine,
     pub(super) status: AccountRegistrationStatus,
     pub(super) local_sip_addr: SocketAddr,
     pub(super) registrar_addr: SocketAddr,
-    pub(super) pending_outbound: VecDeque<(Option<String>, String)>,
+    pub(super) pending_outbound: VecDeque<PendingOutboundMeta>,
 }
 
 pub(super) struct TrackedCall {
@@ -114,6 +142,7 @@ pub(super) struct TrackedCall {
     pub(super) direction: CallDirectionRecord,
     pub(super) peer_display: Option<String>,
     pub(super) peer_target: String,
+    pub(super) is_voicemail_call: bool,
     pub(super) phase: CallLinePhase,
     pub(super) local_hold: bool,
     pub(super) remote_hold: bool,
@@ -160,6 +189,7 @@ pub struct PhoneController {
     pub(super) dns_rx: std::sync::mpsc::Receiver<DnsResolveOutcome>,
     pub(super) failed_accounts: HashMap<AccountId, AccountRegistrationStatus>,
     pub(super) accounts_with_password: HashSet<AccountId>,
+    pub(super) voicemail_states: HashMap<AccountId, AccountMwiState>,
     pub(super) calls: Vec<TrackedCall>,
     pub(super) focused_call: Option<(AccountId, String)>,
     pub(super) last_call_outcome: Option<LastCallOutcome>,
@@ -229,6 +259,7 @@ impl PhoneController {
             dns_rx,
             failed_accounts: HashMap::new(),
             accounts_with_password: HashSet::new(),
+            voicemail_states: HashMap::new(),
             calls: Vec::new(),
             focused_call: None,
             last_call_outcome: None,
@@ -303,6 +334,10 @@ impl PhoneController {
                     let next = !self.preferences.do_not_disturb;
                     let _ = self.handle_command(UiCommand::SetDoNotDisturb { enabled: next });
                 }
+                TrayAction::CallVoicemail => {
+                    self.window_raise_requested = true;
+                    let _ = self.handle_command(UiCommand::DialVoicemail { account_id: None });
+                }
                 TrayAction::SelectOutboundAccount(raw_id) => {
                     if let Ok(id) = AccountId::new(raw_id) {
                         let _ = self.handle_command(UiCommand::SetDefaultOutboundAccount {
@@ -338,6 +373,14 @@ impl PhoneController {
                         let _ = self.handle_command(UiCommand::Hangup {
                             account_id: acc_id,
                             call_id,
+                        });
+                    }
+                }
+                NotificationAction::DialVoicemail { account_id } => {
+                    self.window_raise_requested = true;
+                    if let Ok(acc_id) = AccountId::new(account_id) {
+                        let _ = self.handle_command(UiCommand::DialVoicemail {
+                            account_id: Some(acc_id),
                         });
                     }
                 }
@@ -423,6 +466,8 @@ impl PhoneController {
     pub fn snapshot(&self) -> AppStateSnapshot {
         let mut account_summaries = Vec::with_capacity(self.accounts.len());
         let mut online_count = 0usize;
+        let mut total_unread_voicemails = 0u32;
+        let mut has_urgent_voicemail = false;
 
         for profile in &self.accounts {
             let (status, local_sip_addr) = if !profile.enabled {
@@ -440,6 +485,39 @@ impl PhoneController {
             if status.is_online() {
                 online_count += 1;
             }
+            let voicemail =
+                if !profile.enabled || profile.voicemail_mwi == VoicemailMwiPolicy::Disabled {
+                    AccountVoicemailSummary {
+                        effective_target: profile
+                            .enabled
+                            .then(|| profile.resolve_voicemail_target(None))
+                            .flatten(),
+                        ..AccountVoicemailSummary::default()
+                    }
+                } else {
+                    let st = self
+                        .voicemail_states
+                        .get(&profile.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let effective_target =
+                        profile.resolve_voicemail_target(st.message_account.as_deref());
+                    let summary = AccountVoicemailSummary {
+                        messages_waiting: st.messages_waiting,
+                        new_messages: st.new_messages,
+                        old_messages: st.old_messages,
+                        urgent_new: st.urgent_new,
+                        urgent_old: st.urgent_old,
+                        message_account: st.message_account,
+                        effective_target,
+                    };
+                    let unread = summary.unread_count();
+                    total_unread_voicemails = total_unread_voicemails.saturating_add(unread);
+                    if summary.messages_waiting && summary.urgent_new > 0 {
+                        has_urgent_voicemail = true;
+                    }
+                    summary
+                };
             let is_default_outbound =
                 self.preferences.default_outbound_account.as_ref() == Some(&profile.id);
             account_summaries.push(AccountRuntimeSummary {
@@ -448,6 +526,7 @@ impl PhoneController {
                 local_sip_addr,
                 is_default_outbound,
                 has_password: self.accounts_with_password.contains(&profile.id),
+                voicemail,
             });
         }
 
@@ -480,6 +559,7 @@ impl PhoneController {
                     configured_srtp,
                     srtp_active: c.srtp_active,
                     has_audio_focus,
+                    is_voicemail_call: c.is_voicemail_call,
                     dtmf_history: format_dtmf_history(&c.tx_dtmf, &c.rx_dtmf),
                     last_transfer_status: c.last_transfer_status.clone(),
                 }
@@ -531,6 +611,8 @@ impl PhoneController {
             accounts: account_summaries,
             default_outbound_account: self.preferences.default_outbound_account.clone(),
             online_account_count: online_count,
+            total_unread_voicemails,
+            has_urgent_voicemail,
             contacts: Arc::clone(&self.contacts),
             recents: Arc::clone(&self.recents),
             active_calls,
@@ -583,6 +665,14 @@ impl PhoneController {
             .map(|a| format!("{} ({})", a.label, a.username))
             .unwrap_or_else(|| "No Active Line".to_string());
 
+        let unread_voicemails: u32 = self
+            .accounts
+            .iter()
+            .filter(|a| a.enabled && a.voicemail_mwi != VoicemailMwiPolicy::Disabled)
+            .filter_map(|a| self.voicemail_states.get(&a.id))
+            .map(AccountMwiState::unread_count)
+            .fold(0u32, u32::saturating_add);
+
         self.tray.update_state(&TrayState {
             active_outbound_label,
             online_accounts,
@@ -590,6 +680,7 @@ impl PhoneController {
             has_error,
             do_not_disturb: self.preferences.do_not_disturb,
             in_call: !self.calls.is_empty(),
+            unread_voicemails,
         });
     }
 
@@ -787,6 +878,8 @@ mod tests {
             preferred_codecs: bmphone_storage::CodecChoice::default_priority(),
             enabled: true,
             do_not_disturb: false,
+            voicemail_mwi: VoicemailMwiPolicy::Auto,
+            voicemail_target: None,
         };
         ctrl.handle_command(UiCommand::UpsertAccount {
             profile,

@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bmphone_platform::LogLevel;
-use bmphone_storage::{AccountProfile, CallDirectionRecord, ContactId, DtmfMode, MAX_SIP_ACCOUNTS};
+use bmphone_storage::{
+    AccountProfile, CallDirectionRecord, ContactId, DtmfMode, VoicemailMwiPolicy, MAX_SIP_ACCOUNTS,
+};
 use bmsip_engine::EngineCommand;
 use bmsip_media::DtmfDigit;
 
@@ -16,7 +18,7 @@ use crate::state::{CallLinePhase, CallTransferProgress, TransferProgressState, U
 use crate::uri_util::resolve_dial_target_uri;
 
 use super::events::{append_dtmf_char, now_epoch_ms};
-use super::PhoneController;
+use super::{PendingOutboundMeta, PhoneController};
 
 impl PhoneController {
     pub fn handle_command(&mut self, command: UiCommand) -> Result<Option<PathBuf>, CoreError> {
@@ -63,6 +65,9 @@ impl PhoneController {
                 }
                 self.stop_account_engine(&profile.id);
                 self.failed_accounts.remove(&profile.id);
+                if !profile.enabled || profile.voicemail_mwi == VoicemailMwiPolicy::Disabled {
+                    self.voicemail_states.remove(&profile.id);
+                }
                 if profile.enabled {
                     self.start_account_engine(&profile);
                 }
@@ -104,6 +109,7 @@ impl PhoneController {
                     self.hangup_all_on_account(&account_id);
                     self.stop_account_engine(&account_id);
                     self.failed_accounts.remove(&account_id);
+                    self.voicemail_states.remove(&account_id);
                 }
                 self.sync_tray_state();
                 Ok(None)
@@ -113,6 +119,7 @@ impl PhoneController {
                 self.stop_account_engine(&account_id);
                 self.failed_accounts.remove(&account_id);
                 self.accounts_with_password.remove(&account_id);
+                self.voicemail_states.remove(&account_id);
                 let _ = self.credentials.delete_sip_password(account_id.as_str());
                 self.accounts = self.storage.remove_account(&account_id)?;
                 if self.preferences.default_outbound_account.as_ref() == Some(&account_id) {
@@ -203,6 +210,16 @@ impl PhoneController {
                     .ok_or_else(|| CoreError::AccountNotFound(chosen_id.0.clone()))?;
 
                 let (target_uri, canonical_target) = resolve_dial_target_uri(&target, &profile)?;
+                let mwi_acc = self
+                    .voicemail_states
+                    .get(&chosen_id)
+                    .and_then(|s| s.message_account.as_deref());
+                let is_voicemail_call = profile
+                    .resolve_voicemail_target(mwi_acc)
+                    .and_then(|vm| resolve_dial_target_uri(&vm, &profile).ok())
+                    .is_some_and(|(_, vm_canonical)| {
+                        vm_canonical.eq_ignore_ascii_case(&canonical_target)
+                    });
                 let matched_display = self
                     .contacts
                     .iter()
@@ -210,7 +227,8 @@ impl PhoneController {
                         c.target.eq_ignore_ascii_case(&canonical_target)
                             || c.target.eq_ignore_ascii_case(target.trim())
                     })
-                    .map(|c| c.display_name.clone());
+                    .map(|c| c.display_name.clone())
+                    .or_else(|| is_voicemail_call.then(|| "Voicemail".to_string()));
 
                 // Place any existing active call on Hold BEFORE starting the new outbound call.
                 self.hold_all_except(None);
@@ -222,9 +240,11 @@ impl PhoneController {
                 running.engine.send_command(EngineCommand::Dial {
                     target_uri: target_uri.clone(),
                 })?;
-                running
-                    .pending_outbound
-                    .push_back((matched_display, canonical_target.clone()));
+                running.pending_outbound.push_back(PendingOutboundMeta {
+                    peer_display: matched_display,
+                    peer_target: canonical_target.clone(),
+                    is_voicemail_call,
+                });
                 self.last_call_outcome = None;
 
                 self.logs.push(
@@ -232,6 +252,111 @@ impl PhoneController {
                     "SIP",
                     format!("Dialing {canonical_target} via '{}'", profile.label),
                 );
+                Ok(None)
+            }
+            UiCommand::DialVoicemail { account_id } => {
+                if self.calls.len() >= 2 {
+                    return Err(CoreError::Validation(
+                        "Maximum of 2 concurrent call lines reached".to_string(),
+                    ));
+                }
+                let has_unread = |acc: &AccountProfile| {
+                    acc.enabled
+                        && acc.voicemail_mwi != VoicemailMwiPolicy::Disabled
+                        && self
+                            .voicemail_states
+                            .get(&acc.id)
+                            .is_some_and(|s| s.unread_count() > 0)
+                };
+                let chosen_id = account_id
+                    .filter(|id| self.accounts.iter().any(|a| &a.id == id && a.enabled))
+                    .or_else(|| {
+                        self.preferences
+                            .default_outbound_account
+                            .as_ref()
+                            .filter(|id| {
+                                self.accounts.iter().any(|a| &a.id == *id && has_unread(a))
+                            })
+                            .cloned()
+                    })
+                    .or_else(|| {
+                        self.accounts
+                            .iter()
+                            .find(|a| has_unread(a))
+                            .map(|a| a.id.clone())
+                    })
+                    .or_else(|| {
+                        self.preferences
+                            .default_outbound_account
+                            .as_ref()
+                            .filter(|id| self.accounts.iter().any(|a| &a.id == *id && a.enabled))
+                            .cloned()
+                    })
+                    .or_else(|| {
+                        self.accounts
+                            .iter()
+                            .find(|a| a.enabled)
+                            .map(|a| a.id.clone())
+                    })
+                    .ok_or_else(|| {
+                        CoreError::Validation("no enabled SIP account available".to_string())
+                    })?;
+
+                let profile = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == chosen_id)
+                    .cloned()
+                    .ok_or_else(|| CoreError::AccountNotFound(chosen_id.0.clone()))?;
+
+                let mwi_acc = self
+                    .voicemail_states
+                    .get(&chosen_id)
+                    .and_then(|s| s.message_account.as_deref());
+                let raw_target = profile.resolve_voicemail_target(mwi_acc).ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "Voicemail number not set for '{}' (enter e.g. *97 in Account Settings)",
+                        profile.label
+                    ))
+                })?;
+
+                let (target_uri, canonical_target) =
+                    resolve_dial_target_uri(&raw_target, &profile)?;
+
+                self.hold_all_except(None);
+
+                let running = self
+                    .engines
+                    .get_mut(&chosen_id)
+                    .ok_or_else(|| CoreError::AccountNotFound(chosen_id.0.clone()))?;
+                running.engine.send_command(EngineCommand::Dial {
+                    target_uri: target_uri.clone(),
+                })?;
+                running.pending_outbound.push_back(PendingOutboundMeta {
+                    peer_display: Some("Voicemail".to_string()),
+                    peer_target: canonical_target.clone(),
+                    is_voicemail_call: true,
+                });
+                self.last_call_outcome = None;
+
+                self.logs.push(
+                    LogLevel::Info,
+                    "SIP",
+                    format!(
+                        "Dialing voicemail ({canonical_target}) via '{}'",
+                        profile.label
+                    ),
+                );
+                Ok(None)
+            }
+            UiCommand::RefreshVoicemail { account_id } => {
+                let running = self
+                    .engines
+                    .get(&account_id)
+                    .ok_or_else(|| CoreError::AccountNotFound(account_id.0.clone()))?;
+                running
+                    .engine
+                    .send_command(EngineCommand::RefreshVoicemail)?;
                 Ok(None)
             }
             UiCommand::Answer {

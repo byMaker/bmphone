@@ -17,8 +17,8 @@ use bmphone_core::{
     truncate_with_dots, AccountId, AppStateSnapshot, CodecChoice, ContactId,
     CustomRingtonePickerResult, DtmfMode, FileDialogBackend, InstanceWakeEvent, LastCallOutcome,
     LogLevel, PhoneController, RecentsFilter, SingleInstanceHandle, SipTransportKind, SrtpPolicy,
-    TerminalCallState, ThemeDetector, ThemeMode, TransferProgressState, UiCommand, MAX_UI_SCALE,
-    MIN_UI_SCALE,
+    TerminalCallState, ThemeDetector, ThemeMode, TransferProgressState, UiCommand,
+    VoicemailMwiPolicy, MAX_UI_SCALE, MIN_UI_SCALE,
 };
 use egui::{CornerRadius, Frame, Id, LayerId, Margin, Order, Rect, Stroke, StrokeKind, Vec2};
 use egui_phosphor::regular as ph;
@@ -72,6 +72,7 @@ pub(super) struct InCallUiState {
     pub(super) show_transfer: bool,
     pub(super) show_transfer_keypad: bool,
     pub(super) transfer_target: String,
+    pub(super) auto_dtmf_opened_call_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +136,8 @@ pub(super) struct AccountDraft {
     pub(super) tls_ca_cert_pem: Option<String>,
     pub(super) expires_secs: u32,
     pub(super) dtmf_mode: DtmfMode,
+    pub(super) voicemail_mwi: VoicemailMwiPolicy,
+    pub(super) voicemail_target: String,
     pub(super) preferred_codecs: Vec<CodecChoice>,
     pub(super) enabled: bool,
     pub(super) do_not_disturb: bool,
@@ -161,6 +164,8 @@ impl Default for AccountDraft {
             tls_ca_cert_pem: None,
             expires_secs: 300,
             dtmf_mode: DtmfMode::Rfc4733,
+            voicemail_mwi: VoicemailMwiPolicy::Auto,
+            voicemail_target: String::new(),
             preferred_codecs: CodecChoice::default_priority(),
             enabled: true,
             do_not_disturb: false,
@@ -691,6 +696,7 @@ impl eframe::App for BmphoneApp {
             self.incall.show_dtmf = false;
             self.incall.show_transfer = false;
             self.incall.show_transfer_keypad = false;
+            self.incall.auto_dtmf_opened_call_id = None;
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close_now {

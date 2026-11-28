@@ -186,6 +186,16 @@ impl BmphoneApp {
             return;
         }
 
+        if selected.is_voicemail_call
+            && selected.phase == CallLinePhase::Active
+            && self.incall.auto_dtmf_opened_call_id.as_deref() != Some(selected.call_id.as_str())
+        {
+            self.incall.auto_dtmf_opened_call_id = Some(selected.call_id.clone());
+            self.incall.show_dtmf = true;
+            self.incall.show_transfer = false;
+            self.incall.show_transfer_keypad = false;
+        }
+
         let show_target_sub = selected
             .peer_display
             .as_deref()

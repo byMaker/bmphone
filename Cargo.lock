@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-app"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "bmphone-core",
  "eframe",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-audio"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "aec3",
  "bmsip-engine",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-core"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "bmphone-audio",
  "bmphone-platform",
@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-platform"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "ab_glyph",
  "dbus",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-storage"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -451,13 +451,13 @@ dependencies = [
 
 [[package]]
 name = "bmsip-core"
-version = "0.16.4"
-source = "git+https://github.com/byMaker/bmsip.git?rev=bbffa05beb9acdc784eae256a22667d9842a8c7b#bbffa05beb9acdc784eae256a22667d9842a8c7b"
+version = "0.17.0"
+source = "git+https://github.com/byMaker/bmsip.git?rev=c4dc5dd8fe2109c94136b10a1a8b7e426eff4aad#c4dc5dd8fe2109c94136b10a1a8b7e426eff4aad"
 
 [[package]]
 name = "bmsip-engine"
-version = "0.16.4"
-source = "git+https://github.com/byMaker/bmsip.git?rev=bbffa05beb9acdc784eae256a22667d9842a8c7b#bbffa05beb9acdc784eae256a22667d9842a8c7b"
+version = "0.17.0"
+source = "git+https://github.com/byMaker/bmsip.git?rev=c4dc5dd8fe2109c94136b10a1a8b7e426eff4aad#c4dc5dd8fe2109c94136b10a1a8b7e426eff4aad"
 dependencies = [
  "bmsip-core",
  "bmsip-media",
@@ -469,8 +469,8 @@ dependencies = [
 
 [[package]]
 name = "bmsip-media"
-version = "0.16.4"
-source = "git+https://github.com/byMaker/bmsip.git?rev=bbffa05beb9acdc784eae256a22667d9842a8c7b#bbffa05beb9acdc784eae256a22667d9842a8c7b"
+version = "0.17.0"
+source = "git+https://github.com/byMaker/bmsip.git?rev=c4dc5dd8fe2109c94136b10a1a8b7e426eff4aad#c4dc5dd8fe2109c94136b10a1a8b7e426eff4aad"
 dependencies = [
  "bmsip-core",
 ]

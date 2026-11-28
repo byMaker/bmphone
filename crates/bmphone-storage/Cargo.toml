@@ -3,6 +3,10 @@ name = "bmphone-storage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Atomic JSON persistence and zero-secret models for bmphone SIP accounts, contacts, history, and preferences"
 
 [dependencies]
 serde.workspace = true

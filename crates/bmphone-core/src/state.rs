@@ -29,6 +29,30 @@ pub enum AccountRegistrationStatus {
     },
 }
 
+/// Live RFC 3842 Message Waiting Indication summary for one SIP account.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AccountVoicemailSummary {
+    pub messages_waiting: bool,
+    pub new_messages: u32,
+    pub old_messages: u32,
+    pub urgent_new: u32,
+    pub urgent_old: u32,
+    pub message_account: Option<String>,
+    pub effective_target: Option<String>,
+}
+
+impl AccountVoicemailSummary {
+    /// Returns the unread message count for badges (at least `1` when `messages_waiting == true`
+    /// even if the PBX omitted the optional `Voice-Message` header).
+    pub fn unread_count(&self) -> u32 {
+        if self.messages_waiting {
+            self.new_messages.max(1)
+        } else {
+            0
+        }
+    }
+}
+
 impl AccountRegistrationStatus {
     pub fn is_online(&self) -> bool {
         matches!(self, Self::Registered { .. })
@@ -57,6 +81,7 @@ pub struct AccountRuntimeSummary {
     pub local_sip_addr: Option<SocketAddr>,
     pub is_default_outbound: bool,
     pub has_password: bool,
+    pub voicemail: AccountVoicemailSummary,
 }
 
 /// Lifecycle phase of an active or ringing call line.
@@ -99,6 +124,7 @@ pub struct ActiveCallLine {
     pub configured_srtp: SrtpPolicy,
     pub srtp_active: bool,
     pub has_audio_focus: bool,
+    pub is_voicemail_call: bool,
     pub dtmf_history: String,
     pub last_transfer_status: Option<CallTransferProgress>,
 }
@@ -170,6 +196,8 @@ pub struct AppStateSnapshot {
     pub accounts: Vec<AccountRuntimeSummary>,
     pub default_outbound_account: Option<AccountId>,
     pub online_account_count: usize,
+    pub total_unread_voicemails: u32,
+    pub has_urgent_voicemail: bool,
     pub contacts: Arc<[ContactEntry]>,
     pub recents: Arc<[CallHistoryEntry]>,
     pub active_calls: Vec<ActiveCallLine>,
@@ -221,6 +249,12 @@ pub enum UiCommand {
     Dial {
         account_id: Option<AccountId>,
         target: String,
+    },
+    DialVoicemail {
+        account_id: Option<AccountId>,
+    },
+    RefreshVoicemail {
+        account_id: AccountId,
     },
     Answer {
         account_id: AccountId,

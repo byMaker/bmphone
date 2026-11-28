@@ -4,9 +4,9 @@
 
 use bmphone_core::{
     truncate_with_dots, AccountId, AccountProfile, AppStateSnapshot, CodecChoice, DtmfMode,
-    RedactedSecret, SipTransportKind, SrtpPolicy, UiCommand, MAX_ACCOUNT_LABEL_CHARS,
-    MAX_DISPLAY_NAME_CHARS, MAX_HOST_DOMAIN_CHARS, MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS,
-    MAX_SIP_USERNAME_CHARS,
+    RedactedSecret, SipTransportKind, SrtpPolicy, UiCommand, VoicemailMwiPolicy,
+    MAX_ACCOUNT_LABEL_CHARS, MAX_DISPLAY_NAME_CHARS, MAX_HOST_DOMAIN_CHARS, MAX_SIP_ACCOUNTS,
+    MAX_SIP_PASSWORD_CHARS, MAX_SIP_TARGET_CHARS, MAX_SIP_USERNAME_CHARS,
 };
 use egui::{Frame, Margin, RichText, ScrollArea, Ui, Vec2};
 use egui_phosphor::regular as ph;
@@ -127,8 +127,14 @@ impl BmphoneApp {
                             } else {
                                 acc.status.short_label()
                             };
+                            let vm_unread = acc.voicemail.unread_count();
+                            let vm_tag = if vm_unread > 0 {
+                                format!(" · {vm_unread} VM")
+                            } else {
+                                String::new()
+                            };
                             let line2 = format!(
-                                "{} · {status_tag}",
+                                "{} · {status_tag}{vm_tag}",
                                 truncate_with_dots(&acc.profile.aor_display(), 32)
                             );
 
@@ -279,6 +285,12 @@ impl BmphoneApp {
                                         tls_ca_cert_pem: acc.profile.tls_ca_cert_pem.clone(),
                                         expires_secs: acc.profile.expires_secs,
                                         dtmf_mode: acc.profile.dtmf_mode,
+                                        voicemail_mwi: acc.profile.voicemail_mwi,
+                                        voicemail_target: acc
+                                            .profile
+                                            .voicemail_target
+                                            .clone()
+                                            .unwrap_or_default(),
                                         preferred_codecs: if acc.profile.preferred_codecs.is_empty()
                                         {
                                             CodecChoice::default_priority()
@@ -494,7 +506,32 @@ impl BmphoneApp {
         }
         self.account_draft.save_current_transport_state();
 
-        render_editor_group_header(ui, &pal, "Audio & DTMF", false);
+        render_editor_group_header(ui, &pal, "Audio, DTMF & Voicemail", false);
+        labeled_input_row(
+            ui,
+            &pal,
+            "acc_voicemail_target",
+            "Voicemail",
+            &mut self.account_draft.voicemail_target,
+            "Auto from PBX or e.g. *97",
+            false,
+            false,
+            true,
+            MAX_SIP_TARGET_CHARS,
+        );
+        inline_pill_selector(
+            ui,
+            &pal,
+            "acc_voicemail_mwi",
+            "MWI",
+            &[
+                (VoicemailMwiPolicy::Auto, "Auto"),
+                (VoicemailMwiPolicy::Subscribe, "Sub"),
+                (VoicemailMwiPolicy::Unsolicited, "Push"),
+                (VoicemailMwiPolicy::Disabled, "Off"),
+            ],
+            &mut self.account_draft.voicemail_mwi,
+        );
         inline_pill_selector(
             ui,
             &pal,
@@ -564,6 +601,9 @@ impl BmphoneApp {
                 profile.tls_ca_cert_pem = self.account_draft.tls_ca_cert_pem.clone();
                 profile.expires_secs = self.account_draft.expires_secs;
                 profile.dtmf_mode = self.account_draft.dtmf_mode;
+                profile.voicemail_mwi = self.account_draft.voicemail_mwi;
+                profile.voicemail_target = (!self.account_draft.voicemail_target.trim().is_empty())
+                    .then(|| self.account_draft.voicemail_target.trim().to_string());
                 if !self.account_draft.preferred_codecs.is_empty() {
                     profile.preferred_codecs = self.account_draft.preferred_codecs.clone();
                 }

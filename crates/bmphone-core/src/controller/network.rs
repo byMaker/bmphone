@@ -7,8 +7,10 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 use bmphone_platform::LogLevel;
-use bmphone_storage::{AccountId, AccountProfile, CodecChoice, SipTransportKind, SrtpPolicy};
-use bmsip_core::dialog::UaConfig;
+use bmphone_storage::{
+    AccountId, AccountProfile, CodecChoice, SipTransportKind, SrtpPolicy, VoicemailMwiPolicy,
+};
+use bmsip_core::dialog::{MwiMode, UaConfig};
 use bmsip_core::sdp::{RtpCodec, SrtpMode};
 use bmsip_core::sip::{SipTransport, SipUri};
 use bmsip_engine::{EngineCommand, EngineConfig, SipEngine, TlsConfig};
@@ -115,7 +117,6 @@ impl PhoneController {
         password: String,
         registrar_addr: SocketAddr,
     ) {
-
         let effective_domain = profile.effective_domain().to_string();
         let registrar_uri = SipUri::new(effective_domain.clone()).with_port(profile.registrar_port);
 
@@ -123,6 +124,12 @@ impl PhoneController {
             SipTransportKind::Udp => SipTransport::Udp,
             SipTransportKind::Tcp => SipTransport::Tcp,
             SipTransportKind::Tls => SipTransport::Tls,
+        };
+        let mwi_mode = match profile.voicemail_mwi {
+            VoicemailMwiPolicy::Auto => MwiMode::Auto,
+            VoicemailMwiPolicy::Subscribe => MwiMode::Solicited,
+            VoicemailMwiPolicy::Unsolicited => MwiMode::UnsolicitedOnly,
+            VoicemailMwiPolicy::Disabled => MwiMode::Disabled,
         };
 
         let mut ua_config = UaConfig::new(
@@ -134,6 +141,7 @@ impl PhoneController {
             0,
         )
         .with_transport(sip_transport)
+        .with_mwi_mode(mwi_mode)
         .with_user_agent(format!(
             "bmphone/{} (bmsip/{})",
             env!("CARGO_PKG_VERSION"),
