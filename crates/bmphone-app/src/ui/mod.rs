@@ -2,15 +2,16 @@
 //! INVARIANTS: `#![forbid(unsafe_code)]`; `eframe::App::update` never performs blocking network, disk, or keyring I/O directly—all mutations dispatch typed `UiCommand` intents to `PhoneController`; background visualizer paints exclusively on the active call screen.
 //! SAFETY_AND_RT: Immediate-mode rendering over immutable `AppStateSnapshot`; background D-Bus/SIP wakeups unhide and focus the window cleanly across Wayland and X11.
 
-mod call_view;
+mod call;
 mod contacts_view;
 mod dialpad_view;
 mod header;
 mod recents_view;
-mod settings_view;
+mod settings;
+mod window_chrome;
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use bmphone_core::{
     truncate_with_dots, AccountId, AppStateSnapshot, CodecChoice, ContactId,
@@ -19,17 +20,17 @@ use bmphone_core::{
     TerminalCallState, ThemeDetector, ThemeMode, TransferProgressState, UiCommand, MAX_UI_SCALE,
     MIN_UI_SCALE,
 };
-use egui::{
-    CornerRadius, CursorIcon, Frame, Id, LayerId, Margin, Order, Pos2, Rect, ResizeDirection,
-    Sense, Stroke, StrokeKind, Vec2,
-};
+use egui::{CornerRadius, Frame, Id, LayerId, Margin, Order, Rect, Stroke, StrokeKind, Vec2};
 use egui_phosphor::regular as ph;
 
 use crate::components::{
     bottom_nav_bar, confirm_modal, floating_toast_overlay, ConfirmModalOutcome, ToastKind,
 };
 use crate::theme::{apply_gnome_yaru_theme, GnomeYaruPalette, TOKENS};
-use crate::ui::call_view::compute_post_call_duration_secs;
+use crate::ui::call::compute_post_call_duration_secs;
+pub(super) use crate::ui::window_chrome::{
+    compute_section_fade, install_window_resize_grips, now_ms,
+};
 use crate::visualizer::{paint_background_visualizer, VisualizerMotionState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +56,22 @@ pub(super) enum AudioHelpTopic {
     SpeakerAutoLevel,
     EchoCancel,
     NoiseSuppress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum ActivePopover {
+    HeaderAccounts(Rect),
+    InCallAec(Rect),
+    InCallVoice(Rect),
+    AudioHelp(AudioHelpTopic, Rect),
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct InCallUiState {
+    pub(super) show_dtmf: bool,
+    pub(super) show_transfer: bool,
+    pub(super) show_transfer_keypad: bool,
+    pub(super) transfer_target: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,17 +260,9 @@ pub struct BmphoneApp {
     pub(super) tab: PrimaryTab,
     pub(super) settings_section: SettingsSection,
     was_in_audio_settings: bool,
-    pub(super) header_menu_open: bool,
     pub(super) dismiss_call_overlay: bool,
-    pub(super) incall_aec_menu_open: bool,
-    pub(super) incall_aec_pill_rect: Option<egui::Rect>,
-    pub(super) incall_voice_menu_open: bool,
-    pub(super) incall_voice_pill_rect: Option<egui::Rect>,
-    pub(super) active_audio_help: Option<(AudioHelpTopic, egui::Rect)>,
-    pub(super) show_incall_dtmf: bool,
-    pub(super) show_incall_transfer: bool,
-    pub(super) show_transfer_keypad: bool,
-    pub(super) transfer_target: String,
+    pub(super) active_popover: Option<ActivePopover>,
+    pub(super) incall: InCallUiState,
     pub(super) search_or_uri: String,
     pub(super) dialpad_input: String,
     pub(super) recents_filter: RecentsFilter,
@@ -267,7 +276,6 @@ pub struct BmphoneApp {
     pub(super) log_level_filter: LogLevel,
     pub(super) about_notices_open: bool,
     call_vis_motion: VisualizerMotionState,
-    pub(super) header_pill_rect: Option<egui::Rect>,
     pub(super) confirm_modal: Option<PendingConfirm>,
     post_call_seen_seq: u64,
     post_call_shown_at: f64,
@@ -313,17 +321,9 @@ impl BmphoneApp {
             tab: PrimaryTab::Contacts,
             settings_section: SettingsSection::Accounts,
             was_in_audio_settings: false,
-            header_menu_open: false,
             dismiss_call_overlay: false,
-            incall_aec_menu_open: false,
-            incall_aec_pill_rect: None,
-            incall_voice_menu_open: false,
-            incall_voice_pill_rect: None,
-            active_audio_help: None,
-            show_incall_dtmf: false,
-            show_incall_transfer: false,
-            show_transfer_keypad: false,
-            transfer_target: String::new(),
+            active_popover: None,
+            incall: InCallUiState::default(),
             search_or_uri: String::new(),
             dialpad_input: String::new(),
             recents_filter: RecentsFilter::All,
@@ -337,7 +337,6 @@ impl BmphoneApp {
             log_level_filter: LogLevel::Info,
             about_notices_open: false,
             call_vis_motion: VisualizerMotionState::default(),
-            header_pill_rect: None,
             confirm_modal: None,
             post_call_seen_seq: 0,
             post_call_shown_at: 0.0,
@@ -522,10 +521,7 @@ impl BmphoneApp {
         if snap.tone_playing {
             self.dispatch(UiCommand::StopAudioPreview);
         }
-        self.header_menu_open = false;
-        self.incall_aec_menu_open = false;
-        self.incall_voice_menu_open = false;
-        self.active_audio_help = None;
+        self.active_popover = None;
         self.allow_close_now = true;
         if !snap.preferences.close_to_tray {
             let _ = self.controller.handle_command(UiCommand::Shutdown);
@@ -683,9 +679,15 @@ impl eframe::App for BmphoneApp {
         }
         if snap.active_calls.is_empty() {
             self.dismiss_call_overlay = false;
-            self.incall_aec_menu_open = false;
-            self.show_incall_dtmf = false;
-            self.show_incall_transfer = false;
+            if matches!(
+                self.active_popover,
+                Some(ActivePopover::InCallAec(_) | ActivePopover::InCallVoice(_))
+            ) {
+                self.active_popover = None;
+            }
+            self.incall.show_dtmf = false;
+            self.incall.show_transfer = false;
+            self.incall.show_transfer_keypad = false;
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close_now {
@@ -884,9 +886,9 @@ impl eframe::App for BmphoneApp {
                     } else if !snap.active_calls.is_empty() {
                         self.dismiss_call_overlay = true;
                     }
-                    self.active_audio_help = None;
-                    self.incall_aec_menu_open = false;
-                    self.incall_voice_menu_open = false;
+                    if !matches!(self.active_popover, Some(ActivePopover::HeaderAccounts(_))) {
+                        self.active_popover = None;
+                    }
                     self.tab = next_tab;
                 }
             });
@@ -981,149 +983,14 @@ impl eframe::App for BmphoneApp {
         );
 
         if self.confirm_modal.is_some() {
-            self.header_menu_open = false;
-            self.incall_aec_menu_open = false;
-            self.incall_voice_menu_open = false;
-            self.active_audio_help = None;
+            self.active_popover = None;
             self.render_confirm_modal_overlay(ctx);
-        } else if self.header_menu_open {
-            self.render_account_dropdown_overlay(ctx, &snap);
+        } else if let Some(ActivePopover::HeaderAccounts(pill_rect)) = self.active_popover {
+            self.render_account_dropdown_overlay(ctx, &snap, pill_rect);
         }
 
         install_window_resize_grips(ctx);
     }
-}
-
-pub(super) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-pub(super) fn compute_section_fade(ctx: &egui::Context, fade_start: &mut Option<f64>) -> f32 {
-    let Some(start) = *fade_start else {
-        return 1.0;
-    };
-    let duration = 0.17_f64;
-    let t = ((ctx.input(|i| i.time) - start) / duration).clamp(0.0, 1.0);
-    if t >= 1.0 {
-        *fade_start = None;
-        return 1.0;
-    }
-    ctx.request_repaint_after(Duration::from_millis(16));
-    let eased = 1.0 - (1.0 - t).powi(3);
-    (0.18 + 0.82 * eased) as f32
-}
-
-/// Foreground 8-direction resize grip overlay rendered after all panels so bottom corners and edges
-/// always capture resize cursors and drag initiation cleanly over rounded CSD borders.
-fn install_window_resize_grips(ctx: &egui::Context) {
-    let rect = ctx.screen_rect();
-    let Some(pos) = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
-    else {
-        return;
-    };
-    let edge = 7.0_f32;
-    let corner = 16.0_f32;
-    let on_left = pos.x <= rect.left() + edge;
-    let on_right = pos.x >= rect.right() - edge;
-    let on_top = pos.y <= rect.top() + edge;
-    let on_bottom = pos.y >= rect.bottom() - edge;
-    let in_nw =
-        pos.x <= rect.left() + corner && pos.y <= rect.top() + corner && (on_left || on_top);
-    let in_ne =
-        pos.x >= rect.right() - corner && pos.y <= rect.top() + corner && (on_right || on_top);
-    let in_sw =
-        pos.x <= rect.left() + corner && pos.y >= rect.bottom() - corner && (on_left || on_bottom);
-    let in_se = pos.x >= rect.right() - corner
-        && pos.y >= rect.bottom() - corner
-        && (on_right || on_bottom);
-
-    let (dir, grip_rect) = if in_nw {
-        (
-            ResizeDirection::NorthWest,
-            Rect::from_min_size(rect.min, Vec2::splat(corner)),
-        )
-    } else if in_ne {
-        (
-            ResizeDirection::NorthEast,
-            Rect::from_min_size(
-                Pos2::new(rect.right() - corner, rect.top()),
-                Vec2::splat(corner),
-            ),
-        )
-    } else if in_sw {
-        (
-            ResizeDirection::SouthWest,
-            Rect::from_min_size(
-                Pos2::new(rect.left(), rect.bottom() - corner),
-                Vec2::splat(corner),
-            ),
-        )
-    } else if in_se {
-        (
-            ResizeDirection::SouthEast,
-            Rect::from_min_size(
-                Pos2::new(rect.right() - corner, rect.bottom() - corner),
-                Vec2::splat(corner),
-            ),
-        )
-    } else if on_top {
-        (
-            ResizeDirection::North,
-            Rect::from_min_max(
-                Pos2::new(rect.left() + corner, rect.top()),
-                Pos2::new(rect.right() - corner, rect.top() + edge),
-            ),
-        )
-    } else if on_bottom {
-        (
-            ResizeDirection::South,
-            Rect::from_min_max(
-                Pos2::new(rect.left() + corner, rect.bottom() - edge),
-                Pos2::new(rect.right() - corner, rect.bottom()),
-            ),
-        )
-    } else if on_left {
-        (
-            ResizeDirection::West,
-            Rect::from_min_max(
-                Pos2::new(rect.left(), rect.top() + corner),
-                Pos2::new(rect.left() + edge, rect.bottom() - corner),
-            ),
-        )
-    } else if on_right {
-        (
-            ResizeDirection::East,
-            Rect::from_min_max(
-                Pos2::new(rect.right() - edge, rect.top() + corner),
-                Pos2::new(rect.right(), rect.bottom() - corner),
-            ),
-        )
-    } else {
-        return;
-    };
-
-    let cursor = match dir {
-        ResizeDirection::North | ResizeDirection::South => CursorIcon::ResizeVertical,
-        ResizeDirection::East | ResizeDirection::West => CursorIcon::ResizeHorizontal,
-        ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::ResizeNwSe,
-        ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::ResizeNeSw,
-    };
-
-    egui::Area::new(Id::new(("window-resize-grip", dir as u8)))
-        .order(Order::Tooltip)
-        .fixed_pos(grip_rect.min)
-        .show(ctx, |ui| {
-            let (_, resp) = ui.allocate_exact_size(grip_rect.size(), Sense::click_and_drag());
-            let resp = resp.on_hover_cursor(cursor);
-            if (resp.hovered() && ctx.input(|i| i.pointer.primary_pressed())) || resp.drag_started()
-            {
-                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
-            }
-        });
-    ctx.set_cursor_icon(cursor);
 }
 
 #[cfg(test)]

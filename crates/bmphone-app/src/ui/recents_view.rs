@@ -137,7 +137,7 @@ impl BmphoneApp {
                     )
                     .clicked()
                 {
-                    self.header_menu_open = false;
+                    self.active_popover = None;
                     self.confirm_modal = Some(PendingConfirm::ClearRecents {
                         count: snap.recents.len(),
                     });

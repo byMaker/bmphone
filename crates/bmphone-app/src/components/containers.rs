@@ -39,6 +39,39 @@ pub fn popover_frame(pal: &GnomeYaruPalette, inner_margin: i8) -> Frame {
         })
 }
 
+/// Renders an elevated foreground popover (`Order::Foreground` + [`popover_frame`]) at `pos`
+/// and returns `(inner, should_close)` where `should_close` is `true` on `Escape` or outside click.
+#[allow(clippy::too_many_arguments)]
+pub fn anchored_popover<R>(
+    ctx: &Context,
+    pal: &GnomeYaruPalette,
+    id: Id,
+    pos: Pos2,
+    width: f32,
+    inner_margin: i8,
+    anchor_rect: Rect,
+    anchor_expand: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    let egui::InnerResponse { inner, response } = egui::Area::new(id)
+        .order(Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            popover_frame(pal, inner_margin)
+                .show(ui, add_contents)
+                .inner
+        });
+
+    let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let pointer_pressed = ctx.input(|i| i.pointer.primary_pressed());
+    let pointer_pos = ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default();
+    let on_anchor = anchor_rect.expand(anchor_expand).contains(pointer_pos);
+    let should_close =
+        esc_pressed || (pointer_pressed && !response.rect.contains(pointer_pos) && !on_anchor);
+    (inner, should_close)
+}
+
 /// Paints a standardized compact tinted pill badge (`TOKENS.radius_sm`, `pal.tinted_pair(accent)`).
 pub fn paint_tinted_badge(
     painter: &egui::Painter,

@@ -5,6 +5,11 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.4] - 2026-11-28
+
+### Changed
+- `bmphone-app`: split monolithic `settings_view.rs` (`ui/settings/{mod,accounts,audio,general,logs,about}`), `call_view.rs` (`ui/call/{mod,drawers,popovers,incoming_and_summary}`), `components/inputs.rs` (`components/navigation.rs` + `percentage_gain_slider`), and `ui/window_chrome.rs`, unified all four floating popovers behind a single mutually-exclusive `ActivePopover` state + `anchored_popover` container, and grouped in-call drawer state into `InCallUiState`.
+
 ## [0.7.3] - 2026-11-28
 
 ### Changed

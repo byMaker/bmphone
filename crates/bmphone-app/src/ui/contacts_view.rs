@@ -411,7 +411,7 @@ impl BmphoneApp {
                                 });
                             }
                         } else if delete_clicked {
-                            self.header_menu_open = false;
+                            self.active_popover = None;
                             self.confirm_modal = Some(PendingConfirm::DeleteContact {
                                 contact_id: contact.id.clone(),
                                 title: contact.display_name.clone(),
