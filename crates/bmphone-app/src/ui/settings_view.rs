@@ -3,12 +3,12 @@
 //! SAFETY_AND_RT: Pure immediate-mode UI rendering; dispatches typed `UiCommand` intents.
 
 use bmphone_core::{
-    find_ringtone_preset, is_system_default_alias, spawn_ringtone_file_picker, truncate_with_dots,
-    AccountId, AccountProfile, AppStateSnapshot, AudioDeviceItem, CodecChoice, ContactSortOrder,
-    DtmfMode, LogLevel, MicTestPhase, RedactedSecret, SipTransportKind, SrtpPolicy, UiCommand,
-    CUSTOM_RINGTONE_ID, MAX_ACCOUNT_LABEL_CHARS, MAX_DISPLAY_NAME_CHARS, MAX_HOST_DOMAIN_CHARS,
-    MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS, MAX_SIP_USERNAME_CHARS, MAX_UI_SCALE, MIN_UI_SCALE,
-    RINGTONE_PRESETS, UI_SCALE_STEPS_PCT,
+    find_ringtone_preset, is_system_default_alias, spawn_custom_ringtone_picker_and_decode,
+    truncate_with_dots, AccountId, AccountProfile, AppStateSnapshot, AudioDeviceItem, CodecChoice,
+    ContactSortOrder, DtmfMode, LogLevel, MicTestPhase, RedactedSecret, SipTransportKind,
+    SrtpPolicy, UiCommand, CUSTOM_RINGTONE_ID, MAX_ACCOUNT_LABEL_CHARS, MAX_DISPLAY_NAME_CHARS,
+    MAX_HOST_DOMAIN_CHARS, MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS, MAX_SIP_USERNAME_CHARS,
+    MAX_UI_SCALE, MIN_UI_SCALE, RINGTONE_PRESETS, UI_SCALE_STEPS_PCT,
 };
 use egui::{
     Align, Align2, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Margin, OpenUrl,
@@ -657,7 +657,7 @@ impl BmphoneApp {
 
     fn render_settings_audio(&mut self, ui: &mut Ui, ctx: &Context, snap: &AppStateSnapshot) {
         let pal = self.palette;
-        let mut prefs = snap.preferences.clone();
+        let mut prefs = (*snap.preferences).clone();
         let mut changed = false;
         let dsp_opts = [
             (bmphone_core::VoiceDspLevel::Off, "Off"),
@@ -1006,120 +1006,109 @@ impl BmphoneApp {
                     let mut remove_custom_clicked = false;
                     let mut newly_selected_ringtone: Option<String> = None;
                     let picker_open = self.pending_ringtone_picker.is_some();
+                    let preview_btn_label = if snap.tone_playing {
+                        format!("{} Stop", ph::STOP)
+                    } else {
+                        format!("{} Preview", ph::PLAY)
+                    };
 
-                    labeled_control_row(ui, &pal, "Ringtone", true, |ui, ctrl_w| {
-                        let gap = 6.0_f32;
-                        ui.spacing_mut().item_spacing.x = gap;
-                        let btn_sz = COMPACT_INPUT_HEIGHT;
-                        let combo_w = (ctrl_w - btn_sz * 2.0 - gap * 2.0).max(80.0);
-                        egui::ComboBox::from_id_salt("ringtone_preset_combo")
-                            .width(combo_w)
-                            .selected_text(truncate_with_dots(&selected_ringtone_label, 20))
-                            .show_ui(ui, |ui| {
-                                if let Some(ref cname) = custom_name {
-                                    let custom_item =
-                                        format!("Custom · {}", truncate_with_dots(cname, 22));
-                                    if ui
-                                        .selectable_label(
-                                            prefs.audio.ringtone_id == CUSTOM_RINGTONE_ID,
-                                            custom_item,
-                                        )
-                                        .clicked()
-                                    {
-                                        prefs.audio.ringtone_id = CUSTOM_RINGTONE_ID.to_string();
-                                        newly_selected_ringtone =
-                                            Some(CUSTOM_RINGTONE_ID.to_string());
-                                        changed = true;
-                                    }
-                                }
-                                for preset in RINGTONE_PRESETS {
-                                    if ui
-                                        .selectable_label(
-                                            prefs.audio.ringtone_id == preset.id,
-                                            preset.label,
-                                        )
-                                        .clicked()
-                                    {
-                                        prefs.audio.ringtone_id = preset.id.to_string();
-                                        newly_selected_ringtone = Some(preset.id.to_string());
-                                        changed = true;
-                                    }
-                                }
-                            });
+                    section_header(ui, &pal, "Ringtone", TOKENS.font_body, 28.0, |ui| {
+                        let tip = if snap.tone_playing {
+                            "Stop preview"
+                        } else {
+                            "Preview ringtone (up to 20s)"
+                        };
+                        if outline_button_sized(
+                            ui,
+                            &pal,
+                            &preview_btn_label,
+                            snap.tone_playing,
+                            86.0,
+                            ControlSize::Sm,
+                        )
+                        .on_hover_text(tip)
+                        .clicked()
+                        {
+                            preview_clicked = true;
+                        }
 
                         if outline_icon_button_enabled(
                             ui,
                             &pal,
                             ph::FOLDER_OPEN,
-                            btn_sz,
+                            28.0,
                             picker_open,
                             false,
                             !picker_open,
                         )
-                        .on_hover_text(
-                            "Choose custom ringtone file (MP3, WAV, OGG, Opus, FLAC, M4A)",
-                        )
+                        .on_hover_text("Load custom ringtone file (MP3, WAV, OGG, Opus, FLAC, M4A)")
                         .clicked()
                             && !picker_open
                         {
                             browse_clicked = true;
                         }
 
-                        let icon = if snap.tone_playing {
-                            ph::STOP
-                        } else {
-                            ph::PLAY
-                        };
-                        let tip = if snap.tone_playing {
-                            "Stop preview"
-                        } else {
-                            "Preview ringtone (up to 20s)"
-                        };
-                        if outline_icon_button(ui, &pal, icon, btn_sz, snap.tone_playing, false)
-                            .on_hover_text(tip)
-                            .clicked()
+                        if has_custom
+                            && outline_icon_button(ui, &pal, ph::TRASH, 28.0, false, true)
+                                .on_hover_text("Remove imported custom ringtone")
+                                .clicked()
                         {
-                            preview_clicked = true;
+                            remove_custom_clicked = true;
                         }
                     });
 
-                    ui.horizontal(|ui| {
-                        let status_text = if let Some(ref cname) = custom_name {
-                            format!("Custom file: {}", truncate_with_dots(cname, 28))
-                        } else {
-                            "Supports: MP3, WAV, OGG, Opus, FLAC, M4A".to_string()
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(status_text)
-                                    .size(TOKENS.font_tiny)
-                                    .color(pal.fg_muted),
-                            )
-                            .truncate(),
-                        );
-                        if has_custom {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(4.0);
+                    egui::ComboBox::from_id_salt("ringtone_preset_combo")
+                        .width(ui.available_width())
+                        .selected_text(truncate_with_dots(&selected_ringtone_label, 38))
+                        .show_ui(ui, |ui| {
+                            if let Some(ref cname) = custom_name {
+                                let custom_item =
+                                    format!("Custom · {}", truncate_with_dots(cname, 34));
                                 if ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(format!("{} Remove", ph::X))
-                                                .size(TOKENS.font_tiny)
-                                                .color(pal.red_danger),
-                                        )
-                                        .sense(Sense::CLICK),
+                                    .selectable_label(
+                                        prefs.audio.ringtone_id == CUSTOM_RINGTONE_ID,
+                                        custom_item,
                                     )
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Remove imported custom ringtone")
                                     .clicked()
                                 {
-                                    remove_custom_clicked = true;
+                                    prefs.audio.ringtone_id = CUSTOM_RINGTONE_ID.to_string();
+                                    newly_selected_ringtone = Some(CUSTOM_RINGTONE_ID.to_string());
+                                    changed = true;
                                 }
-                            });
-                        }
-                    });
+                            }
+                            for preset in RINGTONE_PRESETS {
+                                if ui
+                                    .selectable_label(
+                                        prefs.audio.ringtone_id == preset.id,
+                                        preset.label,
+                                    )
+                                    .clicked()
+                                {
+                                    prefs.audio.ringtone_id = preset.id.to_string();
+                                    newly_selected_ringtone = Some(preset.id.to_string());
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                    let status_text = if let Some(ref cname) = custom_name {
+                        format!("Custom file: {}", truncate_with_dots(cname, 38))
+                    } else {
+                        "Supports: MP3, WAV, OGG, Opus, FLAC, M4A".to_string()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(status_text)
+                                .size(TOKENS.font_tiny)
+                                .color(pal.fg_muted),
+                        )
+                        .truncate(),
+                    );
 
                     if browse_clicked {
-                        self.pending_ringtone_picker = Some(spawn_ringtone_file_picker());
+                        self.pending_ringtone_picker =
+                            Some(spawn_custom_ringtone_picker_and_decode());
                     } else if remove_custom_clicked {
                         self.dispatch(UiCommand::ClearCustomRingtone);
                     } else if preview_clicked {
@@ -1151,7 +1140,7 @@ impl BmphoneApp {
 
     fn render_settings_general(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
         let pal = self.palette;
-        let mut prefs = snap.preferences.clone();
+        let mut prefs = (*snap.preferences).clone();
         let mut changed = false;
 
         ScrollArea::vertical()
@@ -1482,7 +1471,7 @@ impl BmphoneApp {
                                         .color(pal.fg_muted),
                                 );
                             } else {
-                                for entry in &snap.logs {
+                                for entry in snap.logs.iter() {
                                     let col = match entry.level {
                                         LogLevel::Info => pal.fg_primary,
                                         LogLevel::Warn => pal.amber_warn,

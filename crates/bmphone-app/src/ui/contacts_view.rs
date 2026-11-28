@@ -76,7 +76,7 @@ impl BmphoneApp {
         } else if let Some(ref active_tab) = self.selected_contact_group {
             filter_contacts_by_group(&snap.contacts, active_tab)
         } else {
-            snap.contacts.clone()
+            snap.contacts.to_vec()
         };
 
         if let Some(ref edit_id) = self.contact_draft.editing_id {

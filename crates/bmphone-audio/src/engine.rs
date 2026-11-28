@@ -147,7 +147,7 @@ struct SharedAudioState {
     aec_delay_ms: AtomicU16,
     aec_erle_db_x10: AtomicU16,
     aec_drift_adjustments: AtomicU32,
-    devices: Mutex<AudioDeviceList>,
+    devices: Mutex<Arc<AudioDeviceList>>,
     aec_dump: Arc<SharedAecDumpState>,
 }
 
@@ -163,7 +163,7 @@ impl Default for SharedAudioState {
             aec_delay_ms: AtomicU16::new(0),
             aec_erle_db_x10: AtomicU16::new(0),
             aec_drift_adjustments: AtomicU32::new(0),
-            devices: Mutex::new(AudioDeviceList::default()),
+            devices: Mutex::new(Arc::new(AudioDeviceList::default())),
             aec_dump: Arc::new(SharedAecDumpState::new(dump_dir)),
         }
     }
@@ -337,12 +337,18 @@ impl AudioRuntime {
         self.shared.aec_dump.snapshot()
     }
 
+    pub fn devices_arc(&self) -> Arc<AudioDeviceList> {
+        Arc::clone(
+            &self
+                .shared
+                .devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
     pub fn devices(&self) -> AudioDeviceList {
-        self.shared
-            .devices
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        (*self.devices_arc()).clone()
     }
 
     pub fn mic_vu_level(&self) -> f32 {
@@ -798,7 +804,7 @@ fn spawn_async_device_enum(shared: &Arc<SharedAudioState>, enum_in_flight: &Arc<
         .spawn(move || {
             let host = cpal::default_host();
             let list = enumerate_devices(&host);
-            *shared_bg.devices.lock().unwrap_or_else(|e| e.into_inner()) = list;
+            *shared_bg.devices.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(list);
             flag_bg.store(false, Ordering::Release);
         });
     if spawned.is_err() {

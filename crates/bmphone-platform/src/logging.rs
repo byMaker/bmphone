@@ -3,7 +3,7 @@
 //! SAFETY_AND_RT: Lock-protected ring buffer for control-plane diagnostics (`Settings -> Logs`); never called from real-time `cpal` audio callbacks.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Severity level for structured application log entries.
@@ -53,6 +53,8 @@ struct LogBufferInner {
     entries: VecDeque<LogEntry>,
     capacity: usize,
     sensitive_tokens: Vec<String>,
+    seq: u64,
+    cached_snapshot: Option<(u64, LogLevel, Arc<[LogEntry]>)>,
 }
 
 /// Thread-safe, secret-redacting bounded log buffer backing `Settings -> Logs`.
@@ -74,6 +76,8 @@ impl AppLogBuffer {
                 entries: VecDeque::with_capacity(cap.min(256)),
                 capacity: cap,
                 sensitive_tokens: Vec::new(),
+                seq: 1,
+                cached_snapshot: None,
             }),
         }
     }
@@ -116,24 +120,40 @@ impl AppLogBuffer {
             category: category.into(),
             message: scrubbed,
         });
+        guard.seq = guard.seq.wrapping_add(1);
+        guard.cached_snapshot = None;
     }
 
-    /// Returns a snapshot of entries at or above `min_level`.
-    pub fn snapshot(&self, min_level: LogLevel) -> Vec<LogEntry> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard
+    /// Returns a zero-copy cached `Arc` slice of entries at or above `min_level`.
+    pub fn snapshot_arc(&self, min_level: LogLevel) -> Arc<[LogEntry]> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_seq, cached_lvl, ref cached_arc)) = guard.cached_snapshot {
+            if cached_seq == guard.seq && cached_lvl == min_level {
+                return Arc::clone(cached_arc);
+            }
+        }
+        let filtered: Arc<[LogEntry]> = guard
             .entries
             .iter()
             .filter(|e| e.level >= min_level)
             .cloned()
-            .collect()
+            .collect::<Vec<_>>()
+            .into();
+        let cur_seq = guard.seq;
+        guard.cached_snapshot = Some((cur_seq, min_level, Arc::clone(&filtered)));
+        filtered
+    }
+
+    /// Returns a snapshot of entries at or above `min_level`.
+    pub fn snapshot(&self, min_level: LogLevel) -> Vec<LogEntry> {
+        self.snapshot_arc(min_level).to_vec()
     }
 
     /// Formats filtered entries as a newline-delimited string for `Copy Logs`.
     pub fn export_text(&self, min_level: LogLevel) -> String {
-        self.snapshot(min_level)
-            .into_iter()
-            .map(|e| e.format_line())
+        self.snapshot_arc(min_level)
+            .iter()
+            .map(LogEntry::format_line)
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -141,6 +161,8 @@ impl AppLogBuffer {
     pub fn clear(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.entries.clear();
+        guard.seq = guard.seq.wrapping_add(1);
+        guard.cached_snapshot = None;
     }
 }
 
@@ -199,5 +221,13 @@ mod tests {
         assert!(!exported.contains("response=\"abcd\""));
         assert!(!exported.contains("d0RmdmcmVCspeEc3QGZiNWpVLFJhQX1cfHAwJSoj"));
         assert!(exported.contains("[REDACTED]"));
+
+        let s1 = buf.snapshot_arc(LogLevel::Info);
+        let s2 = buf.snapshot_arc(LogLevel::Info);
+        assert!(Arc::ptr_eq(&s1, &s2));
+        buf.push_at(2_000, LogLevel::Warn, "APP", "second");
+        let s3 = buf.snapshot_arc(LogLevel::Info);
+        assert!(!Arc::ptr_eq(&s1, &s3));
+        assert_eq!(s3.len(), 2);
     }
 }

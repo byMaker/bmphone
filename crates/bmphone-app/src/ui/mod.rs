@@ -13,10 +13,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bmphone_core::{
-    truncate_with_dots, AccountId, AppStateSnapshot, CodecChoice, ContactId, DtmfMode,
-    InstanceWakeEvent, LastCallOutcome, LogLevel, PhoneController, RecentsFilter,
-    SingleInstanceHandle, SipTransportKind, SrtpPolicy, TerminalCallState, ThemeDetector,
-    ThemeMode, TransferProgressState, UiCommand, MAX_UI_SCALE, MIN_UI_SCALE,
+    truncate_with_dots, AccountId, AppStateSnapshot, CodecChoice, ContactId,
+    CustomRingtonePickerResult, DtmfMode, InstanceWakeEvent, LastCallOutcome, LogLevel,
+    PhoneController, RecentsFilter, SingleInstanceHandle, SipTransportKind, SrtpPolicy,
+    TerminalCallState, ThemeDetector, ThemeMode, TransferProgressState, UiCommand, MAX_UI_SCALE,
+    MIN_UI_SCALE,
 };
 use egui::{
     CornerRadius, CursorIcon, Frame, Id, LayerId, Margin, Order, Pos2, Rect, ResizeDirection,
@@ -280,7 +281,7 @@ pub struct BmphoneApp {
     pending_viewport_rescale: Option<Vec2>,
     pub(super) active_toast: Option<ActiveToast>,
     pub(super) pending_ringtone_picker:
-        Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+        Option<std::sync::mpsc::Receiver<CustomRingtonePickerResult>>,
     last_dispatch_ms: u64,
     pub(super) allow_close_now: bool,
     last_logical_size: Vec2,
@@ -622,21 +623,25 @@ impl eframe::App for BmphoneApp {
 
         if let Some(rx) = self.pending_ringtone_picker.take() {
             match rx.try_recv() {
-                Ok(Some(path)) => {
-                    let filename = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("ringtone")
-                        .to_string();
+                Ok(CustomRingtonePickerResult::Loaded {
+                    display_name,
+                    extension,
+                    raw_bytes,
+                    pcm,
+                }) => {
                     match self
                         .controller
-                        .handle_command(UiCommand::SetCustomRingtone { source_path: path })
-                    {
+                        .handle_command(UiCommand::InstallDecodedCustomRingtone {
+                            display_name: display_name.clone(),
+                            extension,
+                            raw_bytes,
+                            pcm,
+                        }) {
                         Ok(_) => {
                             self.last_dispatch_ms = now_ms();
                             self.push_toast(
                                 ToastKind::Success,
-                                format!("Custom ringtone loaded: {filename}"),
+                                format!("Custom ringtone loaded: {display_name}"),
                                 None,
                             );
                         }
@@ -645,7 +650,11 @@ impl eframe::App for BmphoneApp {
                         }
                     }
                 }
-                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Ok(CustomRingtonePickerResult::Failed(err)) => {
+                    self.push_toast(ToastKind::Error, err, None);
+                }
+                Ok(CustomRingtonePickerResult::Cancelled)
+                | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     self.pending_ringtone_picker = Some(rx);
                 }

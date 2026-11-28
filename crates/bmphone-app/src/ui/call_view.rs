@@ -879,7 +879,7 @@ impl BmphoneApp {
             })
             .unwrap_or_else(|| Pos2::new(14.0, 124.0));
 
-        let mut prefs = snap.preferences.clone();
+        let mut prefs = (*snap.preferences).clone();
         let mut prefs_changed = false;
         let mut dsp_cmd: Option<UiCommand> = None;
 

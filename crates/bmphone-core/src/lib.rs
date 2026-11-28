@@ -36,7 +36,10 @@ pub use bmphone_storage::{
     MAX_SIP_PASSWORD_CHARS, MAX_SIP_TARGET_CHARS, MAX_SIP_USERNAME_CHARS, MAX_UI_SCALE,
     MIN_UI_SCALE, UI_SCALE_STEPS_PCT,
 };
-pub use controller::{ControllerDeps, PhoneController};
+pub use controller::{
+    spawn_custom_ringtone_picker_and_decode, ControllerDeps, CustomRingtonePickerResult,
+    PhoneController,
+};
 pub use error::CoreError;
 pub use state::{
     AccountRegistrationStatus, AccountRuntimeSummary, ActiveCallLine, AppStateSnapshot,

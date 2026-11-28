@@ -36,6 +36,54 @@ use crate::state::{
 use crate::uri_util::{extract_peer_identity, resolve_dial_target_uri};
 
 const MAX_CACHED_BLACK_BOXES: usize = 32;
+const PREFERENCES_FLUSH_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Result emitted by [`spawn_custom_ringtone_picker_and_decode`] off the GUI thread.
+#[derive(Debug)]
+pub enum CustomRingtonePickerResult {
+    Cancelled,
+    Loaded {
+        display_name: String,
+        extension: String,
+        raw_bytes: Vec<u8>,
+        pcm: Arc<[i16]>,
+    },
+    Failed(String),
+}
+
+/// Spawns a non-blocking worker that opens the native file picker and decodes/resamples the chosen
+/// audio file (`MP3`, `WAV`, `OGG`, `Opus`, `FLAC`, `M4A`) off the UI thread.
+pub fn spawn_custom_ringtone_picker_and_decode(
+) -> std::sync::mpsc::Receiver<CustomRingtonePickerResult> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("bmphone-ringtone-loader".to_string())
+        .spawn(move || {
+            let picker_rx = bmphone_platform::spawn_ringtone_file_picker();
+            let outcome = match picker_rx.recv() {
+                Ok(Some(path)) => {
+                    let display_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    match bmphone_audio::decode_custom_ringtone_file(&path) {
+                        Ok((raw_bytes, extension, pcm)) => CustomRingtonePickerResult::Loaded {
+                            display_name: display_name
+                                .unwrap_or_else(|| format!("custom.{extension}")),
+                            extension,
+                            raw_bytes,
+                            pcm,
+                        },
+                        Err(err) => CustomRingtonePickerResult::Failed(err),
+                    }
+                }
+                Ok(None) | Err(_) => CustomRingtonePickerResult::Cancelled,
+            };
+            let _ = tx.send(outcome);
+        });
+    rx
+}
 
 /// Platform & audio dependencies injected into [`PhoneController`].
 pub struct ControllerDeps {
@@ -91,9 +139,10 @@ pub struct PhoneController {
     notifications: Arc<dyn NotificationBackend>,
     bind_ip: IpAddr,
     accounts: Vec<AccountProfile>,
-    contacts: Vec<ContactEntry>,
+    contacts: Arc<[ContactEntry]>,
     recents: Arc<[CallHistoryEntry]>,
-    preferences: AppPreferences,
+    preferences: Arc<AppPreferences>,
+    dirty_prefs_since: Option<Instant>,
     log_filter_level: LogLevel,
     engines: HashMap<AccountId, RunningAccount>,
     failed_accounts: HashMap<AccountId, AccountRegistrationStatus>,
@@ -116,10 +165,11 @@ impl PhoneController {
     /// Loads persisted state and starts `SipEngine` instances for all enabled accounts.
     pub fn boot(deps: ControllerDeps) -> Result<Self, CoreError> {
         let accounts = deps.storage.load_accounts()?;
-        let mut contacts = deps.storage.load_contacts()?;
+        let mut loaded_contacts = deps.storage.load_contacts()?;
         let recents: Arc<[CallHistoryEntry]> = deps.storage.load_recents()?.into();
         let mut preferences = deps.storage.load_preferences()?;
-        sort_contacts(&mut contacts, preferences.contact_sort_order);
+        sort_contacts(&mut loaded_contacts, preferences.contact_sort_order);
+        let contacts: Arc<[ContactEntry]> = loaded_contacts.into();
 
         let default_is_enabled = preferences
             .default_outbound_account
@@ -156,7 +206,8 @@ impl PhoneController {
             accounts,
             contacts,
             recents,
-            preferences,
+            preferences: Arc::new(preferences),
+            dirty_prefs_since: None,
             log_filter_level: LogLevel::Info,
             engines: HashMap::new(),
             failed_accounts: HashMap::new(),
@@ -294,8 +345,33 @@ impl PhoneController {
         if had_events {
             self.sync_tray_state();
         }
+        if self
+            .dirty_prefs_since
+            .is_some_and(|since| since.elapsed() >= PREFERENCES_FLUSH_DEBOUNCE)
+        {
+            let _ = self.flush_dirty_preferences();
+        }
         self.probe_outbound_route_change();
         self.sync_audio_call_state();
+    }
+
+    /// Immediately writes any debounced preference changes to disk (`preferences.json`).
+    pub fn flush_dirty_preferences(&mut self) -> Result<(), CoreError> {
+        if self.dirty_prefs_since.take().is_some() {
+            self.storage.save_preferences(&self.preferences)?;
+        }
+        Ok(())
+    }
+
+    fn save_preferences_now(&mut self) -> Result<(), CoreError> {
+        self.dirty_prefs_since = None;
+        self.storage.save_preferences(&self.preferences)?;
+        Ok(())
+    }
+
+    fn set_sorted_contacts(&mut self, mut list: Vec<ContactEntry>) {
+        sort_contacts(&mut list, self.preferences.contact_sort_order);
+        self.contacts = list.into();
     }
 
     /// Applies a typed [`UiCommand`] intent immediately without blocking UI rendering.
@@ -334,12 +410,12 @@ impl PhoneController {
                     .as_ref()
                     .is_some_and(|id| self.accounts.iter().any(|a| &a.id == id && a.enabled));
                 if !default_valid {
-                    self.preferences.default_outbound_account = self
+                    Arc::make_mut(&mut self.preferences).default_outbound_account = self
                         .accounts
                         .iter()
                         .find(|a| a.enabled)
                         .map(|a| a.id.clone());
-                    self.storage.save_preferences(&self.preferences)?;
+                    self.save_preferences_now()?;
                 }
                 self.stop_account_engine(&profile.id);
                 self.failed_accounts.remove(&profile.id);
@@ -370,12 +446,12 @@ impl PhoneController {
                     .as_ref()
                     .is_some_and(|id| self.accounts.iter().any(|a| &a.id == id && a.enabled));
                 if !default_valid {
-                    self.preferences.default_outbound_account = self
+                    Arc::make_mut(&mut self.preferences).default_outbound_account = self
                         .accounts
                         .iter()
                         .find(|a| a.enabled)
                         .map(|a| a.id.clone());
-                    self.storage.save_preferences(&self.preferences)?;
+                    self.save_preferences_now()?;
                 }
                 if enabled {
                     self.stop_account_engine(&account_id);
@@ -396,12 +472,12 @@ impl PhoneController {
                 let _ = self.credentials.delete_sip_password(account_id.as_str());
                 self.accounts = self.storage.remove_account(&account_id)?;
                 if self.preferences.default_outbound_account.as_ref() == Some(&account_id) {
-                    self.preferences.default_outbound_account = self
+                    Arc::make_mut(&mut self.preferences).default_outbound_account = self
                         .accounts
                         .iter()
                         .find(|a| a.enabled)
                         .map(|a| a.id.clone());
-                    self.storage.save_preferences(&self.preferences)?;
+                    self.save_preferences_now()?;
                 }
                 self.sync_tray_state();
                 Ok(None)
@@ -412,19 +488,19 @@ impl PhoneController {
                         return Err(CoreError::AccountNotFound(id.0.clone()));
                     }
                 }
-                self.preferences.default_outbound_account = account_id;
-                self.storage.save_preferences(&self.preferences)?;
+                Arc::make_mut(&mut self.preferences).default_outbound_account = account_id;
+                self.save_preferences_now()?;
                 self.sync_tray_state();
                 Ok(None)
             }
             UiCommand::UpsertContact { contact } => {
-                self.contacts = self.storage.upsert_contact(contact)?;
-                sort_contacts(&mut self.contacts, self.preferences.contact_sort_order);
+                let updated = self.storage.upsert_contact(contact)?;
+                self.set_sorted_contacts(updated);
                 Ok(None)
             }
             UiCommand::DeleteContact { contact_id } => {
-                self.contacts = self.storage.delete_contact(&contact_id)?;
-                sort_contacts(&mut self.contacts, self.preferences.contact_sort_order);
+                let updated = self.storage.delete_contact(&contact_id)?;
+                self.set_sorted_contacts(updated);
                 Ok(None)
             }
             UiCommand::SaveRecentToContacts {
@@ -441,8 +517,8 @@ impl PhoneController {
                     })?;
                 let contact_id = ContactId::new(format!("contact-{}", self.next_unique_token()))?;
                 let draft = recent.to_contact_draft(contact_id, display_name, now_epoch_ms());
-                self.contacts = self.storage.upsert_contact(draft)?;
-                sort_contacts(&mut self.contacts, self.preferences.contact_sort_order);
+                let updated = self.storage.upsert_contact(draft)?;
+                self.set_sorted_contacts(updated);
                 Ok(None)
             }
             UiCommand::ClearRecents => {
@@ -843,16 +919,32 @@ impl PhoneController {
                 Ok(None)
             }
             UiCommand::UpdatePreferences { preferences } => {
-                self.preferences = preferences;
-                sort_contacts(&mut self.contacts, self.preferences.contact_sort_order);
-                self.storage.save_preferences(&self.preferences)?;
-                self.sync_audio_preferences();
-                self.sync_tray_state();
+                if *self.preferences != preferences {
+                    let sort_changed =
+                        self.preferences.contact_sort_order != preferences.contact_sort_order;
+                    let audio_changed = self.preferences.audio != preferences.audio;
+                    let tray_changed = self.preferences.do_not_disturb
+                        != preferences.do_not_disturb
+                        || self.preferences.default_outbound_account
+                            != preferences.default_outbound_account;
+                    self.preferences = Arc::new(preferences);
+                    self.dirty_prefs_since = Some(Instant::now());
+                    if sort_changed {
+                        let list = self.contacts.to_vec();
+                        self.set_sorted_contacts(list);
+                    }
+                    if audio_changed {
+                        self.sync_audio_preferences();
+                    }
+                    if tray_changed {
+                        self.sync_tray_state();
+                    }
+                }
                 Ok(None)
             }
             UiCommand::SetVisualizerStyle { style } => {
-                self.preferences.audio.visualizer.style = style;
-                self.storage.save_preferences(&self.preferences)?;
+                Arc::make_mut(&mut self.preferences).audio.visualizer.style = style;
+                self.save_preferences_now()?;
                 Ok(None)
             }
             UiCommand::SetUiScale { scale } => {
@@ -864,20 +956,20 @@ impl PhoneController {
                 } else {
                     1.0
                 };
-                self.preferences.ui_scale = clamped;
-                self.storage.save_preferences(&self.preferences)?;
+                Arc::make_mut(&mut self.preferences).ui_scale = clamped;
+                self.save_preferences_now()?;
                 Ok(None)
             }
             UiCommand::SetLastContactGroup { group } => {
                 if self.preferences.last_contact_group != group {
-                    self.preferences.last_contact_group = group;
-                    self.storage.save_preferences(&self.preferences)?;
+                    Arc::make_mut(&mut self.preferences).last_contact_group = group;
+                    self.save_preferences_now()?;
                 }
                 Ok(None)
             }
             UiCommand::SetAecEnabled { enabled } => {
-                self.preferences.audio.aec3_enabled = enabled;
-                self.storage.save_preferences(&self.preferences)?;
+                Arc::make_mut(&mut self.preferences).audio.aec3_enabled = enabled;
+                self.save_preferences_now()?;
                 self.sync_audio_preferences();
                 let engine_lbl = self.preferences.audio.aec_backend.label();
                 self.logs.push(
@@ -892,9 +984,10 @@ impl PhoneController {
                 Ok(None)
             }
             UiCommand::SetAecBackend { backend } => {
-                self.preferences.audio.aec_backend = backend;
-                self.preferences.audio.aec3_enabled = true;
-                self.storage.save_preferences(&self.preferences)?;
+                let p = Arc::make_mut(&mut self.preferences);
+                p.audio.aec_backend = backend;
+                p.audio.aec3_enabled = true;
+                self.save_preferences_now()?;
                 self.sync_audio_preferences();
                 self.logs.push(
                     LogLevel::Info,
@@ -904,8 +997,8 @@ impl PhoneController {
                 Ok(None)
             }
             UiCommand::SetMicAgc { level } => {
-                self.preferences.audio.mic_agc = level;
-                self.storage.save_preferences(&self.preferences)?;
+                Arc::make_mut(&mut self.preferences).audio.mic_agc = level;
+                self.save_preferences_now()?;
                 self.sync_audio_preferences();
                 self.logs.push(
                     LogLevel::Info,
@@ -915,8 +1008,10 @@ impl PhoneController {
                 Ok(None)
             }
             UiCommand::SetMicNoiseSuppression { level } => {
-                self.preferences.audio.mic_noise_suppression = level;
-                self.storage.save_preferences(&self.preferences)?;
+                Arc::make_mut(&mut self.preferences)
+                    .audio
+                    .mic_noise_suppression = level;
+                self.save_preferences_now()?;
                 self.sync_audio_preferences();
                 self.logs.push(
                     LogLevel::Info,
@@ -926,8 +1021,8 @@ impl PhoneController {
                 Ok(None)
             }
             UiCommand::SetSpeakerAgc { level } => {
-                self.preferences.audio.speaker_agc = level;
-                self.storage.save_preferences(&self.preferences)?;
+                Arc::make_mut(&mut self.preferences).audio.speaker_agc = level;
+                self.save_preferences_now()?;
                 self.sync_audio_preferences();
                 self.logs.push(
                     LogLevel::Info,
@@ -940,12 +1035,12 @@ impl PhoneController {
                 Ok(None)
             }
             UiCommand::SetDoNotDisturb { enabled } => {
-                self.preferences.do_not_disturb = enabled;
+                Arc::make_mut(&mut self.preferences).do_not_disturb = enabled;
                 for acc in &mut self.accounts {
                     acc.do_not_disturb = enabled;
                 }
                 self.storage.save_accounts(&self.accounts)?;
-                self.storage.save_preferences(&self.preferences)?;
+                self.save_preferences_now()?;
                 self.sync_tray_state();
                 self.logs.push(
                     LogLevel::Info,
@@ -979,8 +1074,8 @@ impl PhoneController {
                         .filter(|a| a.enabled)
                         .all(|a| a.do_not_disturb);
                 if self.preferences.do_not_disturb != all_enabled_dnd {
-                    self.preferences.do_not_disturb = all_enabled_dnd;
-                    self.storage.save_preferences(&self.preferences)?;
+                    Arc::make_mut(&mut self.preferences).do_not_disturb = all_enabled_dnd;
+                    self.save_preferences_now()?;
                 }
                 self.sync_tray_state();
                 self.logs.push(
@@ -1034,39 +1129,34 @@ impl PhoneController {
                 let (raw_bytes, ext, pcm) =
                     bmphone_audio::decode_custom_ringtone_file(&source_path)
                         .map_err(CoreError::Validation)?;
-                let dest = self
-                    .storage
-                    .install_custom_ringtone_bytes(&ext, &raw_bytes)?;
                 let display_name = source_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("custom.{ext}"));
-                self.preferences.audio.custom_ringtone_path =
-                    Some(dest.to_string_lossy().into_owned());
-                self.preferences.audio.custom_ringtone_name = Some(display_name.clone());
-                self.preferences.audio.ringtone_id = bmphone_audio::CUSTOM_RINGTONE_ID.to_string();
-                self.custom_ringtone_pcm = Some(pcm);
-                self.storage.save_preferences(&self.preferences)?;
-                self.sync_audio_preferences();
-                self.logs.push(
-                    LogLevel::Info,
-                    "AUDIO",
-                    format!("Loaded custom ringtone: {display_name}"),
-                );
+                self.install_decoded_custom_ringtone(display_name, &ext, &raw_bytes, pcm)?;
+                Ok(None)
+            }
+            UiCommand::InstallDecodedCustomRingtone {
+                display_name,
+                extension,
+                raw_bytes,
+                pcm,
+            } => {
+                self.install_decoded_custom_ringtone(display_name, &extension, &raw_bytes, pcm)?;
                 Ok(None)
             }
             UiCommand::ClearCustomRingtone => {
                 let _ = self.storage.clear_custom_ringtone();
-                self.preferences.audio.custom_ringtone_path = None;
-                self.preferences.audio.custom_ringtone_name = None;
-                if self.preferences.audio.ringtone_id == bmphone_audio::CUSTOM_RINGTONE_ID {
-                    self.preferences.audio.ringtone_id =
-                        bmphone_audio::RINGTONE_PRESETS[0].id.to_string();
+                let p = Arc::make_mut(&mut self.preferences);
+                p.audio.custom_ringtone_path = None;
+                p.audio.custom_ringtone_name = None;
+                if p.audio.ringtone_id == bmphone_audio::CUSTOM_RINGTONE_ID {
+                    p.audio.ringtone_id = bmphone_audio::RINGTONE_PRESETS[0].id.to_string();
                 }
                 self.custom_ringtone_pcm = None;
-                self.storage.save_preferences(&self.preferences)?;
+                self.save_preferences_now()?;
                 self.sync_audio_preferences();
                 self.logs.push(
                     LogLevel::Info,
@@ -1222,7 +1312,7 @@ impl PhoneController {
         ) = if let Some(rt) = &self.audio_runtime {
             let metrics = rt.aec_metrics();
             (
-                rt.devices(),
+                rt.devices_arc(),
                 rt.mic_vu_level(),
                 rt.mic_test_phase(),
                 rt.is_tone_playing(),
@@ -1232,7 +1322,7 @@ impl PhoneController {
             )
         } else {
             (
-                AudioDeviceList::default(),
+                Arc::new(AudioDeviceList::default()),
                 0.0,
                 MicTestPhase::Idle,
                 false,
@@ -1256,14 +1346,14 @@ impl PhoneController {
             accounts: account_summaries,
             default_outbound_account: self.preferences.default_outbound_account.clone(),
             online_account_count: online_count,
-            contacts: self.contacts.clone(),
+            contacts: Arc::clone(&self.contacts),
             recents: Arc::clone(&self.recents),
             active_calls,
             focused_call: self.focused_call.clone(),
             last_call_outcome: self.last_call_outcome.clone(),
             last_black_box_call,
             muted: self.audio_hub.is_muted(),
-            preferences: self.preferences.clone(),
+            preferences: Arc::clone(&self.preferences),
             voice_vis: self.audio_hub.voice_telemetry(),
             audio_devices,
             mic_vu_level,
@@ -1272,7 +1362,7 @@ impl PhoneController {
             aec_delay_ms,
             aec_erle_db,
             aec_dump,
-            logs: self.logs.snapshot(self.log_filter_level),
+            logs: self.logs.snapshot_arc(self.log_filter_level),
             tray_available: self.tray.is_available(),
         }
     }
@@ -2258,7 +2348,31 @@ impl PhoneController {
         );
     }
 
+    fn install_decoded_custom_ringtone(
+        &mut self,
+        display_name: String,
+        ext: &str,
+        raw_bytes: &[u8],
+        pcm: Arc<[i16]>,
+    ) -> Result<(), CoreError> {
+        let dest = self.storage.install_custom_ringtone_bytes(ext, raw_bytes)?;
+        let p = Arc::make_mut(&mut self.preferences);
+        p.audio.custom_ringtone_path = Some(dest.to_string_lossy().into_owned());
+        p.audio.custom_ringtone_name = Some(display_name.clone());
+        p.audio.ringtone_id = bmphone_audio::CUSTOM_RINGTONE_ID.to_string();
+        self.custom_ringtone_pcm = Some(pcm);
+        self.save_preferences_now()?;
+        self.sync_audio_preferences();
+        self.logs.push(
+            LogLevel::Info,
+            "AUDIO",
+            format!("Loaded custom ringtone: {display_name}"),
+        );
+        Ok(())
+    }
+
     fn shutdown_all_engines(&mut self) {
+        let _ = self.flush_dirty_preferences();
         let ids: Vec<AccountId> = self.engines.keys().cloned().collect();
         for id in ids {
             self.stop_account_engine(&id);
@@ -2724,5 +2838,47 @@ mod tests {
         let busy = classify_transfer_progress(486, "Busy Here", Some("7415".to_string()));
         assert_eq!(busy.state, TransferProgressState::Failed);
         assert!(busy.summary.contains("busy"));
+    }
+
+    #[test]
+    fn snapshot_reuses_arc_slices_and_debounces_preference_flushes() {
+        let dir = std::env::temp_dir().join(format!(
+            "bmphone-stage1-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let cfg_dir = dir.join("cfg");
+        let data_dir = dir.join("data");
+        let storage = StorageManager::new(&cfg_dir, &data_dir);
+        let deps = ControllerDeps {
+            storage: storage.clone(),
+            credentials: Arc::new(bmphone_platform::InMemoryCredentialStore::default()),
+            logs: Arc::new(AppLogBuffer::default()),
+            audio_hub: Arc::new(SingleFocusAudioHub::new()),
+            audio_runtime: None,
+            tray: Arc::new(bmphone_platform::NoopTrayBackend),
+            notifications: Arc::new(bmphone_platform::NoopNotificationBackend),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let mut ctrl = PhoneController::boot(deps).expect("boot");
+        let s1 = ctrl.snapshot();
+        let s2 = ctrl.snapshot();
+        assert!(Arc::ptr_eq(&s1.contacts, &s2.contacts));
+        assert!(Arc::ptr_eq(&s1.preferences, &s2.preferences));
+        assert!(Arc::ptr_eq(&s1.logs, &s2.logs));
+
+        let mut updated = (*s2.preferences).clone();
+        updated.audio.mic_gain_db = 9.5;
+        ctrl.handle_command(UiCommand::UpdatePreferences {
+            preferences: updated,
+        })
+        .expect("update prefs");
+        // In-memory snapshot reflects new gain immediately, while disk write is debounced until flush/drop.
+        assert!((ctrl.snapshot().preferences.audio.mic_gain_db - 9.5).abs() < 1e-4);
+        assert!((storage.load_preferences().expect("load").audio.mic_gain_db - 6.0).abs() < 1e-4);
+
+        drop(ctrl);
+        assert!((storage.load_preferences().expect("load").audio.mic_gain_db - 9.5).abs() < 1e-4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
