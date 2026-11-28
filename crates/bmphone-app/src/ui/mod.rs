@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use bmphone_core::{
     truncate_with_dots, AccountId, AppStateSnapshot, CodecChoice, ContactId,
-    CustomRingtonePickerResult, DtmfMode, InstanceWakeEvent, LastCallOutcome, LogLevel,
-    PhoneController, RecentsFilter, SingleInstanceHandle, SipTransportKind, SrtpPolicy,
+    CustomRingtonePickerResult, DtmfMode, FileDialogBackend, InstanceWakeEvent, LastCallOutcome,
+    LogLevel, PhoneController, RecentsFilter, SingleInstanceHandle, SipTransportKind, SrtpPolicy,
     TerminalCallState, ThemeDetector, ThemeMode, TransferProgressState, UiCommand, MAX_UI_SCALE,
     MIN_UI_SCALE,
 };
@@ -254,6 +254,7 @@ pub(super) struct ActiveToast {
 pub struct BmphoneApp {
     pub(super) controller: PhoneController,
     theme_detector: Arc<dyn ThemeDetector>,
+    pub(super) file_dialogs: Arc<dyn FileDialogBackend>,
     single_instance: SingleInstanceHandle,
     applied_theme: Option<ThemeMode>,
     pub(super) palette: GnomeYaruPalette,
@@ -299,6 +300,7 @@ impl BmphoneApp {
     pub fn new(
         controller: PhoneController,
         theme_detector: Arc<dyn ThemeDetector>,
+        file_dialogs: Arc<dyn FileDialogBackend>,
         single_instance: SingleInstanceHandle,
     ) -> Self {
         let initial_mode = theme_detector.current_theme();
@@ -315,6 +317,7 @@ impl BmphoneApp {
         Self {
             controller,
             theme_detector,
+            file_dialogs,
             single_instance,
             applied_theme: None,
             palette: GnomeYaruPalette::for_mode(initial_mode),

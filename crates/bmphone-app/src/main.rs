@@ -8,6 +8,7 @@ mod components;
 mod theme;
 mod ui;
 mod visualizer;
+mod window_platform;
 
 /// Compile-time developer diagnostics toggle controlled by `BMPHONE_BUILD_MODE=dev|prod` in root `.env`.
 pub const IS_DEV_MODE: bool = cfg!(bmphone_dev_mode);
@@ -21,10 +22,10 @@ use std::time::Duration;
 
 use bmphone_core::{
     acquire_or_forward_single_instance, load_linux_ui_fonts, AppLogBuffer, AppPaths,
-    AudioEngineSettings, AudioRuntime, ControllerDeps, LinuxNotificationBackend,
-    LinuxThemeDetector, LinuxTrayBackend, NoopNotificationBackend, NoopTrayBackend,
-    OsKeyringCredentialStore, PhoneController, SingleFocusAudioHub, SingleInstanceOutcome,
-    StorageManager, UiCommand,
+    AudioEngineSettings, AudioRuntime, ControllerDeps, LinuxFileDialogBackend,
+    LinuxNotificationBackend, LinuxThemeDetector, LinuxTrayBackend, NoopNotificationBackend,
+    NoopTrayBackend, OsKeyringCredentialStore, PhoneController, SingleFocusAudioHub,
+    SingleInstanceOutcome, StorageManager, UiCommand,
 };
 
 use crate::ui::BmphoneApp;
@@ -108,11 +109,13 @@ fn main() -> ExitCode {
     }
 
     let theme_detector = Arc::new(LinuxThemeDetector::new());
+    let file_dialogs = Arc::new(LinuxFileDialogBackend);
     let system_fonts = load_linux_ui_fonts();
     let window_icon = Arc::new(theme::build_window_icon());
     let shared_app = Arc::new(Mutex::new(BmphoneApp::new(
         controller,
         theme_detector,
+        file_dialogs,
         single_instance,
     )));
 
@@ -152,14 +155,9 @@ fn main() -> ExitCode {
                     viewport,
                     vsync: false,
                     run_and_return: true,
-                    event_loop_builder: Some(Box::new(|builder| {
-                        winit::platform::wayland::EventLoopBuilderExtWayland::with_any_thread(
-                            builder, true,
-                        );
-                        winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(
-                            builder, true,
-                        );
-                    })),
+                    event_loop_builder: Some(
+                        window_platform::configure_off_main_thread_event_loop(),
+                    ),
                     ..Default::default()
                 };
 

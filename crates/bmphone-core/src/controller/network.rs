@@ -16,7 +16,7 @@ use bmsip_engine::{EngineCommand, EngineConfig, SipEngine, TlsConfig};
 use crate::error::CoreError;
 use crate::state::AccountRegistrationStatus;
 
-use super::{PhoneController, RunningAccount};
+use super::{DnsResolveOutcome, PhoneController, RunningAccount};
 
 impl PhoneController {
     pub(super) fn start_account_engine(&mut self, profile: &AccountProfile) {
@@ -53,29 +53,68 @@ impl PhoneController {
             }
         };
 
-        let registrar_addr = match resolve_registrar_addr(
-            &profile.registrar_host,
-            profile.registrar_port,
-            self.bind_ip,
-        ) {
-            Ok(addr) => addr,
-            Err(err) => {
-                let reason = err.to_string();
-                self.logs.push(
-                    LogLevel::Error,
-                    "NET",
-                    format!("Account '{}' DNS error: {reason}", profile.label),
-                );
-                self.failed_accounts.insert(
-                    profile.id.clone(),
-                    AccountRegistrationStatus::Failed {
-                        status_code: None,
-                        reason,
-                    },
-                );
-                return;
-            }
-        };
+        let trimmed_host = profile.registrar_host.trim();
+        let literal_ip = trimmed_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed_host)
+            .parse::<IpAddr>()
+            .ok();
+
+        if let Some(ip) = literal_ip {
+            let registrar_addr = SocketAddr::new(ip, profile.registrar_port);
+            self.pending_dns.remove(&profile.id);
+            self.spawn_account_engine_with_addr(profile, password, registrar_addr);
+            return;
+        }
+
+        let generation = self.next_id_seq;
+        self.next_id_seq = self.next_id_seq.wrapping_add(1);
+        self.failed_accounts.remove(&profile.id);
+        self.pending_dns.insert(profile.id.clone(), generation);
+
+        let tx = self.dns_tx.clone();
+        let acc_id = profile.id.clone();
+        let prof_bg = profile.clone();
+        let host_bg = trimmed_host.to_string();
+        let port_bg = profile.registrar_port;
+        let bind_ip = self.bind_ip;
+        let spawned = std::thread::Builder::new()
+            .name("bmphone-dns".to_string())
+            .spawn(move || {
+                let result = resolve_registrar_addr(&host_bg, port_bg, bind_ip);
+                let _ = tx.send(DnsResolveOutcome {
+                    account_id: acc_id,
+                    generation,
+                    profile: prof_bg,
+                    password,
+                    result,
+                });
+            });
+        if let Err(err) = spawned {
+            self.pending_dns.remove(&profile.id);
+            let reason = format!("DNS worker spawn failed: {err}");
+            self.logs.push(
+                LogLevel::Error,
+                "NET",
+                format!("Account '{}' DNS error: {reason}", profile.label),
+            );
+            self.failed_accounts.insert(
+                profile.id.clone(),
+                AccountRegistrationStatus::Failed {
+                    status_code: None,
+                    reason,
+                },
+            );
+        }
+    }
+
+    pub(super) fn spawn_account_engine_with_addr(
+        &mut self,
+        profile: &AccountProfile,
+        password: String,
+        registrar_addr: SocketAddr,
+    ) {
 
         let effective_domain = profile.effective_domain().to_string();
         let registrar_uri = SipUri::new(effective_domain.clone()).with_port(profile.registrar_port);
@@ -168,6 +207,7 @@ impl PhoneController {
     }
 
     pub(super) fn stop_account_engine(&mut self, account_id: &AccountId) {
+        self.pending_dns.remove(account_id);
         if let Some(running) = self.engines.remove(account_id) {
             let _ = running.engine.send_command(EngineCommand::Unregister);
             let _ = running.engine.shutdown();

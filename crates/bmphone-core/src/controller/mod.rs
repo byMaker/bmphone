@@ -17,8 +17,8 @@ use bmphone_audio::{
     MicTestPhase, SingleFocusAudioHub,
 };
 use bmphone_platform::{
-    AppLogBuffer, CredentialStore, LogLevel, NotificationAction, NotificationBackend, TrayAction,
-    TrayBackend, TrayState,
+    AppLogBuffer, CredentialStore, FileDialogBackend, LogLevel, NotificationAction,
+    NotificationBackend, TrayAction, TrayBackend, TrayState,
 };
 use bmphone_storage::{
     sort_contacts, AccountId, AccountProfile, AppPreferences, CallDirectionRecord,
@@ -51,15 +51,17 @@ pub enum CustomRingtonePickerResult {
     Failed(String),
 }
 
-/// Spawns a non-blocking worker that opens the native file picker and decodes/resamples the chosen
-/// audio file (`MP3`, `WAV`, `OGG`, `Opus`, `FLAC`, `M4A`) off the UI thread.
+/// Spawns a non-blocking worker that opens the native file picker via [`FileDialogBackend`] and
+/// decodes/resamples the chosen audio file (`MP3`, `WAV`, `OGG`, `Opus`, `FLAC`, `M4A`) off the UI thread.
 pub fn spawn_custom_ringtone_picker_and_decode(
+    file_dialogs: &Arc<dyn FileDialogBackend>,
 ) -> std::sync::mpsc::Receiver<CustomRingtonePickerResult> {
+    let dialogs = Arc::clone(file_dialogs);
     let (tx, rx) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("bmphone-ringtone-loader".to_string())
         .spawn(move || {
-            let picker_rx = bmphone_platform::spawn_ringtone_file_picker();
+            let picker_rx = dialogs.pick_ringtone_file();
             let outcome = match picker_rx.recv() {
                 Ok(Some(path)) => {
                     let display_name = path
@@ -127,6 +129,14 @@ pub(super) struct TrackedCall {
     pub(super) last_transfer_status: Option<CallTransferProgress>,
 }
 
+pub(super) struct DnsResolveOutcome {
+    pub(super) account_id: AccountId,
+    pub(super) generation: u64,
+    pub(super) profile: AccountProfile,
+    pub(super) password: String,
+    pub(super) result: Result<SocketAddr, CoreError>,
+}
+
 /// Headless multi-account SIP softphone controller.
 pub struct PhoneController {
     pub(super) storage: StorageManager,
@@ -145,6 +155,9 @@ pub struct PhoneController {
     pub(super) dirty_prefs_since: Option<Instant>,
     pub(super) log_filter_level: LogLevel,
     pub(super) engines: HashMap<AccountId, RunningAccount>,
+    pub(super) pending_dns: HashMap<AccountId, u64>,
+    pub(super) dns_tx: std::sync::mpsc::Sender<DnsResolveOutcome>,
+    pub(super) dns_rx: std::sync::mpsc::Receiver<DnsResolveOutcome>,
     pub(super) failed_accounts: HashMap<AccountId, AccountRegistrationStatus>,
     pub(super) accounts_with_password: HashSet<AccountId>,
     pub(super) calls: Vec<TrackedCall>,
@@ -193,6 +206,7 @@ impl PhoneController {
             preferences.audio.ringtone_id = bmphone_audio::RINGTONE_PRESETS[0].id.to_string();
         }
 
+        let (dns_tx, dns_rx) = std::sync::mpsc::channel();
         let mut controller = Self {
             storage: deps.storage,
             credentials: deps.credentials,
@@ -210,6 +224,9 @@ impl PhoneController {
             dirty_prefs_since: None,
             log_filter_level: LogLevel::Info,
             engines: HashMap::new(),
+            pending_dns: HashMap::new(),
+            dns_tx,
+            dns_rx,
             failed_accounts: HashMap::new(),
             accounts_with_password: HashSet::new(),
             calls: Vec::new(),
@@ -330,6 +347,34 @@ impl PhoneController {
             }
         }
 
+        let mut dns_changed = false;
+        while let Ok(out) = self.dns_rx.try_recv() {
+            if self.pending_dns.get(&out.account_id) == Some(&out.generation) {
+                self.pending_dns.remove(&out.account_id);
+                dns_changed = true;
+                match out.result {
+                    Ok(addr) => {
+                        self.spawn_account_engine_with_addr(&out.profile, out.password, addr);
+                    }
+                    Err(err) => {
+                        let reason = err.to_string();
+                        self.logs.push(
+                            LogLevel::Error,
+                            "NET",
+                            format!("Account '{}' DNS error: {reason}", out.profile.label),
+                        );
+                        self.failed_accounts.insert(
+                            out.account_id,
+                            AccountRegistrationStatus::Failed {
+                                status_code: None,
+                                reason,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
         let mut batch: Vec<(AccountId, EngineEvent)> = Vec::new();
         for (acc_id, running) in &self.engines {
             while let Some(ev) = running.engine.try_recv_event() {
@@ -342,7 +387,7 @@ impl PhoneController {
             self.process_engine_event(&acc_id, event);
         }
 
-        if had_events {
+        if had_events || dns_changed {
             self.sync_tray_state();
         }
         if self
@@ -384,6 +429,8 @@ impl PhoneController {
                 (AccountRegistrationStatus::Disabled, None)
             } else if let Some(running) = self.engines.get(&profile.id) {
                 (running.status.clone(), Some(running.local_sip_addr))
+            } else if self.pending_dns.contains_key(&profile.id) {
+                (AccountRegistrationStatus::Registering, None)
             } else if let Some(failed) = self.failed_accounts.get(&profile.id) {
                 (failed.clone(), None)
             } else {
@@ -698,6 +745,63 @@ mod tests {
 
         drop(ctrl);
         assert!((storage.load_preferences().expect("load").audio.mic_gain_db - 9.5).abs() < 1e-4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fqdn_account_resolves_dns_asynchronously_without_blocking_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "bmphone-stage4-dns-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let storage = StorageManager::new(dir.join("cfg"), dir.join("data"));
+        let deps = ControllerDeps {
+            storage,
+            credentials: Arc::new(bmphone_platform::InMemoryCredentialStore::default()),
+            logs: Arc::new(AppLogBuffer::default()),
+            audio_hub: Arc::new(SingleFocusAudioHub::new()),
+            audio_runtime: None,
+            tray: Arc::new(bmphone_platform::NoopTrayBackend),
+            notifications: Arc::new(bmphone_platform::NoopNotificationBackend),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let mut ctrl = PhoneController::boot(deps).expect("boot");
+        let acc_id = AccountId::new("fqdn-localhost").expect("id");
+        let profile = AccountProfile {
+            id: acc_id.clone(),
+            label: "Localhost FQDN".to_string(),
+            display_name: None,
+            username: "1001".to_string(),
+            domain: "localhost".to_string(),
+            registrar_host: "localhost".to_string(),
+            registrar_port: 55060,
+            transport: SipTransportKind::Udp,
+            srtp_policy: SrtpPolicy::Disabled,
+            allow_lab_cleartext_sdes: false,
+            tls_accept_invalid_certs: false,
+            tls_server_name: None,
+            tls_ca_cert_pem: None,
+            expires_secs: 0,
+            dtmf_mode: bmphone_storage::DtmfMode::Rfc4733,
+            preferred_codecs: bmphone_storage::CodecChoice::default_priority(),
+            enabled: true,
+            do_not_disturb: false,
+        };
+        ctrl.handle_command(UiCommand::UpsertAccount {
+            profile,
+            password: None,
+        })
+        .expect("upsert fqdn account");
+
+        // Immediately reports Registering while background DNS worker resolves `localhost`,
+        // then transitions to Registered with a bound local SIP socket once `tick()` drains DNS.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ctrl.account_local_sip_addr(&acc_id).is_none() && Instant::now() < deadline {
+            ctrl.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ctrl.account_local_sip_addr(&acc_id).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

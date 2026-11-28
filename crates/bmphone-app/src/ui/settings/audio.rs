@@ -491,7 +491,7 @@ impl BmphoneApp {
 
                     if browse_clicked {
                         self.pending_ringtone_picker =
-                            Some(spawn_custom_ringtone_picker_and_decode());
+                            Some(spawn_custom_ringtone_picker_and_decode(&self.file_dialogs));
                     } else if remove_custom_clicked {
                         self.dispatch(UiCommand::ClearCustomRingtone);
                     } else if preview_clicked {

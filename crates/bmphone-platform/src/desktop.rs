@@ -118,3 +118,22 @@ impl NotificationBackend for NoopNotificationBackend {
         None
     }
 }
+
+/// Narrow abstraction over native file chooser dialogs (e.g. XDG Desktop Portal `FileChooser` on Linux).
+pub trait FileDialogBackend: Send + Sync {
+    /// Opens a non-blocking audio file chooser (`MP3`, `WAV`, `OGG`, `Opus`, `FLAC`, `M4A`)
+    /// and sends the chosen path (or `None` if cancelled) over the returned channel.
+    fn pick_ringtone_file(&self) -> std::sync::mpsc::Receiver<Option<std::path::PathBuf>>;
+}
+
+/// Headless no-op file dialog backend (`pick_ringtone_file` immediately yields `None`).
+#[derive(Debug, Default)]
+pub struct NoopFileDialogBackend;
+
+impl FileDialogBackend for NoopFileDialogBackend {
+    fn pick_ringtone_file(&self) -> std::sync::mpsc::Receiver<Option<std::path::PathBuf>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(None);
+        rx
+    }
+}

@@ -5,6 +5,11 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.6] - 2026-11-28
+
+### Changed
+- `bmphone-platform`, `bmphone-core`, & `bmphone-app`: introduced the `FileDialogBackend` platform trait (`LinuxFileDialogBackend` + `NoopFileDialogBackend`), split `linux_dbus.rs` into `linux_dbus/{single_instance,theme,notifications,file_picker}`, isolated Wayland/X11 event-loop extensions into `window_platform.rs`, and moved FQDN SIP registrar DNS resolution off the UI thread while keeping literal IP binds synchronous.
+
 ## [0.7.5] - 2026-11-28
 
 ### Changed
