@@ -5,6 +5,17 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-11-28
+
+### Added
+- `bmphone-audio::voice_dsp`, `bmphone-storage`, `bmphone-core`, & `bmphone-app`: added `48 kHz` 4-level (`Off | Low | Med | High`, `VoiceDspLevel`) voice conditioning (`TxVoiceProcessor` post-AEC `WebRTC AGC2` + RNN-VAD + hard limiter + conditional `80 Hz` HPF + spectral Noise Suppression `~6/12/21 dB`, with a dB-domain residual-echo guard preventing echo amplification during far-end speech, and `RxVoiceNormalizer` pre-AEC speaker `WebRTC AGC2` + limiter with `-78 dBFS` DTX floor priming), exposed via `Settings -> Audio`, contextual `(?)` help popovers, and a dedicated in-call `[🎚 Voice]` live mixer popover.
+- `bmphone-audio::aec_dump`: expanded diagnostic call dumps to 5 synchronized `48 kHz` WAV channels (`00_rx_raw.wav` pre-Speaker-AGC through `04_tx_final.wav`) with 20-column per-tick telemetry (`aec_backend_code`, `mic_gain_db_x10`, `spk_gain_db_x10`) and a human-readable DSP switch `"timeline"` log in `meta.json` (retaining backwards-compatible replay of legacy 4-WAV dumps).
+- `bmphone-storage`, `bmphone-core`, & `bmphone-app`: added a dedicated `Settings -> Audio` sub-tab (`Accounts | Audio | General | Logs | About`), persisted the last opened directory group (`AppPreferences::last_contact_group`, `UiCommand::SetLastContactGroup`), upgraded group switching to a reusable `scrollable_segmented_tabs` bar with left/right arrows & mouse-wheel/drag scrolling, always displayed effective `SIP Line` bindings in Contacts (accented when custom, subtle muted when default), displayed a blue registered-DND status dot in HeaderBar, visualized saved OS Keyring password status (`AccountRuntimeSummary::has_password`, `labeled_password_row`), preserved custom port/SRTP/TLS settings per transport (`UDP / TCP / TLS`), and added custom multi-format ringtone import (`MP3`, `WAV`, `OGG`, `Opus`, `FLAC`, `M4A` via `symphonia` + `opus-pure` & XDG Portal file chooser).
+
+### Changed
+- `Cargo.toml`: upgraded `bmsip` (`bmsip-core`, `bmsip-media`, `bmsip-engine`) to `v0.16.4` (`bbffa05`), adding automatic `25 s` RFC 5626 §4.4.1 `4`-byte CRLF UDP NAT keep-alives across registered accounts to prevent `60..120 s` Linux conntrack / Wi-Fi router NAT pinhole expiration on inbound calls.
+- `bmphone-audio::tones` & `bmphone-app::ui`: extended both embedded/custom and procedural ringtone previews up to `20 s` (`RINGTONE_PREVIEW_MAX_SAMPLES_48K`) with `350 ms` raised-cosine fade-out, standardized segmented switcher heights across `History` and `Logs` (`34 px` compact inline track), anchored `Logs` bottom controls cleanly above the bottom nav bar, reordered `Settings -> General` (`Desktop Behavior & Scale` first, followed by `Voice Visualizer` enabled by default, then `Contacts Directory`), unified the in-call audio controls into `[AEC ▾]` & `[🎚 AGC · DNR · ALC ▾]` dropdowns, and doubled post-call summary display durations.
+
 ## [0.6.8] - 2026-11-26
 
 ### Fixed

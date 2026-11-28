@@ -6,7 +6,7 @@
 
 - **Configuration (`~/.config/bmphone/`):**
   - `accounts.json` — Secret-free multi-account SIP profiles (`AccountProfile`, capped at `MAX_SIP_ACCOUNTS = 10`) including optional `domain` (falling back automatically to `registrar_host` via `effective_domain()`), per-account `preferred_codecs` order (`Opus`, `G.722`, `PCMU`, `PCMA`), `dtmf_mode` (`rfc4733`, `sip_info`, `dual`), TLS options (`tls_server_name`, `tls_accept_invalid_certs`), and SRTP policy.
-  - `preferences.json` — Default outbound line, close-to-background policy, DND flag, persisted `ui_scale` (`0.90..=1.80` in `10%` steps), global `contact_sort_order` (`by_name` | `by_extension`), audio/ringtone devices, `mic_gain_db` / `speaker_gain_db`, echo cancellation toggle (`aec3_enabled`) + selected engine (`aec_backend`: `built_in` | `sonora` | `webrtc_aec3`), and `Voice Visualizer` (`Spectrum Bars` `enabled` toggle).
+  - `preferences.json` — Default outbound line, close-to-background policy, DND flag, persisted `ui_scale` (`0.90..=1.80` in `10%` steps), global `contact_sort_order` (`by_name` | `by_extension`), `last_contact_group` (persisted active directory tab), audio/ringtone devices, `mic_gain_db` / `speaker_gain_db`, echo cancellation toggle (`aec3_enabled`) + selected engine (`aec_backend`: `built_in` | `sonora` | `webrtc_aec3`), 4-level Voice DSP settings (`mic_agc`, `mic_noise_suppression`, `speaker_agc`: `off | low | medium | high`), and `Voice Visualizer` (`Spectrum Bars` `enabled` toggle, defaulting to `true`).
 - **Application Data (`~/.local/share/bmphone/`):**
   - `contacts.json` — Directory entries (`ContactEntry`) with optional contact `group` (`<= 50` chars) and optional per-contact preferred outbound account.
   - `recents.json` — Bounded FIFO `History` call log (`MAX_RECENTS_ENTRIES = 10_000`, compact atomic JSON) storing caller identity, SIP line (`account_id` + `account_label`), direction, outcome/duration, human-readable SIP termination reason (`end_reason`), codec/SRTP metadata, and epoch millisecond timestamp rendered in local system timezone (`/etc/localtime` RFC 8536 TZif).
@@ -20,7 +20,7 @@ Every file update uses `write_atomic_bytes` (temporary sibling file + `sync_all`
 
 SIP passwords and private keys are **never** written to `accounts.json`, CLI arguments, or log files:
 
-- Production Linux runs store credentials in the desktop OS Keyring (`Secret Service` / GNOME Keyring / KWallet) via `OsKeyringCredentialStore` under service `com.bymaker.bmphone` and key `account:<account_id>:sip_password`.
+- Production Linux runs store credentials in the desktop OS Keyring (`Secret Service` / GNOME Keyring / KWallet) via `OsKeyringCredentialStore` under service `com.bymaker.bmphone` and key `account:<account_id>:sip_password`. `PhoneController` caches non-empty password presence once at startup and on account updates (`AccountRuntimeSummary::has_password`) so `Settings -> Accounts` displays Keyring password status without per-frame D-Bus queries.
 - Headless tests inside the `dev` container inject `InMemoryCredentialStore`.
 - Secrets in memory are wrapped in `RedactedSecret`, whose `fmt::Debug` implementation unconditionally prints `RedactedSecret("[REDACTED]")`.
 
@@ -32,18 +32,18 @@ SIP passwords and private keys are **never** written to `accounts.json`, CLI arg
 
 - `SrtpPolicy::SdesRequired` **requires** `SipTransportKind::Tls` (`sips:` / port `5061` by default) so SDES `a=crypto:` master keys are never transmitted in cleartext over untrusted networks.
 - `allow_lab_cleartext_sdes` defaults to `false` and exists strictly for isolated container/lab interoperability tests.
-- When `Transport == TLS`, `Settings -> Accounts` allows configuring an optional TLS SNI hostname (`tls_server_name`) and self-signed lab certificate acceptance (`tls_accept_invalid_certs`).
+- When `Transport == TLS`, `Settings -> Accounts` allows configuring an optional TLS SNI hostname (`tls_server_name`) and self-signed lab certificate acceptance (`tls_accept_invalid_certs`), while preserving custom ports and SRTP options per transport (`UDP / TCP / TLS`) when toggling protocols in the editor.
 - During active and incoming calls, `bmphone-app` displays live signaling (`TLS` vs unencrypted `UDP`/`TCP`) and media (`SRTP` vs unencrypted `RTP`) security badges alongside an explicit warning banner whenever an account configured for `SRTP` (`Opt`) is downgraded by the remote peer to plain `RTP` or exchanges SDES keys over cleartext SIP.
 
 ---
 
-## 4. Network Recovery (`NetworkChanged`)
+## 4. Network Recovery & UDP NAT Keep-Alive (`NetworkChanged`, RFC 5626)
 
-`PhoneController` probes the active outbound UDP route address every `5 s` (`tick`) for non-loopback bindings. When a VPN tunnel connects/disconnects or the workstation switches between Wi-Fi and Ethernet, `PhoneController` automatically logs `[NET]` and triggers `EngineCommand::NetworkChanged` + re-`REGISTER` across all enabled engines. Users can also invoke manual recovery anytime from the HeaderBar dropdown via **`Reconnect`**.
+`bmsip-engine` automatically transmits lightweight `25 s` RFC 5626 §4.4.1 `4`-byte CRLF (`\r\n\r\n`) NAT keep-alives over registered UDP sockets to prevent Linux conntrack or consumer router pinhole expiration before `REGISTER` expiry. Alongside this, `PhoneController` probes the active outbound UDP route address every `5 s` (`tick`) for non-loopback bindings: when a VPN tunnel connects/disconnects or the workstation switches between Wi-Fi and Ethernet, `PhoneController` logs `[NET]` and triggers `EngineCommand::NetworkChanged` + re-`REGISTER` across all enabled engines. Users can also invoke manual recovery anytime from the HeaderBar dropdown via **`Reconnect`**.
 
 ---
 
 ## 5. Redacted Application Logs & Black-Box Call Traces
 
 - **`AppLogBuffer` (`Settings -> Logs`):** Bounded in-memory ring buffer (`1000` entries) that automatically scrubs registered account passwords, SIP `Authorization:` / `Proxy-Authorization:` headers, and `inline:` SDES key material prior to storage and clipboard export.
-- **Black-Box JSON Traces & 4-WAV Acoustic Dumps:** When a call terminates (or on explicit `ExportCallBlackBox` / **`Export Call Black-Box JSON`** button in `Settings -> Logs`), `bmphone-core` captures the structured `bmsip` Flight Recorder JSON containing SIP state transitions, timer firings, and RTP/RTCP counters without exposing credential material. For acoustic/DSP troubleshooting, `Settings -> Logs -> AEC Call Dump` (or `--aec-dump` / in-call `[● Dump]`) writes synchronized `48 kHz` 4-channel WAV + `meta.json` stacks into `artifacts/aec-dump/` (or `$BMPHONE_AEC_DUMP_DIR`).
+- **Black-Box JSON Traces & 5-WAV Acoustic Dumps:** When a call terminates (or on explicit `ExportCallBlackBox` / **`Export Call Black-Box JSON`** button in `Settings -> Logs`), `bmphone-core` captures the structured `bmsip` Flight Recorder JSON containing SIP state transitions, timer firings, and RTP/RTCP counters without exposing credential material. For acoustic/DSP troubleshooting, `Settings -> Logs -> AEC Call Dump` (or `--aec-dump` / in-call `[● Dump]`) writes synchronized `48 kHz` 5-channel WAV (`00_rx_raw`..`04_tx_final`) + `meta.json` (`"timeline"` + per-tick telemetry) stacks into `artifacts/aec-dump/` (or `$BMPHONE_AEC_DUMP_DIR`).

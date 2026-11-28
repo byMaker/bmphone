@@ -22,6 +22,7 @@ pub use icons::{
 };
 pub use inputs::{
     bottom_nav_bar, compact_input_with, inline_pill_selector, labeled_control_row,
-    labeled_input_row, segmented_tabs, styled_input_clearable, styled_input_clearable_max,
-    COMPACT_INPUT_HEIGHT,
+    labeled_input_row, labeled_password_row, paint_segmented_track, scrollable_segmented_tabs,
+    segmented_tabs, segmented_tabs_compact, styled_input_clearable, styled_input_clearable_max,
+    COMPACT_INPUT_HEIGHT, COMPACT_SEGMENTED_HEIGHT,
 };

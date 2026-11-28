@@ -9,7 +9,7 @@ use bmphone_audio::{AecDumpStatus, AudioDeviceList, MicTestPhase, VoiceVisSnapsh
 use bmphone_platform::{LogEntry, LogLevel, RedactedSecret};
 use bmphone_storage::{
     AccountId, AccountProfile, AppPreferences, CallDirectionRecord, CallHistoryEntry, ContactEntry,
-    ContactId, EchoCancellerBackend, SipTransportKind, SrtpPolicy, VisualizerStyle,
+    ContactId, EchoCancellerBackend, SipTransportKind, SrtpPolicy, VisualizerStyle, VoiceDspLevel,
 };
 
 /// Live SIP registration state of a configured [`AccountProfile`].
@@ -54,6 +54,7 @@ pub struct AccountRuntimeSummary {
     pub status: AccountRegistrationStatus,
     pub local_sip_addr: Option<SocketAddr>,
     pub is_default_outbound: bool,
+    pub has_password: bool,
 }
 
 /// Lifecycle phase of an active or ringing call line.
@@ -267,11 +268,23 @@ pub enum UiCommand {
     SetUiScale {
         scale: f32,
     },
+    SetLastContactGroup {
+        group: Option<String>,
+    },
     SetAecEnabled {
         enabled: bool,
     },
     SetAecBackend {
         backend: EchoCancellerBackend,
+    },
+    SetMicAgc {
+        level: VoiceDspLevel,
+    },
+    SetMicNoiseSuppression {
+        level: VoiceDspLevel,
+    },
+    SetSpeakerAgc {
+        level: VoiceDspLevel,
     },
     SetDoNotDisturb {
         enabled: bool,
@@ -293,6 +306,10 @@ pub enum UiCommand {
     PreviewRingtone {
         ringtone_id: String,
     },
+    SetCustomRingtone {
+        source_path: std::path::PathBuf,
+    },
+    ClearCustomRingtone,
     StopAudioPreview,
     SetAudioMonitorActive {
         active: bool,

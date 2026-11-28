@@ -12,3 +12,4 @@ cpal.workspace = true
 opus-pure.workspace = true
 rtrb.workspace = true
 sonora.workspace = true
+symphonia.workspace = true

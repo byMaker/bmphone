@@ -12,27 +12,29 @@ pub mod uri_util;
 pub use bmphone_audio::{
     dtmf_frequencies_hz, find_ringtone_preset, is_system_default_alias, AecDumpStatus,
     AecEngineKind, AlertToneMode, AudioDeviceItem, AudioDeviceList, AudioEngineSettings,
-    AudioRuntime, MicTestPhase, MultiBackendAec, RingtonePreset, SingleFocusAudioHub,
-    VoiceVisSnapshot, MAX_AEC_DUMP_SECONDS, RINGTONE_PRESETS, VIS_SPECTRUM_BANDS,
+    AudioRuntime, DspLevel, MicTestPhase, MultiBackendAec, RingtonePreset, SingleFocusAudioHub,
+    VoiceVisSnapshot, CUSTOM_RINGTONE_ID, MAX_AEC_DUMP_SECONDS, RINGTONE_PRESETS,
+    SUPPORTED_RINGTONE_EXTENSIONS, VIS_SPECTRUM_BANDS,
 };
 pub use bmphone_platform::{
     acquire_or_forward_single_instance, format_call_timestamp_compact, format_call_timestamp_full,
-    has_status_notifier_watcher, load_linux_ui_fonts, AppLogBuffer, AppPaths, CredentialError,
-    CredentialStore, InMemoryCredentialStore, IncomingCallNotification, InstanceWakeEvent,
-    LinuxNotificationBackend, LinuxThemeDetector, LinuxTrayBackend, LocalDateTime, LogEntry,
-    LogLevel, NoopNotificationBackend, NoopTrayBackend, NotificationAction, NotificationBackend,
-    OsKeyringCredentialStore, RedactedSecret, SingleInstanceHandle, SingleInstanceOutcome,
-    StaticThemeDetector, SystemUiFonts, ThemeDetector, ThemeMode, TrayAction, TrayBackend,
-    TrayState,
+    has_status_notifier_watcher, load_linux_ui_fonts, spawn_ringtone_file_picker, AppLogBuffer,
+    AppPaths, CredentialError, CredentialStore, InMemoryCredentialStore, IncomingCallNotification,
+    InstanceWakeEvent, LinuxNotificationBackend, LinuxThemeDetector, LinuxTrayBackend,
+    LocalDateTime, LogEntry, LogLevel, NoopNotificationBackend, NoopTrayBackend,
+    NotificationAction, NotificationBackend, OsKeyringCredentialStore, RedactedSecret,
+    SingleInstanceHandle, SingleInstanceOutcome, StaticThemeDetector, SystemUiFonts, ThemeDetector,
+    ThemeMode, TrayAction, TrayBackend, TrayState,
 };
 pub use bmphone_storage::{
     clamp_chars_in_place, sort_contacts, truncate_with_dots, AccountId, AccountProfile,
     AppPreferences, AudioPreferences, CallDirectionRecord, CallHistoryEntry, CallOutcomeRecord,
     CodecChoice, ContactEntry, ContactId, ContactSortOrder, DtmfMode, EchoCancellerBackend,
     RecentsFilter, SipTransportKind, SrtpPolicy, StorageError, StorageManager, VisualizerConfig,
-    VisualizerStyle, MAX_ACCOUNT_LABEL_CHARS, MAX_CONTACT_GROUP_CHARS, MAX_DISPLAY_NAME_CHARS,
-    MAX_HOST_DOMAIN_CHARS, MAX_RECENTS_ENTRIES, MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS,
-    MAX_SIP_TARGET_CHARS, MAX_SIP_USERNAME_CHARS, MAX_UI_SCALE, MIN_UI_SCALE, UI_SCALE_STEPS_PCT,
+    VisualizerStyle, VoiceDspLevel, MAX_ACCOUNT_LABEL_CHARS, MAX_CONTACT_GROUP_CHARS,
+    MAX_DISPLAY_NAME_CHARS, MAX_HOST_DOMAIN_CHARS, MAX_RECENTS_ENTRIES, MAX_SIP_ACCOUNTS,
+    MAX_SIP_PASSWORD_CHARS, MAX_SIP_TARGET_CHARS, MAX_SIP_USERNAME_CHARS, MAX_UI_SCALE,
+    MIN_UI_SCALE, UI_SCALE_STEPS_PCT,
 };
 pub use controller::{ControllerDeps, PhoneController};
 pub use error::CoreError;

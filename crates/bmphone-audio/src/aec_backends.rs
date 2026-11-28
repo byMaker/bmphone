@@ -4,7 +4,7 @@
 
 use ::aec3::nodes::audio::AudioFormat as CrateAudioFormat;
 use ::aec3::pipelines::linear::{self as crate_linear, LinearPipeline};
-use sonora::config::{EchoCanceller, HighPassFilter};
+use sonora::config::{EchoCanceller, HighPassFilter, MaxProcessingRate, Pipeline};
 use sonora::{AudioProcessing, Config as SonoraConfig, StreamConfig};
 
 use crate::{Aec3Metrics, Aec3Pipeline, AEC3_SUBBLOCK_SAMPLES_10MS, CANONICAL_SAMPLE_RATE_HZ};
@@ -31,6 +31,15 @@ impl AecEngineKind {
             Self::BuiltIn => "built_in",
             Self::Sonora => "sonora",
             Self::WebrtcAec3 => "webrtc_aec3",
+        }
+    }
+
+    #[inline]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::BuiltIn => 0,
+            Self::Sonora => 1,
+            Self::WebrtcAec3 => 2,
         }
     }
 
@@ -65,6 +74,12 @@ impl SonoraAecRunner {
     fn new() -> Self {
         let stream_cfg = StreamConfig::new(CANONICAL_SAMPLE_RATE_HZ, 1);
         let cfg = SonoraConfig {
+            pipeline: Pipeline {
+                maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz,
+                multi_channel_render: false,
+                multi_channel_capture: false,
+                ..Pipeline::default()
+            },
             echo_canceller: Some(EchoCanceller::default()),
             high_pass_filter: Some(HighPassFilter::default()),
             ..SonoraConfig::default()

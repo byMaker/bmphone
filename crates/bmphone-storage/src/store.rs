@@ -69,6 +69,52 @@ impl StorageManager {
         self.data_dir.join("diagnostics")
     }
 
+    pub fn ringtones_dir(&self) -> PathBuf {
+        self.data_dir.join("ringtones")
+    }
+
+    /// Removes any previously imported `custom.*` ringtone files inside [`Self::ringtones_dir`].
+    pub fn clear_custom_ringtone(&self) -> Result<(), StorageError> {
+        let dir = self.ringtones_dir();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem == "custom")
+                {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically installs a validated custom ringtone copy (`data_dir/ringtones/custom.<ext>`).
+    pub fn install_custom_ringtone_bytes(
+        &self,
+        ext: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf, StorageError> {
+        let clean_ext: String = ext
+            .trim()
+            .trim_start_matches('.')
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(8)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let safe_ext = if clean_ext.is_empty() {
+            "bin".to_string()
+        } else {
+            clean_ext
+        };
+        self.clear_custom_ringtone()?;
+        let dest = self.ringtones_dir().join(format!("custom.{safe_ext}"));
+        write_atomic_bytes(&dest, bytes)?;
+        Ok(dest)
+    }
+
     pub fn load_accounts(&self) -> Result<Vec<AccountProfile>, StorageError> {
         let mut accounts: Vec<AccountProfile> = read_json_or_default(&self.accounts_path())?;
         if accounts.len() > MAX_SIP_ACCOUNTS {

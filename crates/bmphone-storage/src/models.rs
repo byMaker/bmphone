@@ -634,11 +634,16 @@ impl VisualizerStyle {
 /// Configuration for the In-Call bidirectional dot-array visualizer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VisualizerConfig {
+    #[serde(default = "default_vis_enabled")]
     pub enabled: bool,
     pub style: VisualizerStyle,
     /// Legacy sensitivity multiplier retained for `preferences.json` compatibility.
     #[serde(default = "default_vis_sensitivity")]
     pub sensitivity: f32,
+}
+
+fn default_vis_enabled() -> bool {
+    true
 }
 
 fn default_vis_sensitivity() -> f32 {
@@ -688,18 +693,82 @@ impl EchoCancellerBackend {
     }
 }
 
-/// Persisted audio device, echo cancellation, ringtone, and visualizer settings.
+/// Four-state intensity selector (`Off | Low | Medium | High`) for voice leveling and noise suppression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceDspLevel {
+    #[default]
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl VoiceDspLevel {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
+
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::Medium => "Med",
+            Self::High => "High",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for VoiceDspLevel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawLevel {
+            Bool(bool),
+            Str(String),
+        }
+        match RawLevel::deserialize(deserializer)? {
+            RawLevel::Bool(false) => Ok(Self::Off),
+            RawLevel::Bool(true) => Ok(Self::Medium),
+            RawLevel::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "off" | "none" | "false" | "0" => Ok(Self::Off),
+                "low" | "soft" | "1" => Ok(Self::Low),
+                "medium" | "med" | "moderate" | "true" | "2" => Ok(Self::Medium),
+                "high" | "strong" | "boost" | "3" => Ok(Self::High),
+                _ => Ok(Self::Off),
+            },
+        }
+    }
+}
+
+/// Persisted audio device, echo cancellation, voice leveling/noise suppression, ringtone, and visualizer settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioPreferences {
     pub input_device: Option<String>,
     pub output_device: Option<String>,
     pub ringtone_id: String,
+    #[serde(default)]
+    pub custom_ringtone_path: Option<String>,
+    #[serde(default)]
+    pub custom_ringtone_name: Option<String>,
     pub aec3_enabled: bool,
     #[serde(default)]
     pub aec_backend: EchoCancellerBackend,
     pub mic_gain_db: f32,
     #[serde(default)]
     pub speaker_gain_db: f32,
+    #[serde(default, alias = "mic_agc_enabled")]
+    pub mic_agc: VoiceDspLevel,
+    #[serde(default)]
+    pub mic_noise_suppression: VoiceDspLevel,
+    #[serde(default, alias = "speaker_agc_enabled")]
+    pub speaker_agc: VoiceDspLevel,
     pub visualizer: VisualizerConfig,
 }
 
@@ -709,10 +778,15 @@ impl Default for AudioPreferences {
             input_device: None,
             output_device: None,
             ringtone_id: "yaru_soft_pulse".to_string(),
+            custom_ringtone_path: None,
+            custom_ringtone_name: None,
             aec3_enabled: false,
             aec_backend: EchoCancellerBackend::BuiltIn,
             mic_gain_db: 6.0,
             speaker_gain_db: 0.0,
+            mic_agc: VoiceDspLevel::Off,
+            mic_noise_suppression: VoiceDspLevel::Off,
+            speaker_agc: VoiceDspLevel::Off,
             visualizer: VisualizerConfig::default(),
         }
     }
@@ -737,6 +811,8 @@ pub struct AppPreferences {
     pub ui_scale: f32,
     #[serde(default)]
     pub contact_sort_order: ContactSortOrder,
+    #[serde(default)]
+    pub last_contact_group: Option<String>,
     pub audio: AudioPreferences,
 }
 
@@ -748,7 +824,26 @@ impl Default for AppPreferences {
             do_not_disturb: false,
             ui_scale: 1.0,
             contact_sort_order: ContactSortOrder::ByName,
+            last_contact_group: None,
             audio: AudioPreferences::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferences_preserve_last_contact_group_and_default_visualizer_enabled() {
+        let mut prefs = AppPreferences::default();
+        assert!(prefs.audio.visualizer.enabled);
+        assert_eq!(prefs.last_contact_group, None);
+
+        prefs.last_contact_group = Some("Engineering".to_string());
+        let json = serde_json::to_string(&prefs).expect("serialize prefs");
+        let parsed: AppPreferences = serde_json::from_str(&json).expect("deserialize prefs");
+        assert_eq!(parsed.last_contact_group.as_deref(), Some("Engineering"));
+        assert!(parsed.audio.visualizer.enabled);
     }
 }

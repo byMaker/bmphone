@@ -9,14 +9,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.8"
+version = "0.7.1"
 edition = "2021"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
-bmsip-core = { git = "https://github.com/byMaker/bmsip.git", rev = "31106ca552583a2fed741f4ec10372930916d414" }
-bmsip-media = { git = "https://github.com/byMaker/bmsip.git", rev = "31106ca552583a2fed741f4ec10372930916d414" }
-bmsip-engine = { git = "https://github.com/byMaker/bmsip.git", rev = "31106ca552583a2fed741f4ec10372930916d414" }
+bmsip-core = { git = "https://github.com/byMaker/bmsip.git", rev = "bbffa05beb9acdc784eae256a22667d9842a8c7b" }
+bmsip-media = { git = "https://github.com/byMaker/bmsip.git", rev = "bbffa05beb9acdc784eae256a22667d9842a8c7b" }
+bmsip-engine = { git = "https://github.com/byMaker/bmsip.git", rev = "bbffa05beb9acdc784eae256a22667d9842a8c7b" }
 
 bmphone-storage = { path = "crates/bmphone-storage" }
 bmphone-platform = { path = "crates/bmphone-platform" }
@@ -32,6 +32,7 @@ ksni = { version = "0.2", default-features = false }
 rtrb = "0.3"
 cpal = { version = "0.18", features = ["pulseaudio"] }
 opus-pure = "0.2"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "pcm", "flac", "ogg", "vorbis", "isomp4", "aac"] }
 sonora = { version = "0.3", default-features = false }
 aec3 = { version = "0.4", default-features = false }
 ab_glyph = "0.2"

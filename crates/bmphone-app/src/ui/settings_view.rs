@@ -1,30 +1,33 @@
-//! MODULE_CONTRACT: Settings views (`Accounts`, `General`, `Logs`, `About`) and SIP account profile editor (`render_account_editor_fields`).
+//! MODULE_CONTRACT: Settings views (`Accounts`, `Audio`, `General`, `Logs`, `About`) and SIP account profile editor (`render_account_editor_fields`).
 //! INVARIANTS: `#![forbid(unsafe_code)]`; uses standardized `section_header`, `list_row`, `card_frame`, `outline_button_sized`, and `outline_icon_button` components; enforces `MAX_SIP_ACCOUNTS = 10` and per-field character limits; zero background visualizer rendering in Settings.
 //! SAFETY_AND_RT: Pure immediate-mode UI rendering; dispatches typed `UiCommand` intents.
 
 use bmphone_core::{
-    find_ringtone_preset, is_system_default_alias, truncate_with_dots, AccountId, AccountProfile,
-    AppStateSnapshot, AudioDeviceItem, CodecChoice, ContactSortOrder, DtmfMode, LogLevel,
-    MicTestPhase, RedactedSecret, SipTransportKind, SrtpPolicy, UiCommand, MAX_ACCOUNT_LABEL_CHARS,
-    MAX_DISPLAY_NAME_CHARS, MAX_HOST_DOMAIN_CHARS, MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS,
-    MAX_SIP_USERNAME_CHARS, MAX_UI_SCALE, MIN_UI_SCALE, RINGTONE_PRESETS, UI_SCALE_STEPS_PCT,
+    find_ringtone_preset, is_system_default_alias, spawn_ringtone_file_picker, truncate_with_dots,
+    AccountId, AccountProfile, AppStateSnapshot, AudioDeviceItem, CodecChoice, ContactSortOrder,
+    DtmfMode, LogLevel, MicTestPhase, RedactedSecret, SipTransportKind, SrtpPolicy, UiCommand,
+    CUSTOM_RINGTONE_ID, MAX_ACCOUNT_LABEL_CHARS, MAX_DISPLAY_NAME_CHARS, MAX_HOST_DOMAIN_CHARS,
+    MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS, MAX_SIP_USERNAME_CHARS, MAX_UI_SCALE, MIN_UI_SCALE,
+    RINGTONE_PRESETS, UI_SCALE_STEPS_PCT,
 };
 use egui::{
-    Align, Align2, Context, CornerRadius, FontId, Frame, Layout, Margin, OpenUrl, Pos2, RichText,
-    ScrollArea, Sense, Stroke, Ui, Vec2,
+    Align, Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Margin,
+    OpenUrl, Order, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, Ui, Vec2,
 };
 use egui_phosphor::regular as ph;
 
 use crate::components::{
     animated_collapsible, card_frame, compact_input_with, icon_badge, inline_pill_selector,
-    labeled_control_row, labeled_input_row, lerp_color, list_row_3line, outline_button_sized,
-    outline_icon_button, outline_icon_button_enabled, outline_pill_button, outline_pill_sized,
-    section_header, segmented_tabs, solid_button, solid_button_sized_enabled, tint_surface,
-    ToastKind, COMPACT_INPUT_HEIGHT,
+    labeled_control_row, labeled_input_row, labeled_password_row, lerp_color, list_row_3line,
+    outline_button_sized, outline_icon_button, outline_icon_button_enabled, outline_pill_button,
+    outline_pill_sized, paint_segmented_track, section_header, segmented_tabs,
+    segmented_tabs_compact, solid_button, solid_button_sized_enabled, tint_surface, ToastKind,
+    COMPACT_INPUT_HEIGHT, COMPACT_SEGMENTED_HEIGHT,
 };
 use crate::theme::{ControlSize, TOKENS};
 use crate::ui::{
-    compute_section_fade, now_ms, AccountDraft, BmphoneApp, PendingConfirm, SettingsSection,
+    compute_section_fade, now_ms, AccountDraft, AudioHelpTopic, BmphoneApp, PendingConfirm,
+    SettingsSection,
 };
 
 impl BmphoneApp {
@@ -40,6 +43,7 @@ impl BmphoneApp {
             "settings_sections",
             &[
                 (SettingsSection::Accounts, "Accounts"),
+                (SettingsSection::Audio, "Audio"),
                 (SettingsSection::General, "General"),
                 (SettingsSection::Logs, "Logs"),
                 (SettingsSection::About, "About"),
@@ -49,9 +53,10 @@ impl BmphoneApp {
         ui.add_space(TOKENS.section_gap);
 
         if self.settings_section != self.last_settings_section {
-            if self.last_settings_section == SettingsSection::General && snap.tone_playing {
+            if self.last_settings_section == SettingsSection::Audio && snap.tone_playing {
                 self.dispatch(UiCommand::StopAudioPreview);
             }
+            self.active_audio_help = None;
             self.last_settings_section = self.settings_section;
             self.settings_fade_start = Some(ctx.input(|i| i.time));
         }
@@ -60,6 +65,7 @@ impl BmphoneApp {
             ui.set_opacity(sec_alpha);
             match self.settings_section {
                 SettingsSection::Accounts => self.render_settings_accounts(ui, snap),
+                SettingsSection::Audio => self.render_settings_audio(ui, ctx, snap),
                 SettingsSection::General => self.render_settings_general(ui, snap),
                 SettingsSection::Logs => self.render_settings_logs(ui, ctx, snap),
                 SettingsSection::About => self.render_settings_about(ui, ctx),
@@ -303,6 +309,7 @@ impl BmphoneApp {
                                             .unwrap_or_default(),
                                         username: acc.profile.username.clone(),
                                         password: String::new(),
+                                        has_saved_password: acc.has_password,
                                         domain: acc.profile.domain.clone(),
                                         registrar_host: acc.profile.registrar_host.clone(),
                                         registrar_port: acc.profile.registrar_port.to_string(),
@@ -330,7 +337,9 @@ impl BmphoneApp {
                                         },
                                         enabled: acc.profile.enabled,
                                         do_not_disturb: acc.profile.do_not_disturb,
+                                        per_transport: [None, None, None],
                                     };
+                                    self.account_draft.save_current_transport_state();
                                     self.account_form_open = true;
                                 }
                             }
@@ -394,16 +403,14 @@ impl BmphoneApp {
             true,
             MAX_SIP_USERNAME_CHARS,
         );
-        labeled_input_row(
+        labeled_password_row(
             ui,
             &pal,
             "acc_password",
             "Password",
             &mut self.account_draft.password,
-            "OS Keyring",
-            true,
-            true,
-            false,
+            self.account_draft.has_saved_password,
+            self.account_draft.editing_id.is_some(),
             MAX_SIP_PASSWORD_CHARS,
         );
 
@@ -459,6 +466,7 @@ impl BmphoneApp {
         );
 
         let prev_tr = self.account_draft.transport;
+        let mut selected_tr = prev_tr;
         if inline_pill_selector(
             ui,
             &pal,
@@ -469,23 +477,10 @@ impl BmphoneApp {
                 (SipTransportKind::Tcp, "TCP"),
                 (SipTransportKind::Tls, "TLS"),
             ],
-            &mut self.account_draft.transport,
-        ) && prev_tr != self.account_draft.transport
+            &mut selected_tr,
+        ) && selected_tr != prev_tr
         {
-            self.account_draft.registrar_port =
-                self.account_draft.transport.default_port().to_string();
-            if self.account_draft.transport == SipTransportKind::Tls
-                && !self.account_draft.tls_accept_invalid_certs
-                && self
-                    .account_draft
-                    .tls_ca_cert_pem
-                    .as_deref()
-                    .is_none_or(|s| s.trim().is_empty())
-            {
-                // Lab PBXs use self-signed certificates; enable automatically on TLS selection
-                // when no custom CA certificate is configured.
-                self.account_draft.tls_accept_invalid_certs = true;
-            }
+            self.account_draft.switch_transport(prev_tr, selected_tr);
         }
 
         let prev_srtp = self.account_draft.srtp_policy;
@@ -547,6 +542,7 @@ impl BmphoneApp {
                 "Allow Lab Cleartext SDES",
             );
         }
+        self.account_draft.save_current_transport_state();
 
         render_editor_group_header(ui, &pal, "Audio & DTMF", false);
         inline_pill_selector(
@@ -658,47 +654,67 @@ impl BmphoneApp {
         });
     }
 
-    fn render_settings_general(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
+    fn render_settings_audio(&mut self, ui: &mut Ui, ctx: &Context, snap: &AppStateSnapshot) {
         let pal = self.palette;
         let mut prefs = snap.preferences.clone();
         let mut changed = false;
+        let dsp_opts = [
+            (bmphone_core::VoiceDspLevel::Off, "Off"),
+            (bmphone_core::VoiceDspLevel::Low, "Low"),
+            (bmphone_core::VoiceDspLevel::Medium, "Med"),
+            (bmphone_core::VoiceDspLevel::High, "High"),
+        ];
 
         ScrollArea::vertical()
-            .id_salt("settings-general-scroll")
+            .id_salt("settings-audio-scroll")
             .show(ui, |ui| {
                 card_frame(&pal).show(ui, |ui| {
-                    let mut refresh = false;
-                    section_header(
-                        ui,
-                        &pal,
-                        "Audio Devices & Self-Test",
-                        TOKENS.font_body,
-                        28.0,
-                        |ui| {
-                            if outline_button_sized(
-                                ui,
-                                &pal,
-                                &format!("{} Refresh", ph::ARROWS_CLOCKWISE),
-                                false,
-                                88.0,
-                                ControlSize::Sm,
+                    let mut refresh_devices = false;
+                    let mut start_mic_test = false;
+                    let mic_btn_label = match snap.mic_test_phase {
+                        MicTestPhase::Idle => format!("{} Test (3s)", ph::MICROPHONE),
+                        MicTestPhase::Recording { remaining_ms } => {
+                            format!(
+                                "{} Rec {:.1}s…",
+                                ph::MICROPHONE,
+                                (remaining_ms as f32) / 1000.0
                             )
+                        }
+                        MicTestPhase::PlayingBack { remaining_ms } => {
+                            format!("{} Play {:.1}s…", ph::PLAY, (remaining_ms as f32) / 1000.0)
+                        }
+                    };
+                    let mic_testing = snap.mic_test_phase != MicTestPhase::Idle;
+
+                    section_header(ui, &pal, "Microphone", TOKENS.font_body, 28.0, |ui| {
+                        if outline_icon_button(ui, &pal, ph::ARROWS_CLOCKWISE, 28.0, false, false)
+                            .on_hover_text("Refresh audio devices")
                             .clicked()
-                            {
-                                refresh = true;
-                            }
-                        },
-                    );
-                    if refresh {
+                        {
+                            refresh_devices = true;
+                        }
+                        if outline_button_sized(
+                            ui,
+                            &pal,
+                            &mic_btn_label,
+                            mic_testing,
+                            98.0,
+                            ControlSize::Sm,
+                        )
+                        .on_hover_text("Record 3 seconds of microphone audio and play it back")
+                        .clicked()
+                        {
+                            start_mic_test = true;
+                        }
+                    });
+                    if refresh_devices {
                         self.dispatch(UiCommand::RefreshAudioDevices);
+                    }
+                    if start_mic_test {
+                        self.dispatch(UiCommand::StartMicEchoTest);
                     }
 
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Microphone")
-                            .size(TOKENS.font_sub)
-                            .color(pal.fg_muted),
-                    );
                     let active_mic_id = prefs
                         .audio
                         .input_device
@@ -740,8 +756,7 @@ impl BmphoneApp {
                     // Live 48 kHz microphone VU level bar
                     ui.add_space(3.0);
                     let vu_w = ui.available_width();
-                    let (vu_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(vu_w, 8.0), Sense::hover());
+                    let (vu_rect, _) = ui.allocate_exact_size(Vec2::new(vu_w, 8.0), Sense::hover());
                     ui.painter()
                         .rect_filled(vu_rect, CornerRadius::same(4), pal.bg_subtle);
                     let vu_level = snap.mic_vu_level.clamp(0.0, 1.0);
@@ -767,14 +782,51 @@ impl BmphoneApp {
                         "mic_gain_pct_slider",
                         "Mic Gain",
                         &mut prefs.audio.mic_gain_db,
+                        prefs.audio.mic_agc.is_active(),
                     );
+                    let (agc_changed, agc_help_clicked) = inline_pill_selector_with_help(
+                        ui,
+                        &pal,
+                        "mic_agc_level_selector",
+                        "Auto Gain",
+                        self.active_audio_help
+                            .is_some_and(|(t, _)| t == AudioHelpTopic::MicAutoGain),
+                        &dsp_opts,
+                        &mut prefs.audio.mic_agc,
+                    );
+                    changed |= agc_changed;
+                    if let Some(btn_rect) = agc_help_clicked {
+                        toggle_help_topic(
+                            &mut self.active_audio_help,
+                            AudioHelpTopic::MicAutoGain,
+                            btn_rect,
+                        );
+                    }
+                });
+
+                ui.add_space(TOKENS.section_gap);
+                card_frame(&pal).show(ui, |ui| {
+                    let mut play_spk_test = false;
+                    section_header(ui, &pal, "Speakers", TOKENS.font_body, 28.0, |ui| {
+                        if outline_button_sized(
+                            ui,
+                            &pal,
+                            &format!("{} Test", ph::SPEAKER_HIGH),
+                            false,
+                            78.0,
+                            ControlSize::Sm,
+                        )
+                        .on_hover_text("Play speaker test chime")
+                        .clicked()
+                        {
+                            play_spk_test = true;
+                        }
+                    });
+                    if play_spk_test {
+                        self.dispatch(UiCommand::PlaySpeakerTest);
+                    }
 
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Speakers / Output")
-                            .size(TOKENS.font_sub)
-                            .color(pal.fg_muted),
-                    );
                     let active_spk_id = prefs
                         .audio
                         .output_device
@@ -819,45 +871,26 @@ impl BmphoneApp {
                         "speaker_gain_pct_slider",
                         "Speaker Gain",
                         &mut prefs.audio.speaker_gain_db,
+                        false,
                     );
-
-                    ui.add_space(TOKENS.section_gap);
-                    ui.columns(2, |cols| {
-                        let mic_btn_label = match snap.mic_test_phase {
-                            MicTestPhase::Idle => format!("{} Test Mic (3s)", ph::MICROPHONE),
-                            MicTestPhase::Recording { remaining_ms } => {
-                                format!(
-                                    "{} Rec {:.1}s…",
-                                    ph::MICROPHONE,
-                                    (remaining_ms as f32) / 1000.0
-                                )
-                            }
-                            MicTestPhase::PlayingBack { remaining_ms } => {
-                                format!(
-                                    "{} Play {:.1}s…",
-                                    ph::PLAY,
-                                    (remaining_ms as f32) / 1000.0
-                                )
-                            }
-                        };
-                        let mic_testing = snap.mic_test_phase != MicTestPhase::Idle;
-                        if outline_pill_button(&mut cols[0], &pal, &mic_btn_label, mic_testing, 34.0)
-                            .clicked()
-                        {
-                            self.dispatch(UiCommand::StartMicEchoTest);
-                        }
-                        if outline_pill_button(
-                            &mut cols[1],
-                            &pal,
-                            &format!("{} Test Speakers", ph::SPEAKER_HIGH),
-                            false,
-                            34.0,
-                        )
-                        .clicked()
-                        {
-                            self.dispatch(UiCommand::PlaySpeakerTest);
-                        }
-                    });
+                    let (spk_agc_changed, spk_help_clicked) = inline_pill_selector_with_help(
+                        ui,
+                        &pal,
+                        "speaker_agc_level_selector",
+                        "Auto Level",
+                        self.active_audio_help
+                            .is_some_and(|(t, _)| t == AudioHelpTopic::SpeakerAutoLevel),
+                        &dsp_opts,
+                        &mut prefs.audio.speaker_agc,
+                    );
+                    changed |= spk_agc_changed;
+                    if let Some(btn_rect) = spk_help_clicked {
+                        toggle_help_topic(
+                            &mut self.active_audio_help,
+                            AudioHelpTopic::SpeakerAutoLevel,
+                            btn_rect,
+                        );
+                    }
                 });
 
                 ui.add_space(TOKENS.section_gap);
@@ -865,24 +898,133 @@ impl BmphoneApp {
                     section_header(
                         ui,
                         &pal,
-                        "Ringtone & Call Audio",
+                        "Voice Clarity & Ringtone",
                         TOKENS.font_body,
                         22.0,
                         |_ui| {},
                     );
 
-                    let active_preset = find_ringtone_preset(&prefs.audio.ringtone_id);
+                    let selected_aec_text = if !prefs.audio.aec3_enabled {
+                        "Off (Clean Audio)"
+                    } else {
+                        prefs.audio.aec_backend.label()
+                    };
+                    let (_, aec_help_clicked) = labeled_control_row_with_help(
+                        ui,
+                        &pal,
+                        "Echo Cancel",
+                        self.active_audio_help
+                            .is_some_and(|(t, _)| t == AudioHelpTopic::EchoCancel),
+                        true,
+                        |ui, ctrl_w| {
+                            egui::ComboBox::from_id_salt("aec_backend_dropdown")
+                                .width(ctrl_w)
+                                .selected_text(truncate_with_dots(selected_aec_text, 28))
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            !prefs.audio.aec3_enabled,
+                                            "Off (Clean Audio)",
+                                        )
+                                        .clicked()
+                                    {
+                                        prefs.audio.aec3_enabled = false;
+                                        changed = true;
+                                    }
+                                    for backend in bmphone_core::EchoCancellerBackend::ALL {
+                                        let is_sel = prefs.audio.aec3_enabled
+                                            && prefs.audio.aec_backend == backend;
+                                        if ui.selectable_label(is_sel, backend.label()).clicked() {
+                                            prefs.audio.aec3_enabled = true;
+                                            prefs.audio.aec_backend = backend;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    if let Some(btn_rect) = aec_help_clicked {
+                        toggle_help_topic(
+                            &mut self.active_audio_help,
+                            AudioHelpTopic::EchoCancel,
+                            btn_rect,
+                        );
+                    }
+
+                    let (ns_changed, ns_help_clicked) = inline_pill_selector_with_help(
+                        ui,
+                        &pal,
+                        "mic_ns_level_selector",
+                        "Noise Filter",
+                        self.active_audio_help
+                            .is_some_and(|(t, _)| t == AudioHelpTopic::NoiseSuppress),
+                        &dsp_opts,
+                        &mut prefs.audio.mic_noise_suppression,
+                    );
+                    changed |= ns_changed;
+                    if let Some(btn_rect) = ns_help_clicked {
+                        toggle_help_topic(
+                            &mut self.active_audio_help,
+                            AudioHelpTopic::NoiseSuppress,
+                            btn_rect,
+                        );
+                    }
+
+                    ui.add_space(4.0);
+                    let div_y = ui.cursor().top();
+                    let avail_r = ui.available_rect_before_wrap();
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(avail_r.left() + 2.0, div_y),
+                            Pos2::new(avail_r.right() - 2.0, div_y),
+                        ],
+                        Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)),
+                    );
+                    ui.add_space(5.0);
+
+                    let custom_name = prefs.audio.custom_ringtone_name.clone();
+                    let has_custom = custom_name.is_some();
+                    let is_custom_active =
+                        prefs.audio.ringtone_id == CUSTOM_RINGTONE_ID && has_custom;
+                    let selected_ringtone_label = if is_custom_active {
+                        format!("Custom · {}", custom_name.as_deref().unwrap_or("Audio"))
+                    } else {
+                        find_ringtone_preset(&prefs.audio.ringtone_id)
+                            .label
+                            .to_string()
+                    };
+
                     let mut preview_clicked = false;
+                    let mut browse_clicked = false;
+                    let mut remove_custom_clicked = false;
                     let mut newly_selected_ringtone: Option<String> = None;
+                    let picker_open = self.pending_ringtone_picker.is_some();
+
                     labeled_control_row(ui, &pal, "Ringtone", true, |ui, ctrl_w| {
-                        let gap = 8.0_f32;
+                        let gap = 6.0_f32;
                         ui.spacing_mut().item_spacing.x = gap;
-                        let play_btn_sz = COMPACT_INPUT_HEIGHT;
-                        let combo_w = (ctrl_w - play_btn_sz - gap).max(96.0);
+                        let btn_sz = COMPACT_INPUT_HEIGHT;
+                        let combo_w = (ctrl_w - btn_sz * 2.0 - gap * 2.0).max(80.0);
                         egui::ComboBox::from_id_salt("ringtone_preset_combo")
                             .width(combo_w)
-                            .selected_text(truncate_with_dots(active_preset.label, 24))
+                            .selected_text(truncate_with_dots(&selected_ringtone_label, 20))
                             .show_ui(ui, |ui| {
+                                if let Some(ref cname) = custom_name {
+                                    let custom_item =
+                                        format!("Custom · {}", truncate_with_dots(cname, 22));
+                                    if ui
+                                        .selectable_label(
+                                            prefs.audio.ringtone_id == CUSTOM_RINGTONE_ID,
+                                            custom_item,
+                                        )
+                                        .clicked()
+                                    {
+                                        prefs.audio.ringtone_id = CUSTOM_RINGTONE_ID.to_string();
+                                        newly_selected_ringtone =
+                                            Some(CUSTOM_RINGTONE_ID.to_string());
+                                        changed = true;
+                                    }
+                                }
                                 for preset in RINGTONE_PRESETS {
                                     if ui
                                         .selectable_label(
@@ -897,6 +1039,25 @@ impl BmphoneApp {
                                     }
                                 }
                             });
+
+                        if outline_icon_button_enabled(
+                            ui,
+                            &pal,
+                            ph::FOLDER_OPEN,
+                            btn_sz,
+                            picker_open,
+                            false,
+                            !picker_open,
+                        )
+                        .on_hover_text(
+                            "Choose custom ringtone file (MP3, WAV, OGG, Opus, FLAC, M4A)",
+                        )
+                        .clicked()
+                            && !picker_open
+                        {
+                            browse_clicked = true;
+                        }
+
                         let icon = if snap.tone_playing {
                             ph::STOP
                         } else {
@@ -905,16 +1066,56 @@ impl BmphoneApp {
                         let tip = if snap.tone_playing {
                             "Stop preview"
                         } else {
-                            "Preview ringtone"
+                            "Preview ringtone (up to 20s)"
                         };
-                        if outline_icon_button(ui, &pal, icon, play_btn_sz, snap.tone_playing, false)
+                        if outline_icon_button(ui, &pal, icon, btn_sz, snap.tone_playing, false)
                             .on_hover_text(tip)
                             .clicked()
                         {
                             preview_clicked = true;
                         }
                     });
-                    if preview_clicked {
+
+                    ui.horizontal(|ui| {
+                        let status_text = if let Some(ref cname) = custom_name {
+                            format!("Custom file: {}", truncate_with_dots(cname, 28))
+                        } else {
+                            "Supports: MP3, WAV, OGG, Opus, FLAC, M4A".to_string()
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(status_text)
+                                    .size(TOKENS.font_tiny)
+                                    .color(pal.fg_muted),
+                            )
+                            .truncate(),
+                        );
+                        if has_custom {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{} Remove", ph::X))
+                                                .size(TOKENS.font_tiny)
+                                                .color(pal.red_danger),
+                                        )
+                                        .sense(Sense::CLICK),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Remove imported custom ringtone")
+                                    .clicked()
+                                {
+                                    remove_custom_clicked = true;
+                                }
+                            });
+                        }
+                    });
+
+                    if browse_clicked {
+                        self.pending_ringtone_picker = Some(spawn_ringtone_file_picker());
+                    } else if remove_custom_clicked {
+                        self.dispatch(UiCommand::ClearCustomRingtone);
+                    } else if preview_clicked {
                         if snap.tone_playing {
                             self.dispatch(UiCommand::StopAudioPreview);
                         } else {
@@ -929,77 +1130,26 @@ impl BmphoneApp {
                             });
                         }
                     }
-
-                    let selected_aec_text = if !prefs.audio.aec3_enabled {
-                        "Off (Clean Audio)"
-                    } else {
-                        prefs.audio.aec_backend.label()
-                    };
-                    labeled_control_row(ui, &pal, "Echo Cancel", true, |ui, ctrl_w| {
-                        egui::ComboBox::from_id_salt("aec_backend_dropdown")
-                            .width(ctrl_w)
-                            .selected_text(truncate_with_dots(selected_aec_text, 28))
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(
-                                        !prefs.audio.aec3_enabled,
-                                        "Off (Clean Audio)",
-                                    )
-                                    .clicked()
-                                {
-                                    prefs.audio.aec3_enabled = false;
-                                    changed = true;
-                                }
-                                for backend in bmphone_core::EchoCancellerBackend::ALL {
-                                    let is_sel = prefs.audio.aec3_enabled
-                                        && prefs.audio.aec_backend == backend;
-                                    if ui.selectable_label(is_sel, backend.label()).clicked() {
-                                        prefs.audio.aec3_enabled = true;
-                                        prefs.audio.aec_backend = backend;
-                                        changed = true;
-                                    }
-                                }
-                            });
-                    });
                 });
+            });
 
-                ui.add_space(TOKENS.section_gap);
-                card_frame(&pal).show(ui, |ui| {
-                    section_header(ui, &pal, "Voice Visualizer", TOKENS.font_body, 22.0, |_ui| {});
-                    changed |= inline_pill_selector(
-                        ui,
-                        &pal,
-                        "visualizer_enabled_toggle",
-                        "Spectrum Bars",
-                        &[(false, "Off"), (true, "On")],
-                        &mut prefs.audio.visualizer.enabled,
-                    );
-                });
+        if changed {
+            self.dispatch(UiCommand::UpdatePreferences { preferences: prefs });
+        }
 
-                ui.add_space(TOKENS.section_gap);
-                card_frame(&pal).show(ui, |ui| {
-                    section_header(
-                        ui,
-                        &pal,
-                        "Contacts Directory",
-                        TOKENS.font_body,
-                        22.0,
-                        |_ui| {},
-                    );
-                    changed |= inline_pill_selector(
-                        ui,
-                        &pal,
-                        "contact_sort_order_toggle",
-                        "Sort Contacts",
-                        &[
-                            (ContactSortOrder::ByName, "Name (A–Z)"),
-                            (ContactSortOrder::ByExtension, "Extension"),
-                        ],
-                        &mut prefs.contact_sort_order,
-                    );
-                });
+        if self.active_audio_help.is_some() {
+            self.render_audio_help_popover(ctx);
+        }
+    }
 
-                ui.add_space(TOKENS.section_gap);
+    fn render_settings_general(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
+        let pal = self.palette;
+        let mut prefs = snap.preferences.clone();
+        let mut changed = false;
+
+        ScrollArea::vertical()
+            .id_salt("settings-general-scroll")
+            .show(ui, |ui| {
                 card_frame(&pal).show(ui, |ui| {
                     section_header(
                         ui,
@@ -1046,6 +1196,42 @@ impl BmphoneApp {
                         );
                     }
                 });
+
+                ui.add_space(TOKENS.section_gap);
+                card_frame(&pal).show(ui, |ui| {
+                    section_header(ui, &pal, "Voice Visualizer", TOKENS.font_body, 22.0, |_ui| {});
+                    changed |= inline_pill_selector(
+                        ui,
+                        &pal,
+                        "visualizer_enabled_toggle",
+                        "Spectrum Bars",
+                        &[(false, "Off"), (true, "On")],
+                        &mut prefs.audio.visualizer.enabled,
+                    );
+                });
+
+                ui.add_space(TOKENS.section_gap);
+                card_frame(&pal).show(ui, |ui| {
+                    section_header(
+                        ui,
+                        &pal,
+                        "Contacts Directory",
+                        TOKENS.font_body,
+                        22.0,
+                        |_ui| {},
+                    );
+                    changed |= inline_pill_selector(
+                        ui,
+                        &pal,
+                        "contact_sort_order_toggle",
+                        "Sort Contacts",
+                        &[
+                            (ContactSortOrder::ByName, "Name (A–Z)"),
+                            (ContactSortOrder::ByExtension, "Extension"),
+                        ],
+                        &mut prefs.contact_sort_order,
+                    );
+                });
             });
 
         if changed {
@@ -1053,24 +1239,165 @@ impl BmphoneApp {
         }
     }
 
+    fn render_audio_help_popover(&mut self, ctx: &Context) {
+        let Some((topic, anchor_rect)) = self.active_audio_help else {
+            return;
+        };
+        let pal = self.palette;
+        let screen = ctx.screen_rect();
+        let pop_w = 296.0_f32.min((screen.width() - 24.0).max(220.0));
+        let est_h = 192.0_f32;
+        let x = anchor_rect
+            .left()
+            .clamp(12.0, (screen.right() - pop_w - 12.0).max(12.0));
+        let y = if anchor_rect.bottom() + est_h + 10.0 <= screen.bottom() {
+            anchor_rect.bottom() + 6.0
+        } else {
+            (anchor_rect.top() - est_h - 6.0).max(40.0)
+        };
+
+        let (title, summary, bullets): (&str, &str, [&str; 3]) = match topic {
+            AudioHelpTopic::MicAutoGain => (
+                "Microphone Auto Gain (AGC)",
+                "Automatically levels your voice and prevents loud peaks from clipping without boosting background silence. While active, manual Mic Gain is set to Auto.",
+                [
+                    "Low — Gentle lift (+10 dB max). Best for speakerphone.",
+                    "Med — Balanced leveling (+16 dB max) for headsets and USB mics.",
+                    "High — Strong boost (+24 dB max) for very quiet laptop mics.",
+                ],
+            ),
+            AudioHelpTopic::SpeakerAutoLevel => (
+                "Speaker Auto Level (ALC)",
+                "Balances quiet and loud callers to a steady listening level and softens sudden loud clicks. The Speaker Gain slider still controls your headphone volume.",
+                [
+                    "Low — Peak limiter + gentle lift (+10 dB) with zero hiss boost.",
+                    "Med — Balanced everyday caller normalization (+16 dB max).",
+                    "High — Maximum boost (+22 dB max) for whisper-quiet callers.",
+                ],
+            ),
+            AudioHelpTopic::EchoCancel => (
+                "Acoustic Echo Cancellation (AEC)",
+                "Removes your speakers' sound from your microphone so the caller doesn't hear an echo. Keep Off when wearing headphones for purest audio.",
+                [
+                    "Built-in — Dual-filter P-MDF tuned for wide desktop/USB delays.",
+                    "Sonora — Pure-Rust port of WebRTC APM (AEC3 + HPF).",
+                    "AEC3 — Pure-Rust WebRTC linear AEC3 graph pipeline.",
+                ],
+            ),
+            AudioHelpTopic::NoiseSuppress => (
+                "Microphone Noise Filter (DNR)",
+                "Reduces steady background microphone noise such as fans, air conditioning, and high-frequency USB interference.",
+                [
+                    "Low (~6 dB) — Light hiss cleanup keeping natural voice warmth.",
+                    "Med (~12 dB) — Office background, fan, and USB whine cleanup.",
+                    "High (~21 dB) — Strong suppression for noisy environments.",
+                ],
+            ),
+        };
+
+        let mut close_clicked = false;
+        let area_resp = egui::Area::new(Id::new(("audio-help-popover", topic as u8)))
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(x, y))
+            .show(ctx, |ui| {
+                ui.set_width(pop_w);
+                Frame::new()
+                    .fill(pal.bg_card)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(TOKENS.popover_radius))
+                    .inner_margin(Margin::same(12))
+                    .shadow(Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if pal.is_dark { 104 } else { 48 }),
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(ph::QUESTION)
+                                    .size(14.5)
+                                    .color(pal.accent_yaru),
+                            );
+                            ui.label(
+                                RichText::new(title)
+                                    .size(13.0)
+                                    .color(pal.fg_primary)
+                                    .strong(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (x_rect, x_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(20.0), Sense::CLICK);
+                                let x_resp = x_resp.on_hover_cursor(CursorIcon::PointingHand);
+                                if x_resp.hovered() {
+                                    ui.painter()
+                                        .circle_filled(x_rect.center(), 9.5, pal.bg_subtle);
+                                }
+                                ui.painter().text(
+                                    x_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    ph::X,
+                                    FontId::proportional(11.5),
+                                    if x_resp.hovered() {
+                                        pal.fg_primary
+                                    } else {
+                                        pal.fg_muted
+                                    },
+                                );
+                                if x_resp.clicked() {
+                                    close_clicked = true;
+                                }
+                            });
+                        });
+                        ui.add_space(5.0);
+                        ui.label(RichText::new(summary).size(12.0).color(pal.fg_muted));
+                        ui.add_space(6.0);
+                        for bullet in bullets {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.label(
+                                    RichText::new("•")
+                                        .size(11.8)
+                                        .color(pal.accent_yaru)
+                                        .strong(),
+                                );
+                                ui.label(RichText::new(bullet).size(11.5).color(pal.fg_primary));
+                            });
+                        }
+                    });
+            })
+            .response;
+
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let pointer_pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let pointer_pos = ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default();
+        let on_anchor = anchor_rect.expand(4.0).contains(pointer_pos);
+        if close_clicked
+            || esc_pressed
+            || (pointer_pressed && !area_resp.rect.contains(pointer_pos) && !on_anchor)
+        {
+            self.active_audio_help = None;
+        }
+    }
+
     fn render_settings_logs(&mut self, ui: &mut Ui, ctx: &Context, snap: &AppStateSnapshot) {
         let pal = self.palette;
         let prev_level = self.log_level_filter;
         ui.horizontal(|ui| {
-            let seg_w = (ui.available_width() - 162.0).max(160.0);
-            ui.allocate_ui(Vec2::new(seg_w, 42.0), |ui| {
-                segmented_tabs(
-                    ui,
-                    &pal,
-                    "log_level_tabs",
-                    &[
-                        (LogLevel::Info, "INFO+"),
-                        (LogLevel::Warn, "WARN+"),
-                        (LogLevel::Error, "ERROR"),
-                    ],
-                    &mut self.log_level_filter,
-                );
-            });
+            let seg_w = (ui.available_width() - 166.0).clamp(150.0, 214.0);
+            segmented_tabs_compact(
+                ui,
+                &pal,
+                "log_level_tabs",
+                seg_w,
+                &[
+                    (LogLevel::Info, "INFO+"),
+                    (LogLevel::Warn, "WARN+"),
+                    (LogLevel::Error, "ERROR"),
+                ],
+                &mut self.log_level_filter,
+            );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = TOKENS.row_action_gap;
@@ -1079,7 +1406,7 @@ impl BmphoneApp {
                     &pal,
                     &format!("{} Clear", ph::TRASH),
                     false,
-                    Vec2::new(76.0, 34.0),
+                    Vec2::new(76.0, COMPACT_SEGMENTED_HEIGHT),
                     13.0,
                 )
                 .clicked()
@@ -1091,7 +1418,7 @@ impl BmphoneApp {
                     &pal,
                     &format!("{} Copy", ph::COPY),
                     false,
-                    Vec2::new(74.0, 34.0),
+                    Vec2::new(74.0, COMPACT_SEGMENTED_HEIGHT),
                     13.0,
                 )
                 .clicked()
@@ -1116,148 +1443,134 @@ impl BmphoneApp {
             });
         }
 
-        let dump_reserve = if crate::IS_DEV_MODE { 132.0 } else { 0.0 };
-        let blackbox_reserve = if snap.last_black_box_call.is_some() {
-            42.0
-        } else {
-            0.0
-        };
-        let log_bottom_reserve = 74.0 + dump_reserve + blackbox_reserve;
-        let log_scroll_h = (ui.available_height() - log_bottom_reserve - 28.0).max(120.0);
-
         ui.add_space(4.0);
-        card_frame(&pal).show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt("logs-scroll")
-                .max_height(log_scroll_h)
-                .auto_shrink([false, false])
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    if snap.logs.is_empty() {
-                        ui.label(
-                            RichText::new("No log entries at selected level.")
-                                .monospace()
-                                .size(13.0)
-                                .color(pal.fg_muted),
-                        );
-                    } else {
-                        for entry in &snap.logs {
-                            let col = match entry.level {
-                                LogLevel::Info => pal.fg_primary,
-                                LogLevel::Warn => pal.amber_warn,
-                                LogLevel::Error => pal.red_danger,
-                            };
-                            ui.label(
-                                RichText::new(entry.format_line())
-                                    .monospace()
-                                    .size(13.0)
-                                    .color(col),
-                            );
-                        }
-                    }
-                });
-        });
-
-        if crate::IS_DEV_MODE {
-            ui.add_space(TOKENS.section_gap);
-            card_frame(&pal).show(ui, |ui| {
-                let mut auto_dump = snap.aec_dump.auto_record_calls;
-                let prev_auto = auto_dump;
-                inline_pill_selector(
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            if let Some((acc_id, call_id)) = snap.last_black_box_call.clone() {
+                if outline_pill_button(
                     ui,
                     &pal,
-                    "aec_dump_auto_calls",
-                    "AEC Call Dump",
-                    &[(false, "Manual"), (true, "Auto")],
-                    &mut auto_dump,
-                );
-                if auto_dump != prev_auto {
-                    self.dispatch(UiCommand::SetAecDumpAuto { enabled: auto_dump });
-                }
-
-                ui.add_space(4.0);
-                if snap.aec_dump.is_recording {
-                    let secs = snap.aec_dump.recorded_ms / 1_000;
-                    let tenths = (snap.aec_dump.recorded_ms % 1_000) / 100;
-                    if solid_button(
-                        ui,
-                        &format!(
-                            "{}  Stop & Save 4-WAV Stack ({secs}.{tenths}s)",
-                            ph::STOP_CIRCLE
-                        ),
-                        pal.red_danger,
-                        34.0,
-                    )
-                    .clicked()
-                    {
-                        self.dispatch(UiCommand::StopAecDump);
-                    }
-                } else if outline_pill_button(
-                    ui,
-                    &pal,
-                    &format!("{}  Start New 4-WAV AEC Dump", ph::RECORD),
+                    &format!("{}  Export Call Black-Box JSON", ph::DOWNLOAD_SIMPLE),
                     false,
                     34.0,
                 )
                 .clicked()
                 {
-                    self.dispatch(UiCommand::StartAecDump);
+                    self.dispatch(UiCommand::ExportCallBlackBox {
+                        account_id: acc_id,
+                        call_id,
+                    });
                 }
-
-                let status_note = if let Some(ref folder) = snap.aec_dump.last_saved_folder {
-                    format!(
-                        "Saved {} · {}/{folder}",
-                        snap.aec_dump.saved_count, snap.aec_dump.base_dir_display
-                    )
-                } else {
-                    format!(
-                        "Output: {}/<date>_dump-NNN/ (4 WAV + meta.json)",
-                        snap.aec_dump.base_dir_display
-                    )
-                };
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(status_note)
-                            .monospace()
-                            .size(11.0)
-                            .color(pal.fg_muted),
-                    )
-                    .truncate(),
-                );
-            });
-        }
-
-        if let Some((acc_id, call_id)) = snap.last_black_box_call.clone() {
-            ui.add_space(TOKENS.section_gap);
-            if outline_pill_button(
-                ui,
-                &pal,
-                &format!("{}  Export Call Black-Box JSON", ph::DOWNLOAD_SIMPLE),
-                false,
-                34.0,
-            )
-            .clicked()
-            {
-                self.dispatch(UiCommand::ExportCallBlackBox {
-                    account_id: acc_id,
-                    call_id,
-                });
+                ui.add_space(TOKENS.section_gap);
             }
-        }
 
-        ui.add_space(TOKENS.section_gap);
-        if solid_button(
-            ui,
-            &format!("{}  Quit bmphone", ph::POWER),
-            pal.red_danger,
-            42.0,
-        )
-        .clicked()
-        {
-            self.allow_close_now = true;
-            self.dispatch(UiCommand::Shutdown);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
+            if crate::IS_DEV_MODE {
+                card_frame(&pal).show(ui, |ui| {
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        let mut auto_dump = snap.aec_dump.auto_record_calls;
+                        let prev_auto = auto_dump;
+                        inline_pill_selector(
+                            ui,
+                            &pal,
+                            "aec_dump_auto_calls",
+                            "AEC Call Dump",
+                            &[(false, "Manual"), (true, "Auto")],
+                            &mut auto_dump,
+                        );
+                        if auto_dump != prev_auto {
+                            self.dispatch(UiCommand::SetAecDumpAuto { enabled: auto_dump });
+                        }
+
+                        ui.add_space(4.0);
+                        if snap.aec_dump.is_recording {
+                            let secs = snap.aec_dump.recorded_ms / 1_000;
+                            let tenths = (snap.aec_dump.recorded_ms % 1_000) / 100;
+                            if solid_button(
+                                ui,
+                                &format!(
+                                    "{}  Stop & Save 5-WAV Stack ({secs}.{tenths}s)",
+                                    ph::STOP_CIRCLE
+                                ),
+                                pal.red_danger,
+                                34.0,
+                            )
+                            .clicked()
+                            {
+                                self.dispatch(UiCommand::StopAecDump);
+                            }
+                        } else if outline_pill_button(
+                            ui,
+                            &pal,
+                            &format!("{}  Start New 5-WAV AEC Dump", ph::RECORD),
+                            false,
+                            34.0,
+                        )
+                        .clicked()
+                        {
+                            self.dispatch(UiCommand::StartAecDump);
+                        }
+
+                        let status_note = if let Some(ref folder) = snap.aec_dump.last_saved_folder
+                        {
+                            format!(
+                                "Saved {} · {}/{folder}",
+                                snap.aec_dump.saved_count, snap.aec_dump.base_dir_display
+                            )
+                        } else {
+                            format!(
+                                "Output: {}/<date>_dump-NNN/ (5 WAV + meta.json)",
+                                snap.aec_dump.base_dir_display
+                            )
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(status_note)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(pal.fg_muted),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+                ui.add_space(TOKENS.section_gap);
+            }
+
+            let log_scroll_h = (ui.available_height() - 28.0).max(64.0);
+            card_frame(&pal).show(ui, |ui| {
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("logs-scroll")
+                        .max_height(log_scroll_h)
+                        .min_scrolled_height(log_scroll_h)
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if snap.logs.is_empty() {
+                                ui.label(
+                                    RichText::new("No log entries at selected level.")
+                                        .monospace()
+                                        .size(13.0)
+                                        .color(pal.fg_muted),
+                                );
+                            } else {
+                                for entry in &snap.logs {
+                                    let col = match entry.level {
+                                        LogLevel::Info => pal.fg_primary,
+                                        LogLevel::Warn => pal.amber_warn,
+                                        LogLevel::Error => pal.red_danger,
+                                    };
+                                    ui.label(
+                                        RichText::new(entry.format_line())
+                                            .monospace()
+                                            .size(13.0)
+                                            .color(col),
+                                    );
+                                }
+                            }
+                        });
+                });
+            });
+        });
     }
 
     fn render_settings_about(&mut self, ui: &mut Ui, ctx: &Context) {
@@ -1271,7 +1584,14 @@ impl BmphoneApp {
                 card_frame(&pal).show(ui, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(6.0);
-                        icon_badge(ui, &pal, ph::PHONE_CALL, pal.accent_yaru, 54.0, 26.0);
+                        icon_badge(
+                            ui,
+                            &pal,
+                            ph::PHONE_CALL,
+                            pal.accent_yaru,
+                            54.0,
+                            if pal.is_dark { 0.22 } else { 0.14 },
+                        );
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new("bmphone")
@@ -1280,27 +1600,13 @@ impl BmphoneApp {
                                 .strong(),
                         );
                         ui.add_space(2.0);
-                        let badge_bg = tint_surface(
-                            pal.bg_card,
-                            pal.accent_yaru,
-                            if pal.is_dark { 0.22 } else { 0.12 },
+                        ui.label(
+                            RichText::new(version_badge)
+                                .monospace()
+                                .size(TOKENS.font_sub)
+                                .color(pal.fg_muted),
                         );
-                        let badge_border = tint_surface(pal.border, pal.accent_yaru, 0.55);
-                        Frame::new()
-                            .fill(badge_bg)
-                            .stroke(Stroke::new(1.0_f32, badge_border))
-                            .corner_radius(CornerRadius::same(99))
-                            .inner_margin(Margin::symmetric(10, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(version_badge)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(pal.accent_yaru)
-                                        .strong(),
-                                );
-                            });
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         ui.label(
                             RichText::new("Minimalist Linux Desktop SIP Softphone")
                                 .size(TOKENS.font_sub)
@@ -1491,44 +1797,88 @@ impl BmphoneApp {
                             ui.add_space(4.0);
                             ui.separator();
                             ui.add_space(4.0);
-                            for (crate_name, license_tag, desc) in [
+                            for (idx, (crate_name, license_tag, desc, url)) in [
                                 (
                                     "bmsip",
                                     "AGPL-3.0-only",
                                     "byMaker Sans-I/O SIP, SDP, RTP/SRTP & audio core",
+                                    "https://github.com/byMaker/bmsip",
                                 ),
                                 (
                                     "sonora",
                                     "BSD-3-Clause",
-                                    "Pure-Rust WebRTC AudioProcessing AEC3",
+                                    "Pure-Rust WebRTC AudioProcessing (AEC3, AGC2 & NS)",
+                                    "https://github.com/dignifiedquire/sonora",
                                 ),
                                 (
                                     "aec3",
                                     "MIT OR BSD-3-Clause",
                                     "Pure-Rust WebRTC AEC3 pipeline port",
+                                    "https://github.com/RubyBit/aec3-rs",
                                 ),
                                 (
                                     "opus-pure",
                                     "MIT OR Apache-2.0",
                                     "Pure-Rust RFC 6716 Opus audio codec",
+                                    "https://github.com/stephenberry/opus-pure",
                                 ),
                                 (
-                                    "cpal & rtrb",
-                                    "Apache-2.0 / MIT",
-                                    "Cross-platform audio I/O & lock-free SPSC rings",
+                                    "symphonia",
+                                    "MPL-2.0",
+                                    "Pure-Rust MP3, WAV, FLAC, OGG & M4A audio decoding",
+                                    "https://github.com/pdeljanov/Symphonia",
+                                ),
+                                (
+                                    "cpal",
+                                    "Apache-2.0",
+                                    "Cross-platform low-latency audio I/O",
+                                    "https://github.com/RustAudio/cpal",
+                                ),
+                                (
+                                    "rtrb",
+                                    "MIT OR Apache-2.0",
+                                    "Wait-free realtime SPSC ring buffer",
+                                    "https://github.com/mgeier/rtrb",
                                 ),
                                 (
                                     "egui & eframe",
                                     "MIT OR Apache-2.0",
                                     "Immediate-mode Linux Wayland/X11 GUI",
+                                    "https://github.com/emilk/egui",
                                 ),
-                                ("egui-phosphor", "MIT", "Phosphor icon set"),
                                 (
-                                    "rustls & keyring",
-                                    "Apache-2.0 / ISC / MIT",
-                                    "TLS 1.2/1.3 & OS Secret Service credentials",
+                                    "egui-phosphor",
+                                    "MIT",
+                                    "Phosphor icon set for egui",
+                                    "https://github.com/amPerl/egui-phosphor",
                                 ),
-                            ] {
+                                (
+                                    "rustls",
+                                    "Apache-2.0 / ISC / MIT",
+                                    "Modern memory-safe TLS 1.2 & 1.3",
+                                    "https://github.com/rustls/rustls",
+                                ),
+                                (
+                                    "keyring",
+                                    "MIT OR Apache-2.0",
+                                    "Linux Secret Service / OS Keyring storage",
+                                    "https://github.com/hwchen/keyring-rs",
+                                ),
+                                (
+                                    "ksni",
+                                    "Apache-2.0",
+                                    "StatusNotifierItem D-Bus system tray",
+                                    "https://github.com/iovxw/ksni",
+                                ),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                if idx > 0 {
+                                    ui.add_space(2.0);
+                                    ui.separator();
+                                    ui.add_space(2.0);
+                                }
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(crate_name)
@@ -1543,9 +1893,46 @@ impl BmphoneApp {
                                             .size(11.0)
                                             .color(pal.accent_yaru),
                                     );
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if outline_icon_button(
+                                                ui,
+                                                &pal,
+                                                ph::ARROW_SQUARE_OUT,
+                                                26.0,
+                                                false,
+                                                false,
+                                            )
+                                            .on_hover_text(format!("Open {url}"))
+                                            .clicked()
+                                            {
+                                                ctx.open_url(OpenUrl::new_tab(url));
+                                            }
+                                        },
+                                    );
                                 });
                                 ui.label(RichText::new(desc).size(11.5).color(pal.fg_muted));
-                                ui.add_space(3.0);
+                                let short_url = url.strip_prefix("https://").unwrap_or(url);
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(short_url)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(pal.accent_yaru)
+                                                .underline(),
+                                        )
+                                        .sense(Sense::CLICK)
+                                        .truncate(),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(format!("Open {url}"))
+                                    .clicked()
+                                {
+                                    ctx.open_url(OpenUrl::new_tab(url));
+                                }
+                                ui.add_space(2.0);
                             }
                         },
                     );
@@ -1658,12 +2045,13 @@ fn gain_pct_to_db(pct: i32) -> f32 {
 
 /// Full-width gain slider (`0%..=200%`, `100%` = `0 dB` unity) with a `100%` center detent tick mark
 /// and magnetic snap around `100%` (plus double-click reset to `100%`).
-fn render_percentage_gain_slider(
+pub(super) fn render_percentage_gain_slider(
     ui: &mut Ui,
     pal: &crate::theme::GnomeYaruPalette,
     id_salt: &str,
     label: &str,
     gain_db: &mut f32,
+    auto_controlled: bool,
 ) -> bool {
     use egui::emath::GuiRounding as _;
 
@@ -1689,9 +2077,19 @@ fn render_percentage_gain_slider(
                 pal.fg_muted,
             );
 
-            let (raw_track_rect, resp) =
-                ui.allocate_exact_size(Vec2::new(slider_w, row_h), Sense::click_and_drag());
-            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let sense = if auto_controlled {
+                Sense::hover()
+            } else {
+                Sense::click_and_drag()
+            };
+            let (raw_track_rect, resp) = ui.allocate_exact_size(Vec2::new(slider_w, row_h), sense);
+            let resp = if auto_controlled {
+                resp.on_hover_text(
+                    "Controlled automatically while Auto Mic Gain is active (set Auto Mic Gain to Off for manual trim)",
+                )
+            } else {
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            };
             let ppp = ui.painter().pixels_per_point();
             let track_rect = raw_track_rect.round_to_pixels(ppp);
 
@@ -1701,17 +2099,19 @@ fn render_percentage_gain_slider(
             let rail_w = rail_right - rail_left;
             let cy = track_rect.center().y;
 
-            if resp.double_clicked() {
-                pct = 100;
-            } else if resp.dragged() || resp.clicked() {
-                if let Some(ptr) = resp.interact_pointer_pos() {
-                    let raw_pct = (((ptr.x - rail_left) / rail_w).clamp(0.0, 1.0)) * 200.0;
-                    // Magnetic sticky snap zone (`±5%`) around 100% unity gain
-                    pct = if (raw_pct - 100.0).abs() <= 5.0 {
-                        100
-                    } else {
-                        raw_pct.round().clamp(0.0, 200.0) as i32
-                    };
+            if !auto_controlled {
+                if resp.double_clicked() {
+                    pct = 100;
+                } else if resp.dragged() || resp.clicked() {
+                    if let Some(ptr) = resp.interact_pointer_pos() {
+                        let raw_pct = (((ptr.x - rail_left) / rail_w).clamp(0.0, 1.0)) * 200.0;
+                        // Magnetic sticky snap zone (`±5%`) around 100% unity gain
+                        pct = if (raw_pct - 100.0).abs() <= 5.0 {
+                            100
+                        } else {
+                            raw_pct.round().clamp(0.0, 200.0) as i32
+                        };
+                    }
                 }
             }
 
@@ -1719,7 +2119,9 @@ fn render_percentage_gain_slider(
             let mid_x = (rail_left + rail_w * 0.5).round_to_pixels(ppp);
 
             // 1. Center 100% detent tick mark (painted behind rail & knob so tips peek cleanly above/below)
-            let tick_col = if pct == 100 {
+            let tick_col = if auto_controlled {
+                pal.fg_muted.gamma_multiply(0.35)
+            } else if pct == 100 {
                 pal.accent_yaru.gamma_multiply(0.85)
             } else {
                 pal.fg_muted.gamma_multiply(0.65)
@@ -1737,10 +2139,11 @@ fn render_percentage_gain_slider(
             painter.rect_filled(rail_rect, CornerRadius::same(3), pal.bg_subtle);
 
             // 3. Circular handle
-            let knob_x = rail_left + ((pct as f32) / 200.0) * rail_w;
+            let shown_pct = if auto_controlled { 100 } else { pct };
+            let knob_x = rail_left + ((shown_pct as f32) / 200.0) * rail_w;
             let knob_center = Pos2::new(knob_x, cy);
-            let is_down = resp.is_pointer_button_down_on();
-            let is_hovered = resp.hovered();
+            let is_down = !auto_controlled && resp.is_pointer_button_down_on();
+            let is_hovered = !auto_controlled && resp.hovered();
             let knob_fill = if is_down {
                 tint_surface(
                     pal.bg_card,
@@ -1752,7 +2155,9 @@ fn render_percentage_gain_slider(
             } else {
                 pal.bg_subtle
             };
-            let knob_stroke = if is_down || is_hovered {
+            let knob_stroke = if auto_controlled {
+                Stroke::new(1.0_f32, pal.border)
+            } else if is_down || is_hovered {
                 Stroke::new(1.5_f32, pal.accent_yaru)
             } else {
                 Stroke::new(1.0_f32, lerp_color(pal.border, pal.fg_primary, 0.65))
@@ -1760,15 +2165,20 @@ fn render_percentage_gain_slider(
             painter.circle(knob_center, handle_r, knob_fill, knob_stroke);
 
             let (pct_rect, _) = ui.allocate_exact_size(Vec2::new(pct_w, row_h), Sense::hover());
-            let pct_col = if pct == 100 {
-                pal.fg_primary
+            let (right_text, pct_col) = if auto_controlled {
+                ("Auto".to_string(), pal.accent_yaru)
+            } else if pct == 100 {
+                (format!("{pct}%"), pal.fg_primary)
             } else {
-                lerp_color(pal.fg_primary, pal.accent_yaru, 0.35)
+                (
+                    format!("{pct}%"),
+                    lerp_color(pal.fg_primary, pal.accent_yaru, 0.35),
+                )
             };
             ui.painter().text(
                 Pos2::new(pct_rect.right(), pct_rect.center().y),
                 Align2::RIGHT_CENTER,
-                format!("{pct}%"),
+                right_text,
                 FontId::proportional(TOKENS.font_sub),
                 pct_col,
             );
@@ -1867,6 +2277,129 @@ fn render_linked_codec_dropdowns(
             }
         }
     }
+}
+
+fn toggle_help_topic(
+    slot: &mut Option<(AudioHelpTopic, Rect)>,
+    topic: AudioHelpTopic,
+    btn_rect: Rect,
+) {
+    if slot.is_some_and(|(cur, _)| cur == topic) {
+        *slot = None;
+    } else {
+        *slot = Some((topic, btn_rect));
+    }
+}
+
+fn render_inline_help_button(
+    ui: &mut Ui,
+    pal: &crate::theme::GnomeYaruPalette,
+    active: bool,
+    id_salt: &str,
+) -> Option<Rect> {
+    ui.push_id(("help_btn", id_salt), |ui| {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::CLICK);
+        let resp = resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Click for explanation & preset guide");
+        let hovered = resp.hovered();
+        if active || hovered {
+            let fill = if active {
+                tint_surface(
+                    pal.bg_card,
+                    pal.accent_yaru,
+                    if pal.is_dark { 0.28 } else { 0.14 },
+                )
+            } else {
+                pal.bg_subtle
+            };
+            ui.painter().circle_filled(rect.center(), 8.5, fill);
+        }
+        let col = if active || hovered {
+            pal.accent_yaru
+        } else {
+            pal.fg_muted
+        };
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            ph::QUESTION,
+            FontId::proportional(13.0),
+            col,
+        );
+        resp.clicked().then_some(rect)
+    })
+    .inner
+}
+
+fn inline_pill_selector_with_help<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    pal: &crate::theme::GnomeYaruPalette,
+    id_salt: &str,
+    label: &str,
+    help_active: bool,
+    items: &[(T, &str)],
+    current: &mut T,
+) -> (bool, Option<Rect>) {
+    let row_h = COMPACT_INPUT_HEIGHT;
+    let total_w = ui.available_width();
+    let (_, row_rect) = ui.allocate_space(Vec2::new(total_w, row_h));
+    let label_w = 112.0_f32.min((total_w * 0.38).max(68.0));
+
+    let label_rect = Rect::from_min_size(row_rect.min, Vec2::new(label_w, row_h));
+    let mut lbl_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(label_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    lbl_ui.spacing_mut().item_spacing.x = 3.0;
+    lbl_ui.add(egui::Label::new(RichText::new(label).size(13.5).color(pal.fg_muted)).truncate());
+    let help_clicked = render_inline_help_button(&mut lbl_ui, pal, help_active, id_salt);
+
+    let ctrl_left = row_rect.left() + label_w + 8.0;
+    let track_rect = Rect::from_min_max(Pos2::new(ctrl_left, row_rect.top()), row_rect.max);
+    let changed = paint_segmented_track(ui, pal, id_salt, track_rect, 10, 8, 13.5, items, current);
+    (changed, help_clicked)
+}
+
+fn labeled_control_row_with_help<R>(
+    ui: &mut Ui,
+    pal: &crate::theme::GnomeYaruPalette,
+    label: &str,
+    help_active: bool,
+    enabled: bool,
+    add_control: impl FnOnce(&mut Ui, f32) -> R,
+) -> (R, Option<Rect>) {
+    let row_h = COMPACT_INPUT_HEIGHT;
+    let total_w = ui.available_width();
+    let label_w = 112.0_f32.min((total_w * 0.38).max(68.0));
+    let ctrl_w = (total_w - label_w - 8.0).max(68.0);
+    let lbl_col = if enabled {
+        pal.fg_muted
+    } else {
+        pal.fg_muted.gamma_multiply(0.55)
+    };
+
+    let mut help_clicked = None;
+    let out = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (lbl_rect, _) = ui.allocate_exact_size(Vec2::new(label_w, row_h), Sense::hover());
+            let mut lbl_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(lbl_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            lbl_ui.spacing_mut().item_spacing.x = 3.0;
+            lbl_ui.add(egui::Label::new(RichText::new(label).size(13.5).color(lbl_col)).truncate());
+            help_clicked = render_inline_help_button(&mut lbl_ui, pal, help_active, label);
+
+            ui.spacing_mut().interact_size.y = row_h;
+            ui.add_enabled_ui(enabled, |ui| add_control(ui, ctrl_w))
+                .inner
+        })
+        .inner;
+    (out, help_clicked)
 }
 
 fn short_device_label(raw: &str) -> String {

@@ -2,7 +2,7 @@
 //! INVARIANTS: Every enabled `AccountProfile` owns an isolated `SipEngine`; answering, dialing, or focusing a call automatically places any previously active call (on the same or another account) on `SIP Hold`; secrets are registered with `AppLogBuffer` before engine startup.
 //! SAFETY_AND_RT: Drains `EngineEvent` queues via non-blocking `try_recv_event`; cleans up all worker threads deterministically on `Shutdown` or `Drop`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -86,6 +86,7 @@ pub struct PhoneController {
     logs: Arc<AppLogBuffer>,
     audio_hub: Arc<SingleFocusAudioHub>,
     audio_runtime: Option<Arc<AudioRuntime>>,
+    custom_ringtone_pcm: Option<Arc<[i16]>>,
     tray: Arc<dyn TrayBackend>,
     notifications: Arc<dyn NotificationBackend>,
     bind_ip: IpAddr,
@@ -96,6 +97,7 @@ pub struct PhoneController {
     log_filter_level: LogLevel,
     engines: HashMap<AccountId, RunningAccount>,
     failed_accounts: HashMap<AccountId, AccountRegistrationStatus>,
+    accounts_with_password: HashSet<AccountId>,
     calls: Vec<TrackedCall>,
     focused_call: Option<(AccountId, String)>,
     last_call_outcome: Option<LastCallOutcome>,
@@ -128,12 +130,26 @@ impl PhoneController {
                 accounts.iter().find(|a| a.enabled).map(|a| a.id.clone());
         }
 
+        let custom_ringtone_pcm = preferences
+            .audio
+            .custom_ringtone_path
+            .as_deref()
+            .map(std::path::Path::new)
+            .and_then(|p| bmphone_audio::decode_custom_ringtone_file(p).ok())
+            .map(|(_, _, pcm)| pcm);
+        if preferences.audio.ringtone_id == bmphone_audio::CUSTOM_RINGTONE_ID
+            && custom_ringtone_pcm.is_none()
+        {
+            preferences.audio.ringtone_id = bmphone_audio::RINGTONE_PRESETS[0].id.to_string();
+        }
+
         let mut controller = Self {
             storage: deps.storage,
             credentials: deps.credentials,
             logs: deps.logs,
             audio_hub: deps.audio_hub,
             audio_runtime: deps.audio_runtime,
+            custom_ringtone_pcm,
             tray: deps.tray,
             notifications: deps.notifications,
             bind_ip: deps.bind_ip,
@@ -144,6 +160,7 @@ impl PhoneController {
             log_filter_level: LogLevel::Info,
             engines: HashMap::new(),
             failed_accounts: HashMap::new(),
+            accounts_with_password: HashSet::new(),
             calls: Vec::new(),
             focused_call: None,
             last_call_outcome: None,
@@ -161,6 +178,14 @@ impl PhoneController {
         controller.sync_audio_preferences();
         let initial_accounts = controller.accounts.clone();
         for profile in &initial_accounts {
+            if let Ok(Some(secret)) = controller.credentials.get_sip_password(profile.id.as_str()) {
+                if !secret.expose_secret().is_empty() {
+                    controller
+                        .logs
+                        .register_secret_token(secret.expose_secret());
+                    controller.accounts_with_password.insert(profile.id.clone());
+                }
+            }
             if profile.enabled {
                 controller.start_account_engine(profile);
             }
@@ -295,7 +320,10 @@ impl PhoneController {
                     )));
                 }
                 if let Some(secret) = password {
-                    self.logs.register_secret_token(secret.expose_secret());
+                    if !secret.expose_secret().is_empty() {
+                        self.logs.register_secret_token(secret.expose_secret());
+                        self.accounts_with_password.insert(profile.id.clone());
+                    }
                     self.credentials
                         .set_sip_password(profile.id.as_str(), &secret)?;
                 }
@@ -364,6 +392,7 @@ impl PhoneController {
                 self.hangup_all_on_account(&account_id);
                 self.stop_account_engine(&account_id);
                 self.failed_accounts.remove(&account_id);
+                self.accounts_with_password.remove(&account_id);
                 let _ = self.credentials.delete_sip_password(account_id.as_str());
                 self.accounts = self.storage.remove_account(&account_id)?;
                 if self.preferences.default_outbound_account.as_ref() == Some(&account_id) {
@@ -839,6 +868,13 @@ impl PhoneController {
                 self.storage.save_preferences(&self.preferences)?;
                 Ok(None)
             }
+            UiCommand::SetLastContactGroup { group } => {
+                if self.preferences.last_contact_group != group {
+                    self.preferences.last_contact_group = group;
+                    self.storage.save_preferences(&self.preferences)?;
+                }
+                Ok(None)
+            }
             UiCommand::SetAecEnabled { enabled } => {
                 self.preferences.audio.aec3_enabled = enabled;
                 self.storage.save_preferences(&self.preferences)?;
@@ -864,6 +900,42 @@ impl PhoneController {
                     LogLevel::Info,
                     "AUDIO",
                     format!("Echo cancellation engine switched to {}", backend.label()),
+                );
+                Ok(None)
+            }
+            UiCommand::SetMicAgc { level } => {
+                self.preferences.audio.mic_agc = level;
+                self.storage.save_preferences(&self.preferences)?;
+                self.sync_audio_preferences();
+                self.logs.push(
+                    LogLevel::Info,
+                    "AUDIO",
+                    format!("Auto Mic Gain (AGC2 + limiter) -> {}", level.short_label()),
+                );
+                Ok(None)
+            }
+            UiCommand::SetMicNoiseSuppression { level } => {
+                self.preferences.audio.mic_noise_suppression = level;
+                self.storage.save_preferences(&self.preferences)?;
+                self.sync_audio_preferences();
+                self.logs.push(
+                    LogLevel::Info,
+                    "AUDIO",
+                    format!("Microphone Noise Suppression -> {}", level.short_label()),
+                );
+                Ok(None)
+            }
+            UiCommand::SetSpeakerAgc { level } => {
+                self.preferences.audio.speaker_agc = level;
+                self.storage.save_preferences(&self.preferences)?;
+                self.sync_audio_preferences();
+                self.logs.push(
+                    LogLevel::Info,
+                    "AUDIO",
+                    format!(
+                        "Speaker Voice Normalization (AGC2 + limiter) -> {}",
+                        level.short_label()
+                    ),
                 );
                 Ok(None)
             }
@@ -958,6 +1030,51 @@ impl PhoneController {
                 }
                 Ok(None)
             }
+            UiCommand::SetCustomRingtone { source_path } => {
+                let (raw_bytes, ext, pcm) =
+                    bmphone_audio::decode_custom_ringtone_file(&source_path)
+                        .map_err(CoreError::Validation)?;
+                let dest = self
+                    .storage
+                    .install_custom_ringtone_bytes(&ext, &raw_bytes)?;
+                let display_name = source_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("custom.{ext}"));
+                self.preferences.audio.custom_ringtone_path =
+                    Some(dest.to_string_lossy().into_owned());
+                self.preferences.audio.custom_ringtone_name = Some(display_name.clone());
+                self.preferences.audio.ringtone_id = bmphone_audio::CUSTOM_RINGTONE_ID.to_string();
+                self.custom_ringtone_pcm = Some(pcm);
+                self.storage.save_preferences(&self.preferences)?;
+                self.sync_audio_preferences();
+                self.logs.push(
+                    LogLevel::Info,
+                    "AUDIO",
+                    format!("Loaded custom ringtone: {display_name}"),
+                );
+                Ok(None)
+            }
+            UiCommand::ClearCustomRingtone => {
+                let _ = self.storage.clear_custom_ringtone();
+                self.preferences.audio.custom_ringtone_path = None;
+                self.preferences.audio.custom_ringtone_name = None;
+                if self.preferences.audio.ringtone_id == bmphone_audio::CUSTOM_RINGTONE_ID {
+                    self.preferences.audio.ringtone_id =
+                        bmphone_audio::RINGTONE_PRESETS[0].id.to_string();
+                }
+                self.custom_ringtone_pcm = None;
+                self.storage.save_preferences(&self.preferences)?;
+                self.sync_audio_preferences();
+                self.logs.push(
+                    LogLevel::Info,
+                    "AUDIO",
+                    "Removed custom ringtone (restored built-in preset)",
+                );
+                Ok(None)
+            }
             UiCommand::StopAudioPreview => {
                 if let Some(rt) = &self.audio_runtime {
                     rt.stop_tone_preview();
@@ -984,7 +1101,7 @@ impl PhoneController {
                     LogLevel::Info,
                     "DIAG",
                     format!(
-                        "AEC 4-WAV call auto-dump {}",
+                        "AEC 5-WAV call auto-dump {}",
                         if enabled { "enabled" } else { "disabled" }
                     ),
                 );
@@ -997,7 +1114,7 @@ impl PhoneController {
                 self.logs.push(
                     LogLevel::Info,
                     "DIAG",
-                    "Started 4-WAV AEC diagnostic dump recording",
+                    "Started 5-WAV AEC diagnostic dump recording",
                 );
                 Ok(None)
             }
@@ -1008,7 +1125,7 @@ impl PhoneController {
                 self.logs.push(
                     LogLevel::Info,
                     "DIAG",
-                    "Saving 4-WAV AEC diagnostic dump stack…",
+                    "Saving 5-WAV AEC diagnostic dump stack…",
                 );
                 Ok(None)
             }
@@ -1055,6 +1172,7 @@ impl PhoneController {
                 status,
                 local_sip_addr,
                 is_default_outbound,
+                has_password: self.accounts_with_password.contains(&profile.id),
             });
         }
 
@@ -1985,14 +2103,24 @@ impl PhoneController {
                     bmphone_audio::AecEngineKind::WebrtcAec3
                 }
             };
+            let map_lvl = |lvl: bmphone_storage::VoiceDspLevel| match lvl {
+                bmphone_storage::VoiceDspLevel::Off => bmphone_audio::DspLevel::Off,
+                bmphone_storage::VoiceDspLevel::Low => bmphone_audio::DspLevel::Low,
+                bmphone_storage::VoiceDspLevel::Medium => bmphone_audio::DspLevel::Medium,
+                bmphone_storage::VoiceDspLevel::High => bmphone_audio::DspLevel::High,
+            };
             rt.apply_settings(AudioEngineSettings {
                 input_device: a.input_device.clone(),
                 output_device: a.output_device.clone(),
                 ringtone_id: a.ringtone_id.clone(),
+                custom_ringtone_pcm: self.custom_ringtone_pcm.clone(),
                 aec3_enabled: a.aec3_enabled,
                 aec_engine,
                 mic_gain_db: a.mic_gain_db,
                 speaker_gain_db: a.speaker_gain_db,
+                mic_agc: map_lvl(a.mic_agc),
+                mic_noise_suppression: map_lvl(a.mic_noise_suppression),
+                speaker_agc: map_lvl(a.speaker_agc),
             });
         }
     }

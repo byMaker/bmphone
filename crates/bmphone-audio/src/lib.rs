@@ -12,6 +12,7 @@ pub mod resample;
 pub mod router;
 pub mod telemetry;
 pub mod tones;
+pub mod voice_dsp;
 
 pub use aec3::{Aec3Metrics, Aec3Pipeline, Aec3Tuning};
 pub use aec_backends::{AecEngineKind, MultiBackendAec};
@@ -29,7 +30,12 @@ pub use router::{
 pub use telemetry::{
     compute_frame_vis_metrics, SharedVoiceTelemetry, VoiceVisSnapshot, VIS_SPECTRUM_BANDS,
 };
-pub use tones::{dtmf_frequencies_hz, find_ringtone_preset, RingtonePreset, RINGTONE_PRESETS};
+pub use tones::{
+    decode_custom_ringtone_bytes, decode_custom_ringtone_file, dtmf_frequencies_hz,
+    find_ringtone_preset, RingtonePreset, CUSTOM_RINGTONE_ID, RINGTONE_PRESETS,
+    SUPPORTED_RINGTONE_EXTENSIONS,
+};
+pub use voice_dsp::{DspLevel, RxVoiceNormalizer, TxVoiceProcessor};
 
 /// Canonical internal voice processing sample rate (`48 000 Hz`).
 pub const CANONICAL_SAMPLE_RATE_HZ: u32 = 48_000;

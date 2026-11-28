@@ -42,15 +42,43 @@ pub(super) enum PrimaryTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSection {
     Accounts,
+    Audio,
     General,
     Logs,
     About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AudioHelpTopic {
+    MicAutoGain,
+    SpeakerAutoLevel,
+    EchoCancel,
+    NoiseSuppress,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ContactGroupTab {
     Group(String),
     Other,
+}
+
+impl ContactGroupTab {
+    pub(super) const OTHER_PREF_KEY: &'static str = "__other__";
+
+    pub(super) fn to_pref_key(&self) -> String {
+        match self {
+            Self::Group(g) => g.clone(),
+            Self::Other => Self::OTHER_PREF_KEY.to_string(),
+        }
+    }
+
+    pub(super) fn from_pref_key(raw: &str) -> Self {
+        if raw == Self::OTHER_PREF_KEY {
+            Self::Other
+        } else {
+            Self::Group(raw.to_string())
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -63,12 +91,21 @@ pub(super) struct ContactDraft {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct TransportDraftState {
+    pub(super) registrar_port: String,
+    pub(super) srtp_policy: SrtpPolicy,
+    pub(super) allow_lab_cleartext_sdes: bool,
+    pub(super) tls_accept_invalid_certs: bool,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct AccountDraft {
     pub(super) editing_id: Option<AccountId>,
     pub(super) label: String,
     pub(super) display_name: String,
     pub(super) username: String,
     pub(super) password: String,
+    pub(super) has_saved_password: bool,
     pub(super) domain: String,
     pub(super) registrar_host: String,
     pub(super) registrar_port: String,
@@ -83,6 +120,7 @@ pub(super) struct AccountDraft {
     pub(super) preferred_codecs: Vec<CodecChoice>,
     pub(super) enabled: bool,
     pub(super) do_not_disturb: bool,
+    pub(super) per_transport: [Option<TransportDraftState>; 3],
 }
 
 impl Default for AccountDraft {
@@ -93,6 +131,7 @@ impl Default for AccountDraft {
             display_name: String::new(),
             username: String::new(),
             password: String::new(),
+            has_saved_password: false,
             domain: String::new(),
             registrar_host: String::new(),
             registrar_port: "5060".to_string(),
@@ -107,7 +146,63 @@ impl Default for AccountDraft {
             preferred_codecs: CodecChoice::default_priority(),
             enabled: true,
             do_not_disturb: false,
+            per_transport: [None, None, None],
         }
+    }
+}
+
+impl AccountDraft {
+    fn transport_index(tr: SipTransportKind) -> usize {
+        match tr {
+            SipTransportKind::Udp => 0,
+            SipTransportKind::Tcp => 1,
+            SipTransportKind::Tls => 2,
+        }
+    }
+
+    /// Snapshots the active transport's port and security options into its per-protocol slot.
+    pub(super) fn save_current_transport_state(&mut self) {
+        self.per_transport[Self::transport_index(self.transport)] = Some(TransportDraftState {
+            registrar_port: self.registrar_port.clone(),
+            srtp_policy: self.srtp_policy,
+            allow_lab_cleartext_sdes: self.allow_lab_cleartext_sdes,
+            tls_accept_invalid_certs: self.tls_accept_invalid_certs,
+        });
+    }
+
+    /// Switches transport while preserving each protocol's custom port and SRTP/TLS options.
+    pub(super) fn switch_transport(&mut self, prev_tr: SipTransportKind, new_tr: SipTransportKind) {
+        self.per_transport[Self::transport_index(prev_tr)] = Some(TransportDraftState {
+            registrar_port: self.registrar_port.clone(),
+            srtp_policy: self.srtp_policy,
+            allow_lab_cleartext_sdes: self.allow_lab_cleartext_sdes,
+            tls_accept_invalid_certs: self.tls_accept_invalid_certs,
+        });
+        self.transport = new_tr;
+        if let Some(saved) = self.per_transport[Self::transport_index(new_tr)].clone() {
+            self.registrar_port = saved.registrar_port;
+            self.srtp_policy = saved.srtp_policy;
+            self.allow_lab_cleartext_sdes = saved.allow_lab_cleartext_sdes;
+            self.tls_accept_invalid_certs = saved.tls_accept_invalid_certs;
+        } else {
+            self.registrar_port = new_tr.default_port().to_string();
+            if new_tr == SipTransportKind::Tls
+                && !self.tls_accept_invalid_certs
+                && self
+                    .tls_ca_cert_pem
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                // Lab PBXs use self-signed certificates; enable automatically on TLS selection
+                // when no custom CA certificate is configured.
+                self.tls_accept_invalid_certs = true;
+            } else if new_tr != SipTransportKind::Tls
+                && self.srtp_policy == SrtpPolicy::SdesRequired
+            {
+                self.allow_lab_cleartext_sdes = true;
+            }
+        }
+        self.save_current_transport_state();
     }
 }
 
@@ -151,6 +246,9 @@ pub struct BmphoneApp {
     pub(super) dismiss_call_overlay: bool,
     pub(super) incall_aec_menu_open: bool,
     pub(super) incall_aec_pill_rect: Option<egui::Rect>,
+    pub(super) incall_voice_menu_open: bool,
+    pub(super) incall_voice_pill_rect: Option<egui::Rect>,
+    pub(super) active_audio_help: Option<(AudioHelpTopic, egui::Rect)>,
     pub(super) show_incall_dtmf: bool,
     pub(super) show_incall_transfer: bool,
     pub(super) show_transfer_keypad: bool,
@@ -181,6 +279,8 @@ pub struct BmphoneApp {
     applied_ui_scale: f32,
     pending_viewport_rescale: Option<Vec2>,
     pub(super) active_toast: Option<ActiveToast>,
+    pub(super) pending_ringtone_picker:
+        Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     last_dispatch_ms: u64,
     pub(super) allow_close_now: bool,
     last_logical_size: Vec2,
@@ -193,11 +293,16 @@ impl BmphoneApp {
         single_instance: SingleInstanceHandle,
     ) -> Self {
         let initial_mode = theme_detector.current_theme();
-        let initial_scale = controller
-            .snapshot()
+        let init_snap = controller.snapshot();
+        let initial_scale = init_snap
             .preferences
             .ui_scale
             .clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+        let initial_contact_group = init_snap
+            .preferences
+            .last_contact_group
+            .as_deref()
+            .map(ContactGroupTab::from_pref_key);
         Self {
             controller,
             theme_detector,
@@ -211,6 +316,9 @@ impl BmphoneApp {
             dismiss_call_overlay: false,
             incall_aec_menu_open: false,
             incall_aec_pill_rect: None,
+            incall_voice_menu_open: false,
+            incall_voice_pill_rect: None,
+            active_audio_help: None,
             show_incall_dtmf: false,
             show_incall_transfer: false,
             show_transfer_keypad: false,
@@ -222,7 +330,7 @@ impl BmphoneApp {
             recents_missed_indices: Vec::new(),
             contact_form_open: false,
             contact_draft: ContactDraft::default(),
-            selected_contact_group: None,
+            selected_contact_group: initial_contact_group,
             account_form_open: false,
             account_draft: AccountDraft::default(),
             log_level_filter: LogLevel::Info,
@@ -241,6 +349,7 @@ impl BmphoneApp {
             applied_ui_scale: initial_scale,
             pending_viewport_rescale: None,
             active_toast: None,
+            pending_ringtone_picker: None,
             last_dispatch_ms: 0,
             allow_close_now: false,
             last_logical_size: Vec2::new(420.0, 640.0),
@@ -413,6 +522,9 @@ impl BmphoneApp {
             self.dispatch(UiCommand::StopAudioPreview);
         }
         self.header_menu_open = false;
+        self.incall_aec_menu_open = false;
+        self.incall_voice_menu_open = false;
+        self.active_audio_help = None;
         self.allow_close_now = true;
         if !snap.preferences.close_to_tray {
             let _ = self.controller.handle_command(UiCommand::Shutdown);
@@ -508,6 +620,38 @@ impl eframe::App for BmphoneApp {
             }
         }
 
+        if let Some(rx) = self.pending_ringtone_picker.take() {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("ringtone")
+                        .to_string();
+                    match self
+                        .controller
+                        .handle_command(UiCommand::SetCustomRingtone { source_path: path })
+                    {
+                        Ok(_) => {
+                            self.last_dispatch_ms = now_ms();
+                            self.push_toast(
+                                ToastKind::Success,
+                                format!("Custom ringtone loaded: {filename}"),
+                                None,
+                            );
+                        }
+                        Err(err) => {
+                            self.push_toast(ToastKind::Error, err.to_string(), None);
+                        }
+                    }
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.pending_ringtone_picker = Some(rx);
+                }
+            }
+        }
+
         self.controller.tick();
         if self.controller.take_window_raise_request() {
             self.dismiss_call_overlay = false;
@@ -541,7 +685,7 @@ impl eframe::App for BmphoneApp {
 
         let in_audio_settings = (snap.active_calls.is_empty() || self.dismiss_call_overlay)
             && self.tab == PrimaryTab::Settings
-            && self.settings_section == SettingsSection::General;
+            && self.settings_section == SettingsSection::Audio;
         if in_audio_settings != self.was_in_audio_settings {
             self.was_in_audio_settings = in_audio_settings;
             if in_audio_settings {
@@ -556,7 +700,7 @@ impl eframe::App for BmphoneApp {
         if let Some(outcome) = snap
             .last_call_outcome
             .as_ref()
-            .filter(|o| now_ms().saturating_sub(o.ended_at_epoch_ms) < 8_000)
+            .filter(|o| now_ms().saturating_sub(o.ended_at_epoch_ms) < 16_000)
             .cloned()
         {
             if snap.active_calls.is_empty() {
@@ -640,14 +784,14 @@ impl eframe::App for BmphoneApp {
             }
         }
 
-        // Surface completed 4-WAV AEC dump stacks as a confirmation toast (dev builds only)
+        // Surface completed 5-WAV AEC dump stacks as a confirmation toast (dev builds only)
         if crate::IS_DEV_MODE && snap.aec_dump.last_saved_seq > self.aec_dump_seen_seq {
             self.aec_dump_seen_seq = snap.aec_dump.last_saved_seq;
             if let Some(ref folder) = snap.aec_dump.last_saved_folder {
                 self.push_toast(
                     ToastKind::Success,
                     format!("AEC Dump Saved ({})", snap.aec_dump.saved_count),
-                    Some(format!("{folder} · 4 WAV + meta.json")),
+                    Some(format!("{folder} · 5 WAV + meta.json")),
                 );
             }
         }
@@ -731,6 +875,9 @@ impl eframe::App for BmphoneApp {
                     } else if !snap.active_calls.is_empty() {
                         self.dismiss_call_overlay = true;
                     }
+                    self.active_audio_help = None;
+                    self.incall_aec_menu_open = false;
+                    self.incall_voice_menu_open = false;
                     self.tab = next_tab;
                 }
             });
@@ -826,6 +973,9 @@ impl eframe::App for BmphoneApp {
 
         if self.confirm_modal.is_some() {
             self.header_menu_open = false;
+            self.incall_aec_menu_open = false;
+            self.incall_voice_menu_open = false;
+            self.active_audio_help = None;
             self.render_confirm_modal_overlay(ctx);
         } else if self.header_menu_open {
             self.render_account_dropdown_overlay(ctx, &snap);
@@ -965,4 +1115,54 @@ fn install_window_resize_grips(ctx: &egui::Context) {
             }
         });
     ctx.set_cursor_icon(cursor);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_draft_preserves_custom_port_across_transport_switches() {
+        let mut draft = AccountDraft {
+            transport: SipTransportKind::Tls,
+            registrar_port: "25061".to_string(),
+            srtp_policy: SrtpPolicy::SdesRequired,
+            tls_accept_invalid_certs: true,
+            ..Default::default()
+        };
+        draft.save_current_transport_state();
+
+        draft.switch_transport(SipTransportKind::Tls, SipTransportKind::Udp);
+        assert_eq!(draft.transport, SipTransportKind::Udp);
+        assert_eq!(draft.registrar_port, "5060");
+
+        draft.registrar_port = "15060".to_string();
+        draft.save_current_transport_state();
+
+        draft.switch_transport(SipTransportKind::Udp, SipTransportKind::Tcp);
+        assert_eq!(draft.transport, SipTransportKind::Tcp);
+        assert_eq!(draft.registrar_port, "5060");
+
+        draft.switch_transport(SipTransportKind::Tcp, SipTransportKind::Tls);
+        assert_eq!(draft.transport, SipTransportKind::Tls);
+        assert_eq!(draft.registrar_port, "25061");
+        assert_eq!(draft.srtp_policy, SrtpPolicy::SdesRequired);
+
+        draft.switch_transport(SipTransportKind::Tls, SipTransportKind::Udp);
+        assert_eq!(draft.transport, SipTransportKind::Udp);
+        assert_eq!(draft.registrar_port, "15060");
+    }
+
+    #[test]
+    fn contact_group_tab_pref_key_roundtrip() {
+        assert_eq!(ContactGroupTab::Other.to_pref_key(), "__other__");
+        assert_eq!(
+            ContactGroupTab::from_pref_key("__other__"),
+            ContactGroupTab::Other
+        );
+        assert_eq!(
+            ContactGroupTab::from_pref_key("Work"),
+            ContactGroupTab::Group("Work".to_string())
+        );
+    }
 }

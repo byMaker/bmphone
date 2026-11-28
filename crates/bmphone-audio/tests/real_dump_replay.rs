@@ -1,4 +1,4 @@
-//! MODULE_CONTRACT: Exact bit-for-bit offline replay benchmark over recorded real-hardware 4-WAV + `meta.json` stacks in `artifacts/aec-dump/`.
+//! MODULE_CONTRACT: Exact bit-for-bit offline replay benchmark over recorded real-hardware 4/5-WAV + `meta.json` stacks in `artifacts/aec-dump/`.
 //! INVARIANTS: `#![forbid(unsafe_code)]`; skips gracefully if `artifacts/aec-dump` has no local recordings; verifies zero `200 Hz` WOLA hop-boundary discontinuities, zero silence crackles, stable delay lock, and echo suppression down to room floor.
 //! SAFETY_AND_RT: Offline integration test reading local diagnostic WAV dumps.
 
@@ -7,7 +7,9 @@
 use std::fs;
 use std::path::Path;
 
-use bmphone_audio::{Aec3Pipeline, AecEngineKind, MultiBackendAec};
+use bmphone_audio::{
+    Aec3Pipeline, AecEngineKind, DspLevel, MultiBackendAec, RxVoiceNormalizer, TxVoiceProcessor,
+};
 
 fn read_wav_pcm16(path: &Path) -> Vec<i16> {
     let bytes = fs::read(path).expect("read wav");
@@ -347,5 +349,122 @@ fn all_three_embedded_aec_backends_cancel_delayed_echo_and_replay_cleanly() {
             "Backend {:?} failed to cancel 120ms broadband echo: ERLE={erle_db:.1} dB",
             kind
         );
+    }
+}
+
+#[test]
+fn voice_dsp_replays_real_dumps_without_residual_echo_pumping() {
+    let base = Path::new("../../artifacts/aec-dump");
+    let alt_base = Path::new("artifacts/aec-dump");
+    let dump_root = if base.is_dir() {
+        base
+    } else if alt_base.is_dir() {
+        alt_base
+    } else {
+        return;
+    };
+
+    let mut dirs: Vec<_> = fs::read_dir(dump_root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+
+    for dir in dirs {
+        let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("dump");
+        let render_path = dir.join("01_render_ref.wav");
+        let mic_path = dir.join("02_mic_raw.wav");
+        let meta_path = dir.join("meta.json");
+        if !(render_path.is_file() && mic_path.is_file() && meta_path.is_file()) {
+            continue;
+        }
+        let rx_raw_path = dir.join("00_rx_raw.wav");
+        let rx_source = if rx_raw_path.is_file() {
+            read_wav_pcm16(&rx_raw_path)
+        } else {
+            read_wav_pcm16(&render_path)
+        };
+        let render = read_wav_pcm16(&render_path);
+        let mic = read_wav_pcm16(&mic_path);
+        let ticks = parse_ticks_schedule(&meta_path);
+
+        let mut aec = MultiBackendAec::new(AecEngineKind::BuiltIn);
+        let mut tx_high = TxVoiceProcessor::new(DspLevel::High, DspLevel::Medium, false);
+        let mut rx_med = RxVoiceNormalizer::new(DspLevel::Medium);
+
+        let mut r_cur = 0usize;
+        let mut c_cur = 0usize;
+        let mut far_hold = 0u8;
+        let mut aec_only_out = Vec::with_capacity(mic.len());
+        let mut tx_dsp_out = Vec::with_capacity(mic.len());
+
+        for (r_samp, c_blks, hint_ms) in &ticks {
+            far_hold = far_hold.saturating_sub(1);
+            if *r_samp > 0 && r_cur < render.len() {
+                let end = (r_cur + *r_samp).min(render.len());
+                let slice = &render[r_cur..end];
+                r_cur = end;
+                if dbfs(slice) > -50.0 {
+                    far_hold = 38;
+                }
+                aec.push_render_samples(slice, (*hint_ms).max(60));
+            }
+            for _ in 0..*c_blks {
+                if c_cur + 480 <= mic.len() {
+                    let mut raw_blk = [0i16; 480];
+                    raw_blk.copy_from_slice(&mic[c_cur..c_cur + 480]);
+                    c_cur += 480;
+                    let mut blk = raw_blk;
+                    aec.process_capture_10ms(&mut blk);
+                    aec_only_out.extend_from_slice(&blk);
+
+                    let raw_db = dbfs(&raw_blk);
+                    let post_db = dbfs(&blk);
+                    let far_guard = far_hold > 0 && ((raw_db - post_db) >= 4.0 || post_db < -36.0);
+                    let _ = tx_high.process_10ms(&mut blk, far_guard);
+                    tx_dsp_out.extend_from_slice(&blk);
+                }
+            }
+        }
+
+        let mut rx_norm_out = Vec::with_capacity(rx_source.len());
+        for &b in rx_source.as_chunks::<480>().0 {
+            let mut blk = b;
+            let _ = rx_med.process_10ms(&mut blk);
+            rx_norm_out.extend_from_slice(&blk);
+        }
+
+        println!(
+            "[VoiceDSP Replay {name}] RX({:.1} -> {:.1} dBFS) | TX_AEC({:.1} dBFS) -> TX_HighAGC+NS({:.1} dBFS)",
+            dbfs(&rx_source),
+            dbfs(&rx_norm_out),
+            dbfs(&aec_only_out),
+            dbfs(&tx_dsp_out),
+        );
+
+        // On dump-003 (C270 webcam + HDMI monitor speakers), 13..17s is pure far-end speaker echo
+        // and 28..31s is near-end human speech. Verify High AGC + echo guard suppresses echo while boosting speech!
+        if name.contains("dump-003") && tx_dsp_out.len() >= 31 * 48_000 {
+            let echo_in = dbfs(&mic[13 * 48_000..17 * 48_000]);
+            let echo_aec = dbfs(&aec_only_out[13 * 48_000..17 * 48_000]);
+            let echo_after_agc = dbfs(&tx_dsp_out[13 * 48_000..17 * 48_000]);
+            let near_in = dbfs(&mic[28 * 48_000..31 * 48_000]);
+            let near_after_agc = dbfs(&tx_dsp_out[28 * 48_000..31 * 48_000]);
+            println!(
+                "  [dump-003 EchoGuard] FarEcho(13..17s): raw={echo_in:.1} -> aec={echo_aec:.1} -> high_agc={echo_after_agc:.1} dBFS | NearSpeech(28..31s): raw={near_in:.1} -> high_agc={near_after_agc:.1} dBFS"
+            );
+            assert!(
+                echo_after_agc <= echo_aec + 2.5,
+                "TX High AGC pumped residual echo on {name}: aec={echo_aec:.1} dBFS, after_agc={echo_after_agc:.1} dBFS"
+            );
+            assert!(
+                near_after_agc >= near_in,
+                "TX High AGC attenuated real near-end human speech on {name}: raw={near_in:.1} dBFS, after_agc={near_after_agc:.1} dBFS"
+            );
+        }
     }
 }

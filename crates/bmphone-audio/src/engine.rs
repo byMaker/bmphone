@@ -25,6 +25,7 @@ use crate::aec_dump::{
 use crate::resample::{DriftCompensator, LinearResampler};
 use crate::router::{RealtimeAudioEndpoints, SingleFocusAudioHub, SPSC_RING_CAPACITY_SAMPLES};
 use crate::tones::{RingtonePresetId, ToneCommand, TonePlayer, RINGTONE_PRESETS};
+use crate::voice_dsp::{DspLevel, RxVoiceNormalizer, TxVoiceProcessor};
 use crate::{AEC3_SUBBLOCK_SAMPLES_10MS, CANONICAL_SAMPLE_RATE_HZ};
 
 const DSP_TICK: Duration = Duration::from_millis(10);
@@ -87,10 +88,14 @@ pub struct AudioEngineSettings {
     pub input_device: Option<String>,
     pub output_device: Option<String>,
     pub ringtone_id: String,
+    pub custom_ringtone_pcm: Option<Arc<[i16]>>,
     pub aec3_enabled: bool,
     pub aec_engine: AecEngineKind,
     pub mic_gain_db: f32,
     pub speaker_gain_db: f32,
+    pub mic_agc: DspLevel,
+    pub mic_noise_suppression: DspLevel,
+    pub speaker_agc: DspLevel,
 }
 
 impl Default for AudioEngineSettings {
@@ -99,10 +104,14 @@ impl Default for AudioEngineSettings {
             input_device: None,
             output_device: None,
             ringtone_id: RINGTONE_PRESETS[0].id.to_string(),
+            custom_ringtone_pcm: None,
             aec3_enabled: false,
             aec_engine: AecEngineKind::BuiltIn,
             mic_gain_db: 6.0,
             speaker_gain_db: 0.0,
+            mic_agc: DspLevel::Off,
+            mic_noise_suppression: DspLevel::Off,
+            speaker_agc: DspLevel::Off,
         }
     }
 }
@@ -554,6 +563,8 @@ struct ActiveOutputStream {
     voice_epoch: Arc<AtomicU32>,
     observed_period_48k: Arc<AtomicU32>,
     tone_cmd_tx: Producer<ToneCommand>,
+    custom_pcm_tx: Producer<Option<Arc<[i16]>>>,
+    retired_pcm_rx: Consumer<Arc<[i16]>>,
     tone_playing: Arc<AtomicBool>,
     alert_gain_q1000: Arc<AtomicU16>,
 }
@@ -568,6 +579,8 @@ struct OutputMixerState {
     voice_primed: bool,
     cb_index: u32,
     tone_cmd_rx: Consumer<ToneCommand>,
+    custom_pcm_rx: Consumer<Option<Arc<[i16]>>>,
+    retired_pcm_tx: Producer<Arc<[i16]>>,
     tone_player: TonePlayer,
     tone_playing: Arc<AtomicBool>,
     alert_gain_q1000: Arc<AtomicU16>,
@@ -586,9 +599,12 @@ impl OutputMixerState {
         voice_epoch: Arc<AtomicU32>,
         observed_period_48k: Arc<AtomicU32>,
         tone_cmd_rx: Consumer<ToneCommand>,
+        custom_pcm_rx: Consumer<Option<Arc<[i16]>>>,
+        retired_pcm_tx: Producer<Arc<[i16]>>,
         tone_playing: Arc<AtomicBool>,
         alert_gain_q1000: Arc<AtomicU16>,
         warmup_samples: u32,
+        initial_custom_pcm: Option<Arc<[i16]>>,
     ) -> Self {
         Self {
             out_rate_hz: out_rate_hz.max(8_000),
@@ -600,7 +616,12 @@ impl OutputMixerState {
             voice_primed: false,
             cb_index: 0,
             tone_cmd_rx,
-            tone_player: TonePlayer::with_stream_warmup(warmup_samples),
+            custom_pcm_rx,
+            retired_pcm_tx,
+            tone_player: TonePlayer::with_stream_warmup_and_custom(
+                warmup_samples,
+                initial_custom_pcm,
+            ),
             tone_playing,
             alert_gain_q1000,
             resampler: LinearResampler::new(CANONICAL_SAMPLE_RATE_HZ, out_rate_hz),
@@ -671,6 +692,11 @@ impl OutputMixerState {
     }
 
     fn render_mono_frames(&mut self, out_frames: &mut [i16]) {
+        while let Ok(next_pcm) = self.custom_pcm_rx.pop() {
+            if let Some(old_arc) = self.tone_player.replace_custom_pcm(next_pcm) {
+                let _ = self.retired_pcm_tx.push(old_arc);
+            }
+        }
         while let Ok(cmd) = self.tone_cmd_rx.pop() {
             self.tone_player.apply_command(cmd);
         }
@@ -801,6 +827,13 @@ fn run_dsp_worker(
     let mut voice_fade_pos: usize = 0;
     let mut monitor_active = false;
     let mut aec3 = MultiBackendAec::new(settings.aec_engine);
+    let mut tx_dsp = TxVoiceProcessor::new(
+        settings.mic_agc,
+        settings.mic_noise_suppression,
+        !settings.aec3_enabled,
+    );
+    let mut rx_dsp = RxVoiceNormalizer::new(settings.speaker_agc);
+    let mut far_render_hold_ticks: u8 = 0;
     let mut in_resampler = LinearResampler::new(CANONICAL_SAMPLE_RATE_HZ, CANONICAL_SAMPLE_RATE_HZ);
     let mut in_drift = DriftCompensator::with_bounds(160, 6_720);
     let mut out_drift = DriftCompensator::with_bounds(1_440, 3_840);
@@ -851,6 +884,20 @@ fn run_dsp_worker(
                         aec3.set_kind(next.aec_engine);
                     } else if next.aec3_enabled != settings.aec3_enabled {
                         aec3.reset();
+                    }
+                    tx_dsp.set_mode(
+                        next.mic_agc,
+                        next.mic_noise_suppression,
+                        !(call_state.voice_active && next.aec3_enabled),
+                    );
+                    rx_dsp.set_level(next.speaker_agc);
+                    let custom_changed = next.custom_ringtone_pcm.as_ref().map(Arc::as_ptr)
+                        != settings.custom_ringtone_pcm.as_ref().map(Arc::as_ptr);
+                    if custom_changed {
+                        if let Some(out) = active_output.as_mut() {
+                            while out.retired_pcm_rx.pop().is_ok() {}
+                            let _ = out.custom_pcm_tx.push(next.custom_ringtone_pcm.clone());
+                        }
                     }
                     if next.ringtone_id != settings.ringtone_id
                         && active_call_alert == AlertToneMode::IncomingRingtone
@@ -1000,6 +1047,14 @@ fn run_dsp_worker(
         // Transition edge handling for active call voice session.
         if call_state.voice_active && !prev_voice_active {
             aec3.reset();
+            tx_dsp.set_mode(
+                settings.mic_agc,
+                settings.mic_noise_suppression,
+                !settings.aec3_enabled,
+            );
+            tx_dsp.reset();
+            rx_dsp.reset();
+            far_render_hold_ticks = 0;
             in_drift.reset();
             out_drift.reset();
             voice_fade_pos = 0;
@@ -1023,6 +1078,10 @@ fn run_dsp_worker(
             }
             shared.aec_dump.set_recording_progress(false, 0);
             aec3.reset();
+            tx_dsp.set_mode(settings.mic_agc, settings.mic_noise_suppression, true);
+            tx_dsp.reset();
+            rx_dsp.reset();
+            far_render_hold_ticks = 0;
             in_drift.reset();
             out_drift.reset();
             voice_fade_pos = 0;
@@ -1106,6 +1165,7 @@ fn run_dsp_worker(
                         &host,
                         settings.output_device.as_deref(),
                         initial_alert_gain,
+                        settings.custom_ringtone_pcm.clone(),
                     ) {
                         if let Some(cmd) = pending_tone_cmd.take() {
                             let _ = stream.tone_cmd_tx.push(cmd);
@@ -1144,7 +1204,8 @@ fn run_dsp_worker(
         }
         prev_want_voice_out = want_voice_out;
 
-        if let Some(out) = active_output.as_ref() {
+        if let Some(out) = active_output.as_mut() {
+            while out.retired_pcm_rx.pop().is_ok() {}
             out.voice_epoch
                 .store(voice_epoch_counter, Ordering::Release);
             out.voice_active.store(want_voice_out, Ordering::Release);
@@ -1152,10 +1213,13 @@ fn run_dsp_worker(
             out_drift.set_bounds(q_obs + 960, q_obs + 3_360);
         }
 
-        // 1. Pull far-end voice playback (`speaker_rx` -> `Speaker Gain` -> `AEC3 render ref` -> `cpal voice_tx`).
+        // 1. Pull far-end voice playback (`speaker_rx` -> `00_rx_raw` -> `RxVoiceNormalizer` -> `Speaker Gain` -> `AEC3 render ref` & `01_render_ref` -> `cpal voice_tx`).
         // `OutputMixerState` gates consumption inside the RT callback until `voice_rx >= Q_48 + 1_920` after `cb[00]`.
+        far_render_hold_ticks = far_render_hold_ticks.saturating_sub(1);
+        let mut tick_rx_raw_samples = 0u16;
         let mut tick_render_samples = 0u16;
         let mut tick_delay_hint_ms = 0u16;
+        let mut tick_rx_gain_db_x10 = 0i16;
         if let Some(ep) = endpoints.as_mut() {
             if call_state.voice_active {
                 if active_output.is_some() {
@@ -1168,11 +1232,22 @@ fn run_dsp_worker(
                             break;
                         }
                         pulled_blocks += 1;
+                        if dump_recorder.is_recording() {
+                            dump_recorder.push_rx_raw_samples(&far_block);
+                            tick_rx_raw_samples = tick_rx_raw_samples
+                                .saturating_add(AEC3_SUBBLOCK_SAMPLES_10MS as u16);
+                        }
+                        // Normalize incoming voice BEFORE speaker gain and AEC render reference so AEC sees exact speaker waveform.
+                        tick_rx_gain_db_x10 = rx_dsp.process_10ms(&mut far_block);
                         apply_speaker_gain_and_onset_fade(
                             &mut far_block,
                             spk_gain_q8,
                             &mut voice_fade_pos,
                         );
+                        if block_dbfs_10ms(&far_block) > -50.0 {
+                            // 380 ms acoustic delay + RT60 room reverb hold for residual-echo AGC guard.
+                            far_render_hold_ticks = 38;
+                        }
                         let out_fill_samples = active_output
                             .as_ref()
                             .map(|o| VOICE_OUT_RING_CAPACITY.saturating_sub(o.voice_tx.slots()))
@@ -1242,8 +1317,10 @@ fn run_dsp_worker(
             }
         }
 
-        // 3. Drain `cpal` raw input, resample to 48 kHz, run `AEC3`, apply Mic Gain, compute VU & feed `mic_tx` / Mic Test.
+        // 3. Drain `cpal` raw input, resample to 48 kHz, run `AEC3`, apply `TxVoiceProcessor` / Mic Gain, compute VU & feed `mic_tx` / Mic Test.
         let mut tick_capture_blocks = 0u8;
+        let mut tick_far_echo_guard = false;
+        let mut tick_tx_gain_db_x10 = 0i16;
         let is_muted_now = hub.is_muted();
         if let Some(inp) = active_input.as_mut() {
             let raw_read = pop_consumer(&mut inp.hw_in_rx, &mut hw_raw_scratch);
@@ -1290,10 +1367,21 @@ fn run_dsp_worker(
 
                 let post_aec_copy = block;
 
+                let aec_active = call_state.voice_active && settings.aec3_enabled;
+                let far_echo_guard = aec_active
+                    && settings.mic_agc.is_active()
+                    && far_render_hold_ticks > 0
+                    && is_far_echo_dominated(&raw_mic_copy, &post_aec_copy);
+                tick_far_echo_guard |= far_echo_guard;
+
                 if mic_gain_q8 == 0 {
                     block.fill(0);
-                } else if (mic_gain_q8 as i32 - 256).abs() > 2 {
-                    condition_mic_frame(&mut block, 0, mic_gain_q8);
+                } else {
+                    // Bypass manual Mic Gain soft-limiter when Auto Mic Gain is active so AGC2 receives unclipped linear PCM.
+                    if !settings.mic_agc.is_active() && (mic_gain_q8 as i32 - 256).abs() > 2 {
+                        condition_mic_frame(&mut block, 0, mic_gain_q8);
+                    }
+                    tick_tx_gain_db_x10 = tx_dsp.process_10ms(&mut block, far_echo_guard);
                 }
 
                 if dump_recorder.is_recording() {
@@ -1348,7 +1436,7 @@ fn run_dsp_worker(
         }
 
         if dump_recorder.is_recording() {
-            if tick_render_samples > 0 || tick_capture_blocks > 0 {
+            if tick_render_samples > 0 || tick_capture_blocks > 0 || tick_rx_raw_samples > 0 {
                 let (_lag, fg_conv, lin_db, tot_db, dt_p) = aec3.debug_state();
                 let est_ms = aec3.metrics(0).delay_ms;
                 dump_recorder.push_tick(AecDumpTick {
@@ -1362,6 +1450,18 @@ fn run_dsp_worker(
                     fg_converged: fg_conv,
                     aec3_enabled: settings.aec3_enabled,
                     mic_muted: is_muted_now,
+                    rx_raw_samples: tick_rx_raw_samples,
+                    mic_agc_lvl: settings.mic_agc.code(),
+                    mic_ns_lvl: settings.mic_noise_suppression.code(),
+                    spk_agc_lvl: settings.speaker_agc.code(),
+                    far_echo_guard: tick_far_echo_guard,
+                    tx_gain_db_x10: tick_tx_gain_db_x10,
+                    rx_gain_db_x10: tick_rx_gain_db_x10,
+                    aec_backend_code: settings.aec_engine.code(),
+                    mic_gain_db_x10: (settings.mic_gain_db.clamp(-60.0, 24.0) * 10.0).round()
+                        as i16,
+                    spk_gain_db_x10: (settings.speaker_gain_db.clamp(-60.0, 24.0) * 10.0).round()
+                        as i16,
                 });
             }
             if dump_recorder.is_full() {
@@ -1415,9 +1515,35 @@ fn build_dump_meta(
         speaker_gain_db: settings.speaker_gain_db,
         aec3_enabled_initial: settings.aec3_enabled,
         aec_backend: settings.aec_engine.id_str(),
+        mic_agc_level: settings.mic_agc.id_str(),
+        mic_ns_level: settings.mic_noise_suppression.id_str(),
+        speaker_agc_level: settings.speaker_agc.id_str(),
         in_drift_adjustments: 0,
         out_drift_adjustments: 0,
     }
+}
+
+#[inline]
+fn block_dbfs_10ms(samples: &[i16; AEC3_SUBBLOCK_SAMPLES_10MS]) -> f32 {
+    let mut sum_sq = 0.0_f64;
+    for &s in samples {
+        let f = f64::from(s) / 32_768.0;
+        sum_sq += f * f;
+    }
+    let ms = sum_sq / (AEC3_SUBBLOCK_SAMPLES_10MS as f64);
+    (10.0 * ms.max(1e-10).log10()) as f32
+}
+
+/// Backend-agnostic far-end single-talk detector: while speaker echo is in flight (`far_render_hold_ticks > 0`),
+/// treats a frame as residual-echo-dominated whenever `AEC` subtracted `>= 4.0 dB` of echo energy OR post-AEC level is below `-36 dBFS`.
+#[inline]
+fn is_far_echo_dominated(
+    raw_mic: &[i16; AEC3_SUBBLOCK_SAMPLES_10MS],
+    post_aec: &[i16; AEC3_SUBBLOCK_SAMPLES_10MS],
+) -> bool {
+    let raw_db = block_dbfs_10ms(raw_mic);
+    let post_db = block_dbfs_10ms(post_aec);
+    (raw_db - post_db) >= 4.0 || post_db < -36.0
 }
 
 fn dispatch_tone_cmd(
@@ -1665,6 +1791,7 @@ fn open_output_stream(
     host: &Host,
     preferred: Option<&str>,
     initial_alert_gain_q1000: u16,
+    initial_custom_pcm: Option<Arc<[i16]>>,
 ) -> Option<ActiveOutputStream> {
     let device = find_output_device(host, preferred)?;
     let default_cfg = device.default_output_config().ok();
@@ -1702,6 +1829,8 @@ fn open_output_stream(
         let observed_period_48k = Arc::new(AtomicU32::new(AEC3_SUBBLOCK_SAMPLES_10MS as u32));
 
         let (tone_cmd_tx, tone_cmd_rx) = RingBuffer::new(TONE_CMD_RING_CAPACITY);
+        let (custom_pcm_tx, custom_pcm_rx) = RingBuffer::new(8);
+        let (retired_pcm_tx, retired_pcm_rx) = RingBuffer::new(8);
         let tone_playing = Arc::new(AtomicBool::new(false));
         let alert_gain_q1000 = Arc::new(AtomicU16::new(initial_alert_gain_q1000));
 
@@ -1718,9 +1847,12 @@ fn open_output_stream(
             Arc::clone(&voice_epoch),
             Arc::clone(&observed_period_48k),
             tone_cmd_rx,
+            custom_pcm_rx,
+            retired_pcm_tx,
             Arc::clone(&tone_playing),
             Arc::clone(&alert_gain_q1000),
             OUTPUT_STREAM_WARMUP_SAMPLES,
+            initial_custom_pcm.clone(),
         );
 
         let built = match sample_format {
@@ -1762,6 +1894,8 @@ fn open_output_stream(
                     voice_epoch,
                     observed_period_48k,
                     tone_cmd_tx,
+                    custom_pcm_tx,
+                    retired_pcm_rx,
                     tone_playing,
                     alert_gain_q1000,
                 });
@@ -2115,6 +2249,8 @@ mod tests {
             let observed_period_48k = Arc::new(AtomicU32::new(480));
 
             let (mut tone_cmd_tx, tone_cmd_rx) = RingBuffer::new(TONE_CMD_RING_CAPACITY);
+            let (_custom_tx, custom_rx) = RingBuffer::new(8);
+            let (retired_tx, _retired_rx) = RingBuffer::new(8);
             let tone_playing = Arc::new(AtomicBool::new(false));
             let alert_gain_q1000 = Arc::new(AtomicU16::new(1_000));
 
@@ -2125,9 +2261,12 @@ mod tests {
                 Arc::clone(&voice_epoch),
                 Arc::clone(&observed_period_48k),
                 tone_cmd_rx,
+                custom_rx,
+                retired_tx,
                 Arc::clone(&tone_playing),
                 Arc::clone(&alert_gain_q1000),
                 OUTPUT_STREAM_WARMUP_SAMPLES,
+                None,
             );
 
             // 1. MinimalDroplet cold start under PipeWire 2 x 1024 startup burst + steady 1024 callbacks.
@@ -2227,6 +2366,8 @@ mod tests {
             let voice_epoch = Arc::new(AtomicU32::new(1));
             let observed_period_48k = Arc::new(AtomicU32::new(480));
             let (_tone_tx, tone_rx) = RingBuffer::new(TONE_CMD_RING_CAPACITY);
+            let (_custom_tx, custom_rx) = RingBuffer::new(8);
+            let (retired_tx, _retired_rx) = RingBuffer::new(8);
             let tone_playing = Arc::new(AtomicBool::new(false));
             let alert_gain_q1000 = Arc::new(AtomicU16::new(1_000));
 
@@ -2237,9 +2378,12 @@ mod tests {
                 Arc::clone(&voice_epoch),
                 Arc::clone(&observed_period_48k),
                 tone_rx,
+                custom_rx,
+                retired_tx,
                 tone_playing,
                 alert_gain_q1000,
                 OUTPUT_STREAM_WARMUP_SAMPLES,
+                None,
             );
 
             let omega = 2.0 * std::f64::consts::PI * 1004.0 / 48_000.0;

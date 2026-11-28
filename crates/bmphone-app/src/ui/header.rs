@@ -28,7 +28,25 @@ impl BmphoneApp {
             let enabled_accounts: Vec<_> =
                 snap.accounts.iter().filter(|a| a.profile.enabled).collect();
             let (dot_color, pill_text) = if snap.preferences.do_not_disturb {
-                (pal.red_danger, "Do Not Disturb".to_string())
+                let dnd_col = if snap.online_account_count > 0 {
+                    pal.blue_peer
+                } else if enabled_accounts.iter().any(|a| {
+                    matches!(
+                        a.status,
+                        AccountRegistrationStatus::Registering
+                            | AccountRegistrationStatus::Unregistering
+                    )
+                }) {
+                    pal.amber_warn
+                } else if enabled_accounts
+                    .iter()
+                    .any(|a| matches!(a.status, AccountRegistrationStatus::Failed { .. }))
+                {
+                    pal.red_danger
+                } else {
+                    pal.fg_muted
+                };
+                (dnd_col, "Do Not Disturb".to_string())
             } else if snap.accounts.is_empty() {
                 (pal.fg_muted, "Add SIP Account".to_string())
             } else if enabled_accounts.is_empty() {
@@ -46,17 +64,7 @@ impl BmphoneApp {
                     .or_else(|| enabled_accounts.first().copied());
 
                 if let Some(acc) = default_acc {
-                    let c = if acc.profile.do_not_disturb {
-                        pal.red_danger
-                    } else {
-                        match acc.status {
-                            AccountRegistrationStatus::Registered { .. } => pal.green_online,
-                            AccountRegistrationStatus::Registering
-                            | AccountRegistrationStatus::Unregistering => pal.amber_warn,
-                            AccountRegistrationStatus::Failed { .. } => pal.red_danger,
-                            AccountRegistrationStatus::Disabled => pal.fg_muted,
-                        }
-                    };
+                    let c = account_dot_color(&pal, &acc.status, acc.profile.do_not_disturb);
                     let short_lbl = truncate_with_dots(&acc.profile.label, 18);
                     let txt = if acc.profile.do_not_disturb {
                         format!("{short_lbl} · DND")
@@ -85,6 +93,11 @@ impl BmphoneApp {
             self.header_pill_rect = Some(raw_rect);
             if pill_resp.clicked() {
                 self.header_menu_open = !self.header_menu_open;
+                if self.header_menu_open {
+                    self.incall_aec_menu_open = false;
+                    self.incall_voice_menu_open = false;
+                    self.active_audio_help = None;
+                }
             }
 
             let drag_w = (ui.available_width() - right_reserve).max(8.0);
@@ -219,23 +232,7 @@ impl BmphoneApp {
                                 for acc in enabled_accounts {
                                     let dnd_on = acc.profile.do_not_disturb
                                         || snap.preferences.do_not_disturb;
-                                    let status_color = if dnd_on {
-                                        pal.red_danger
-                                    } else {
-                                        match acc.status {
-                                            AccountRegistrationStatus::Registered { .. } => {
-                                                pal.green_online
-                                            }
-                                            AccountRegistrationStatus::Registering
-                                            | AccountRegistrationStatus::Unregistering => {
-                                                pal.amber_warn
-                                            }
-                                            AccountRegistrationStatus::Failed { .. } => {
-                                                pal.red_danger
-                                            }
-                                            AccountRegistrationStatus::Disabled => pal.fg_muted,
-                                        }
-                                    };
+                                    let status_color = account_dot_color(&pal, &acc.status, dnd_on);
                                     let is_active = active_id == Some(&acc.profile.id);
                                     let can_switch = multi_accounts && !is_active;
                                     let state_str = if dnd_on {
@@ -350,5 +347,26 @@ impl BmphoneApp {
         if esc_pressed || (pointer_pressed && !area_resp.rect.contains(pointer_pos) && !on_pill) {
             self.header_menu_open = false;
         }
+    }
+}
+
+fn account_dot_color(
+    pal: &crate::theme::GnomeYaruPalette,
+    status: &AccountRegistrationStatus,
+    dnd: bool,
+) -> Color32 {
+    match status {
+        AccountRegistrationStatus::Registered { .. } => {
+            if dnd {
+                pal.blue_peer
+            } else {
+                pal.green_online
+            }
+        }
+        AccountRegistrationStatus::Registering | AccountRegistrationStatus::Unregistering => {
+            pal.amber_warn
+        }
+        AccountRegistrationStatus::Failed { .. } => pal.red_danger,
+        AccountRegistrationStatus::Disabled => pal.fg_muted,
     }
 }

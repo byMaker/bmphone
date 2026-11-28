@@ -24,8 +24,9 @@ pub use desktop::{
 };
 pub use fonts::{load_linux_ui_fonts, SystemUiFonts};
 pub use linux_dbus::{
-    acquire_or_forward_single_instance, has_status_notifier_watcher, InstanceWakeEvent,
-    LinuxNotificationBackend, LinuxThemeDetector, SingleInstanceHandle, SingleInstanceOutcome,
+    acquire_or_forward_single_instance, has_status_notifier_watcher, spawn_ringtone_file_picker,
+    InstanceWakeEvent, LinuxNotificationBackend, LinuxThemeDetector, SingleInstanceHandle,
+    SingleInstanceOutcome,
 };
 pub use linux_tray::LinuxTrayBackend;
 pub use localtime::{format_call_timestamp_compact, format_call_timestamp_full, LocalDateTime};

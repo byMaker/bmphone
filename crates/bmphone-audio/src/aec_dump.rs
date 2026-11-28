@@ -1,4 +1,4 @@
-//! MODULE_CONTRACT: Pre-allocated 4-channel (`01_render_ref.wav`, `02_mic_raw.wav`, `03_aec_out.wav`, `04_tx_final.wav`) + `meta.json` diagnostic audio dump recorder (`AecDumpRecorder`) stacked by local timestamp & sequential ID (`YYYY-MM-DD_HH-MM-SS_dump-NNN`).
+//! MODULE_CONTRACT: Pre-allocated 5-channel (`00_rx_raw.wav`, `01_render_ref.wav`, `02_mic_raw.wav`, `03_aec_out.wav`, `04_tx_final.wav`) + `meta.json` diagnostic audio dump recorder (`AecDumpRecorder`) stacked by local timestamp & sequential ID (`YYYY-MM-DD_HH-MM-SS_dump-NNN`).
 //! INVARIANTS: `#![forbid(unsafe_code)]`; pre-allocates full `120 s` PCM capacity on `start` so `10 ms` DSP ticks perform zero heap reallocations and zero disk syscalls; flushes WAV + JSON files asynchronously on a background saver thread.
 //! SAFETY_AND_RT: Never touched inside `cpal` RT callbacks; invoked strictly from the `10 ms` DSP worker with O(1) slice copies.
 
@@ -17,7 +17,7 @@ pub const MAX_AEC_DUMP_SECONDS: usize = 120;
 const MAX_DUMP_SAMPLES: usize = (CANONICAL_SAMPLE_RATE_HZ as usize) * MAX_AEC_DUMP_SECONDS;
 const MAX_DUMP_TICKS: usize = MAX_AEC_DUMP_SECONDS * 120;
 
-/// Immutable UI/controller snapshot of the diagnostic AEC 4-WAV dump subsystem.
+/// Immutable UI/controller snapshot of the diagnostic AEC 5-WAV dump subsystem.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AecDumpStatus {
     pub auto_record_calls: bool,
@@ -96,7 +96,8 @@ impl SharedAecDumpState {
     }
 }
 
-/// Per-`10 ms`-tick execution record enabling exact bit-for-bit offline replay of `Aec3Pipeline`.
+/// Per-`10 ms`-tick execution record enabling exact bit-for-bit offline replay of `Aec3Pipeline`
+/// and full live-switch inspection of `RxVoiceNormalizer` and `TxVoiceProcessor`.
 #[derive(Debug, Clone, Copy)]
 pub struct AecDumpTick {
     pub render_samples: u16,
@@ -109,9 +110,19 @@ pub struct AecDumpTick {
     pub fg_converged: bool,
     pub aec3_enabled: bool,
     pub mic_muted: bool,
+    pub rx_raw_samples: u16,
+    pub mic_agc_lvl: u8,
+    pub mic_ns_lvl: u8,
+    pub spk_agc_lvl: u8,
+    pub far_echo_guard: bool,
+    pub tx_gain_db_x10: i16,
+    pub rx_gain_db_x10: i16,
+    pub aec_backend_code: u8,
+    pub mic_gain_db_x10: i16,
+    pub spk_gain_db_x10: i16,
 }
 
-/// Session metadata captured alongside the 4 mono `48 kHz` WAV streams.
+/// Session metadata captured alongside the 5 mono `48 kHz` WAV streams.
 #[derive(Debug, Clone)]
 pub struct AecDumpMeta {
     pub started_epoch_ms: u64,
@@ -123,13 +134,17 @@ pub struct AecDumpMeta {
     pub speaker_gain_db: f32,
     pub aec3_enabled_initial: bool,
     pub aec_backend: &'static str,
+    pub mic_agc_level: &'static str,
+    pub mic_ns_level: &'static str,
+    pub speaker_agc_level: &'static str,
     pub in_drift_adjustments: u32,
     pub out_drift_adjustments: u32,
 }
 
-/// Completed in-memory 4-stream recording handed off to a background thread for disk persistence.
+/// Completed in-memory 5-stream recording handed off to a background thread for disk persistence.
 pub struct AecDumpPayload {
     pub meta: AecDumpMeta,
+    pub rx_raw: Vec<i16>,
     pub render_ref: Vec<i16>,
     pub mic_raw: Vec<i16>,
     pub aec_out: Vec<i16>,
@@ -171,16 +186,28 @@ impl AecDumpRecorder {
         })
     }
 
-    /// Pre-allocates all 4 `48 kHz` PCM buffers (`120 s` capacity) up front before recording starts.
+    /// Pre-allocates all 5 `48 kHz` PCM buffers (`120 s` capacity) up front before recording starts.
     pub fn start(&mut self, meta: AecDumpMeta) {
         self.active = Some(AecDumpPayload {
             meta,
+            rx_raw: Vec::with_capacity(MAX_DUMP_SAMPLES),
             render_ref: Vec::with_capacity(MAX_DUMP_SAMPLES),
             mic_raw: Vec::with_capacity(MAX_DUMP_SAMPLES),
             aec_out: Vec::with_capacity(MAX_DUMP_SAMPLES),
             tx_final: Vec::with_capacity(MAX_DUMP_SAMPLES),
             ticks: Vec::with_capacity(MAX_DUMP_TICKS),
         });
+    }
+
+    #[inline]
+    pub fn push_rx_raw_samples(&mut self, samples: &[i16]) {
+        if let Some(ref mut p) = self.active {
+            let rem = MAX_DUMP_SAMPLES.saturating_sub(p.rx_raw.len());
+            let n = samples.len().min(rem);
+            if n > 0 {
+                p.rx_raw.extend_from_slice(&samples[..n]);
+            }
+        }
     }
 
     #[inline]
@@ -260,7 +287,7 @@ pub fn spawn_save_aec_dump(payload: AecDumpPayload, shared: Arc<SharedAecDumpSta
         });
 }
 
-/// Writes `01_render_ref.wav`, `02_mic_raw.wav`, `03_aec_out.wav`, `04_tx_final.wav`, and `meta.json`
+/// Writes `00_rx_raw.wav`, `01_render_ref.wav`, `02_mic_raw.wav`, `03_aec_out.wav`, `04_tx_final.wav`, and `meta.json`
 /// into a new unique `<base_dir>/YYYY-MM-DD_HH-MM-SS_dump-NNN/` directory, returning its folder name.
 pub fn write_aec_dump_stack(base_dir: &Path, payload: &AecDumpPayload) -> std::io::Result<String> {
     fs::create_dir_all(base_dir)?;
@@ -270,6 +297,11 @@ pub fn write_aec_dump_stack(base_dir: &Path, payload: &AecDumpPayload) -> std::i
     let stack_dir = base_dir.join(&folder_name);
     fs::create_dir_all(&stack_dir)?;
 
+    write_wav_mono_16bit(
+        &stack_dir.join("00_rx_raw.wav"),
+        CANONICAL_SAMPLE_RATE_HZ,
+        &payload.rx_raw,
+    )?;
     write_wav_mono_16bit(
         &stack_dir.join("01_render_ref.wav"),
         CANONICAL_SAMPLE_RATE_HZ,
@@ -374,6 +406,77 @@ fn json_escape(raw: &str) -> String {
     out
 }
 
+fn lvl_name(code: u8) -> &'static str {
+    match code {
+        0 => "off",
+        1 => "low",
+        2 => "med",
+        _ => "high",
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TimelineState {
+    aec_on: bool,
+    aec_backend_code: u8,
+    mic_muted: bool,
+    mic_agc_lvl: u8,
+    mic_ns_lvl: u8,
+    spk_agc_lvl: u8,
+    mic_gain_db_x10: i16,
+    spk_gain_db_x10: i16,
+}
+
+fn build_timeline_entries(ticks: &[AecDumpTick]) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut rx_sample: u64 = 0;
+    let mut tx_sample: u64 = 0;
+    let mut prev_state: Option<TimelineState> = None;
+
+    for (idx, t) in ticks.iter().enumerate() {
+        let state = TimelineState {
+            aec_on: t.aec3_enabled,
+            aec_backend_code: t.aec_backend_code,
+            mic_muted: t.mic_muted,
+            mic_agc_lvl: t.mic_agc_lvl,
+            mic_ns_lvl: t.mic_ns_lvl,
+            spk_agc_lvl: t.spk_agc_lvl,
+            mic_gain_db_x10: t.mic_gain_db_x10,
+            spk_gain_db_x10: t.spk_gain_db_x10,
+        };
+        if idx == 0 || prev_state != Some(state) {
+            let sec = (tx_sample.max(rx_sample) as f64) / 48_000.0;
+            let aec_str = if !t.aec3_enabled {
+                "off"
+            } else {
+                match t.aec_backend_code {
+                    0 => "built_in",
+                    1 => "sonora",
+                    _ => "webrtc_aec3",
+                }
+            };
+            let mic_gain_str = if t.mic_agc_lvl > 0 {
+                format!("auto({:+.1}dB)", f32::from(t.mic_gain_db_x10) / 10.0)
+            } else {
+                format!("{:+.1}dB", f32::from(t.mic_gain_db_x10) / 10.0)
+            };
+            let spk_gain_str = format!("{:+.1}dB", f32::from(t.spk_gain_db_x10) / 10.0);
+            entries.push(format!(
+                "{sec:06.2}s (rx={rx_sample}, tx={tx_sample}): aec={aec_str}, mute={}, mic_gain={mic_gain_str}, mic_agc={}, ns={}, spk_gain={spk_gain_str}, spk_agc={}",
+                if t.mic_muted { "on" } else { "off" },
+                lvl_name(t.mic_agc_lvl),
+                lvl_name(t.mic_ns_lvl),
+                lvl_name(t.spk_agc_lvl),
+            ));
+            prev_state = Some(state);
+        }
+        rx_sample = rx_sample.saturating_add(u64::from(t.rx_raw_samples));
+        tx_sample = tx_sample.saturating_add(u64::from(t.capture_blocks) * 480);
+    }
+
+    entries
+}
+
 fn write_meta_json(
     path: &Path,
     folder_name: &str,
@@ -393,6 +496,7 @@ fn write_meta_json(
     )?;
     writeln!(w, "  \"sample_rate_hz\": {},", CANONICAL_SAMPLE_RATE_HZ)?;
     writeln!(w, "  \"duration_secs\": {:.3},", dur_secs)?;
+    writeln!(w, "  \"rx_raw_samples\": {},", payload.rx_raw.len())?;
     writeln!(w, "  \"render_samples\": {},", payload.render_ref.len())?;
     writeln!(w, "  \"capture_samples\": {},", payload.mic_raw.len())?;
     writeln!(
@@ -429,6 +533,17 @@ fn write_meta_json(
     writeln!(w, "  \"aec_backend\": \"{}\",", payload.meta.aec_backend)?;
     writeln!(
         w,
+        "  \"mic_agc_level\": \"{}\",",
+        payload.meta.mic_agc_level
+    )?;
+    writeln!(w, "  \"mic_ns_level\": \"{}\",", payload.meta.mic_ns_level)?;
+    writeln!(
+        w,
+        "  \"speaker_agc_level\": \"{}\",",
+        payload.meta.speaker_agc_level
+    )?;
+    writeln!(
+        w,
         "  \"in_drift_adjustments\": {},",
         payload.meta.in_drift_adjustments
     )?;
@@ -437,20 +552,27 @@ fn write_meta_json(
         "  \"out_drift_adjustments\": {},",
         payload.meta.out_drift_adjustments
     )?;
+    let timeline = build_timeline_entries(&payload.ticks);
+    writeln!(w, "  \"timeline\": [")?;
+    for (i, line) in timeline.iter().enumerate() {
+        let comma = if i + 1 < timeline.len() { "," } else { "" };
+        writeln!(w, "    \"{}\"{comma}", json_escape(line))?;
+    }
+    writeln!(w, "  ],")?;
     writeln!(
         w,
-        "  \"channels\": [\"01_render_ref.wav\", \"02_mic_raw.wav\", \"03_aec_out.wav\", \"04_tx_final.wav\"],"
+        "  \"channels\": [\"00_rx_raw.wav\", \"01_render_ref.wav\", \"02_mic_raw.wav\", \"03_aec_out.wav\", \"04_tx_final.wav\"],"
     )?;
     writeln!(
         w,
-        "  \"tick_schema\": [\"render_samples\", \"capture_blocks\", \"delay_hint_ms\", \"est_delay_ms\", \"lin_erle_db_x10\", \"tot_erle_db_x10\", \"dt_prob_pct\", \"fg_converged\", \"aec3_enabled\", \"mic_muted\"],"
+        "  \"tick_schema\": [\"render_samples\", \"capture_blocks\", \"delay_hint_ms\", \"est_delay_ms\", \"lin_erle_db_x10\", \"tot_erle_db_x10\", \"dt_prob_pct\", \"fg_converged\", \"aec3_enabled\", \"mic_muted\", \"rx_raw_samples\", \"mic_agc_lvl\", \"mic_ns_lvl\", \"spk_agc_lvl\", \"far_echo_guard\", \"tx_gain_db_x10\", \"rx_gain_db_x10\", \"aec_backend_code\", \"mic_gain_db_x10\", \"spk_gain_db_x10\"],"
     )?;
     writeln!(w, "  \"ticks\": [")?;
     for (i, t) in payload.ticks.iter().enumerate() {
         let comma = if i + 1 < payload.ticks.len() { "," } else { "" };
         writeln!(
             w,
-            "    [{}, {}, {}, {}, {}, {}, {}, {}, {}, {}]{comma}",
+            "    [{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}]{comma}",
             t.render_samples,
             t.capture_blocks,
             t.delay_hint_ms,
@@ -461,6 +583,16 @@ fn write_meta_json(
             u8::from(t.fg_converged),
             u8::from(t.aec3_enabled),
             u8::from(t.mic_muted),
+            t.rx_raw_samples,
+            t.mic_agc_lvl,
+            t.mic_ns_lvl,
+            t.spk_agc_lvl,
+            u8::from(t.far_echo_guard),
+            t.tx_gain_db_x10,
+            t.rx_gain_db_x10,
+            t.aec_backend_code,
+            t.mic_gain_db_x10,
+            t.spk_gain_db_x10,
         )?;
     }
     writeln!(w, "  ]")?;
@@ -579,15 +711,20 @@ mod tests {
             speaker_gain_db: 0.0,
             aec3_enabled_initial: true,
             aec_backend: "built_in",
+            mic_agc_level: "medium",
+            mic_ns_level: "low",
+            speaker_agc_level: "off",
             in_drift_adjustments: 0,
             out_drift_adjustments: 0,
         });
 
+        let block_rx = [900i16; 480];
         let block_a = [1200i16; 480];
         let block_b = [-800i16; 480];
         let block_c = [50i16; 480];
         let block_d = [100i16; 480];
         for _ in 0..12 {
+            rec.push_rx_raw_samples(&block_rx);
             rec.push_render_samples(&block_a);
             rec.push_capture_triplet(&block_b, &block_c, &block_d);
             rec.push_tick(AecDumpTick {
@@ -601,6 +738,16 @@ mod tests {
                 fg_converged: true,
                 aec3_enabled: true,
                 mic_muted: false,
+                rx_raw_samples: 480,
+                mic_agc_lvl: 2,
+                mic_ns_lvl: 1,
+                spk_agc_lvl: 0,
+                far_echo_guard: true,
+                tx_gain_db_x10: 18,
+                rx_gain_db_x10: 0,
+                aec_backend_code: 0,
+                mic_gain_db_x10: 60,
+                spk_gain_db_x10: 0,
             });
         }
 
@@ -612,6 +759,7 @@ mod tests {
 
         let s1 = tmp.join(&name1);
         for fname in [
+            "00_rx_raw.wav",
             "01_render_ref.wav",
             "02_mic_raw.wav",
             "03_aec_out.wav",
@@ -621,6 +769,11 @@ mod tests {
             let meta = fs::metadata(s1.join(fname)).expect(fname);
             assert!(meta.len() > 44);
         }
+        let meta_str = fs::read_to_string(s1.join("meta.json")).expect("read meta.json");
+        assert!(
+            meta_str.contains("\"timeline\":"),
+            "expected timeline summary in meta.json"
+        );
         let wav_bytes = fs::read(s1.join("01_render_ref.wav")).unwrap();
         assert_eq!(&wav_bytes[0..4], b"RIFF");
         assert_eq!(&wav_bytes[8..12], b"WAVE");

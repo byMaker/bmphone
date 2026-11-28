@@ -15,7 +15,8 @@ use egui_phosphor::regular as ph;
 
 use crate::components::{
     card_frame, icon_badge, outline_icon_button, outline_pill_button, outline_pill_sized,
-    solid_button, solid_button_enabled, solid_button_sized, styled_input_clearable, tint_surface,
+    paint_segmented_track, solid_button, solid_button_enabled, solid_button_sized,
+    styled_input_clearable, tint_surface,
 };
 use crate::theme::{GnomeYaruPalette, TOKENS};
 use crate::ui::{now_ms, BmphoneApp};
@@ -181,7 +182,26 @@ impl BmphoneApp {
             .as_deref()
             .is_some_and(|disp| !disp.eq_ignore_ascii_case(&selected.peer_target));
 
-        // Top Call Details Header: Row 1 = Peer identity on left + Split AEC button [& dev Dump] on right
+        // Top Call Details Header:
+        // Row 1 = Peer identity (left) + live Call Timer (right)
+        let timer_text = format_call_timer(selected);
+        let timer_col = match selected.phase {
+            CallLinePhase::Dialing => pal.accent_yaru,
+            CallLinePhase::Ringing => pal.green_online,
+            CallLinePhase::EarlyMedia => pal.blue_peer,
+            CallLinePhase::OnHold { .. } => pal.amber_warn,
+            CallLinePhase::Incoming | CallLinePhase::Active => pal.fg_primary,
+        };
+        let timer_w = ui.fonts(|f| {
+            f.layout_no_wrap(
+                timer_text.clone(),
+                FontId::monospace(TOKENS.font_timer),
+                timer_col,
+            )
+            .size()
+            .x
+        });
+
         ui.horizontal(|ui| {
             let name = truncate_with_dots(
                 selected
@@ -190,8 +210,7 @@ impl BmphoneApp {
                     .unwrap_or(&selected.peer_target),
                 24,
             );
-            let right_controls_reserve = if crate::IS_DEV_MODE { 196.0 } else { 120.0 };
-            let identity_max_w = (ui.available_width() - right_controls_reserve).max(96.0);
+            let identity_max_w = (ui.available_width() - timer_w - 10.0).max(96.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(identity_max_w, 28.0),
                 Layout::left_to_right(Align::Center),
@@ -220,99 +239,17 @@ impl BmphoneApp {
             );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let aec_on = snap.preferences.audio.aec3_enabled;
-                let backend = snap.preferences.audio.aec_backend;
-                let (pill_rect, menu_clicked, toggle_clicked) = render_split_aec_button(
-                    ui,
-                    &pal,
-                    aec_on,
-                    backend,
-                    self.incall_aec_menu_open,
+                ui.label(
+                    RichText::new(timer_text)
+                        .monospace()
+                        .size(TOKENS.font_timer)
+                        .color(timer_col)
+                        .strong(),
                 );
-                self.incall_aec_pill_rect = Some(pill_rect);
-                if menu_clicked {
-                    self.header_menu_open = false;
-                    self.incall_aec_menu_open = !self.incall_aec_menu_open;
-                } else if toggle_clicked {
-                    self.incall_aec_menu_open = false;
-                    self.dispatch(UiCommand::SetAecEnabled { enabled: !aec_on });
-                }
-
-                if crate::IS_DEV_MODE {
-                    if snap.aec_dump.is_recording {
-                        let secs = snap.aec_dump.recorded_ms / 1_000;
-                        let dump_lbl =
-                            format!("{} {:02}:{:02}", ph::STOP_CIRCLE, secs / 60, secs % 60);
-                        if solid_button_sized(
-                            ui,
-                            &dump_lbl,
-                            pal.red_danger,
-                            Vec2::new(72.0, TOKENS.chip_height),
-                        )
-                        .on_hover_text(
-                            "Stop & save current 4-WAV AEC dump stack (click again to start next stack)",
-                        )
-                        .clicked()
-                        {
-                            self.dispatch(UiCommand::StopAecDump);
-                        }
-                    } else {
-                        let dump_lbl = format!("{} Dump", ph::RECORD);
-                        if outline_pill_sized(
-                            ui,
-                            &pal,
-                            &dump_lbl,
-                            snap.aec_dump.auto_record_calls,
-                            Vec2::new(68.0, TOKENS.chip_height),
-                            11.5,
-                        )
-                        .on_hover_text(
-                            "Record synchronized 4-WAV AEC dump stack into artifacts/aec-dump/",
-                        )
-                        .clicked()
-                        {
-                            self.dispatch(UiCommand::StartAecDump);
-                        }
-                    }
-                }
             });
         });
 
-        if self.incall_aec_menu_open {
-            self.render_incall_aec_dropdown(ctx, snap);
-        }
-
-        // Top Call Details Header: Row 2 = Live Timer · Account Label
-        ui.horizontal(|ui| {
-            let timer_text = format_call_timer(selected);
-            let timer_col = match selected.phase {
-                CallLinePhase::Dialing => pal.accent_yaru,
-                CallLinePhase::Ringing => pal.green_online,
-                CallLinePhase::EarlyMedia => pal.blue_peer,
-                CallLinePhase::OnHold { .. } => pal.amber_warn,
-                CallLinePhase::Incoming | CallLinePhase::Active => pal.fg_primary,
-            };
-            ui.label(
-                RichText::new(timer_text)
-                    .monospace()
-                    .size(TOKENS.font_timer)
-                    .color(timer_col)
-                    .strong(),
-            );
-
-            let meta = format!("· {}", truncate_with_dots(&selected.account_label, 24));
-            ui.add(
-                egui::Label::new(
-                    RichText::new(meta)
-                        .size(TOKENS.font_sub)
-                        .color(pal.fg_muted),
-                )
-                .truncate(),
-            );
-        });
-
-        // Top Call Details Header: Row 3 = Codec Chip + Signaling & Media Security Chips
+        // Row 2 = Read-only Line Codec, Security Chips, and Account Label
         let (sig_icon, sig_label, sig_col, sig_tip, media_icon, media_label, media_col, media_tip) =
             resolve_call_security_badges(selected, &pal);
         let (codec_label, codec_col, codec_tip) = match selected.negotiated_codec.as_deref() {
@@ -327,7 +264,94 @@ impl BmphoneApp {
             paint_codec_chip(ui, &pal, codec_label, codec_col, &codec_tip);
             paint_security_chip(ui, &pal, sig_icon, sig_label, sig_col, &sig_tip);
             paint_security_chip(ui, &pal, media_icon, media_label, media_col, &media_tip);
+            let meta = format!("· {}", truncate_with_dots(&selected.account_label, 24));
+            ui.add(egui::Label::new(RichText::new(meta).size(12.0).color(pal.fg_muted)).truncate());
         });
+
+        // Row 3 = Unified Audio Controls Row: `[ AEC: <Engine> ▾ ]  [ 🎚 AGC · DNR · ALC ▾ ]` (+ dev Dump)
+        ui.add_space(5.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let aec_on = snap.preferences.audio.aec3_enabled;
+            let backend = snap.preferences.audio.aec_backend;
+            let (aec_rect, aec_clicked) = render_aec_dropdown_pill(
+                ui,
+                &pal,
+                aec_on,
+                backend,
+                self.incall_aec_menu_open,
+                snap.aec_delay_ms,
+                snap.aec_erle_db,
+            );
+            self.incall_aec_pill_rect = Some(aec_rect);
+            if aec_clicked {
+                self.header_menu_open = false;
+                self.incall_voice_menu_open = false;
+                self.incall_aec_menu_open = !self.incall_aec_menu_open;
+            }
+
+            let (v_rect, v_clicked) = render_voice_enhancers_pill(
+                ui,
+                &pal,
+                snap.preferences.audio.mic_agc,
+                snap.preferences.audio.mic_noise_suppression,
+                snap.preferences.audio.speaker_agc,
+                self.incall_voice_menu_open,
+            );
+            self.incall_voice_pill_rect = Some(v_rect);
+            if v_clicked {
+                self.header_menu_open = false;
+                self.incall_aec_menu_open = false;
+                self.incall_voice_menu_open = !self.incall_voice_menu_open;
+            }
+
+            if crate::IS_DEV_MODE {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if snap.aec_dump.is_recording {
+                        let secs = snap.aec_dump.recorded_ms / 1_000;
+                        let dump_lbl =
+                            format!("{} {:02}:{:02}", ph::STOP_CIRCLE, secs / 60, secs % 60);
+                        if solid_button_sized(
+                            ui,
+                            &dump_lbl,
+                            pal.red_danger,
+                            Vec2::new(68.0, 26.0),
+                        )
+                        .on_hover_text(
+                            "Stop & save current 5-WAV AEC dump stack (click again to start next stack)",
+                        )
+                        .clicked()
+                        {
+                            self.dispatch(UiCommand::StopAecDump);
+                        }
+                    } else {
+                        let dump_lbl = format!("{} Dump", ph::RECORD);
+                        if outline_pill_sized(
+                            ui,
+                            &pal,
+                            &dump_lbl,
+                            snap.aec_dump.auto_record_calls,
+                            Vec2::new(64.0, 26.0),
+                            11.0,
+                        )
+                        .on_hover_text(
+                            "Record synchronized 5-WAV AEC dump stack into artifacts/aec-dump/",
+                        )
+                        .clicked()
+                        {
+                            self.dispatch(UiCommand::StartAecDump);
+                        }
+                    }
+                });
+            }
+        });
+
+        if self.incall_aec_menu_open {
+            self.render_incall_aec_dropdown(ctx, snap);
+        }
+        if self.incall_voice_menu_open {
+            self.render_incall_voice_popover(ctx, snap);
+        }
 
         // Explicit inline security warning when account configured SRTP but call connected unencrypted
         let media_established = selected.negotiated_codec.is_some()
@@ -801,19 +825,21 @@ impl BmphoneApp {
 
     fn render_incall_aec_dropdown(&mut self, ctx: &Context, snap: &AppStateSnapshot) {
         let pal = self.palette;
-        let menu_w = 216.0_f32;
+        let menu_w = 228.0_f32;
         let screen = ctx.screen_rect();
         let anchor = self
             .incall_aec_pill_rect
             .map(|r| {
-                let x =
-                    (r.right() - menu_w).clamp(12.0, (screen.right() - menu_w - 12.0).max(12.0));
+                let x = r
+                    .left()
+                    .clamp(12.0, (screen.right() - menu_w - 12.0).max(12.0));
                 Pos2::new(x, r.bottom() + 5.0)
             })
-            .unwrap_or_else(|| Pos2::new((screen.right() - menu_w - 14.0).max(12.0), 96.0));
+            .unwrap_or_else(|| Pos2::new(14.0, 124.0));
 
+        let aec_on = snap.preferences.audio.aec3_enabled;
         let cur_backend = snap.preferences.audio.aec_backend;
-        let mut chosen_action: Option<UiCommand> = None;
+        let mut chosen_aec_action: Option<UiCommand> = None;
 
         let area_resp = egui::Area::new(Id::new("incall-aec-switcher-dropdown"))
             .order(Order::Foreground)
@@ -833,17 +859,38 @@ impl BmphoneApp {
                     })
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(
+                            RichText::new("Echo Cancellation (AEC)")
+                                .size(11.0)
+                                .color(pal.fg_muted)
+                                .strong(),
+                        );
+                        if render_aec_menu_item(ui, &pal, "Off (Clean Audio)", !aec_on) {
+                            chosen_aec_action = Some(UiCommand::SetAecEnabled { enabled: false });
+                        }
                         for backend in EchoCancellerBackend::ALL {
-                            let is_sel = cur_backend == backend;
+                            let is_sel = aec_on && cur_backend == backend;
                             if render_aec_menu_item(ui, &pal, backend.label(), is_sel) {
-                                chosen_action = Some(UiCommand::SetAecBackend { backend });
+                                chosen_aec_action = Some(UiCommand::SetAecBackend { backend });
                             }
+                        }
+                        if aec_on {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Delay: {} ms · ERLE: {:.1} dB",
+                                    snap.aec_delay_ms, snap.aec_erle_db
+                                ))
+                                .monospace()
+                                .size(10.5)
+                                .color(pal.fg_muted),
+                            );
                         }
                     });
             })
             .response;
 
-        if let Some(cmd) = chosen_action {
+        if let Some(cmd) = chosen_aec_action {
             self.dispatch(cmd);
             self.incall_aec_menu_open = false;
             return;
@@ -857,6 +904,141 @@ impl BmphoneApp {
             .is_some_and(|r| r.contains(pointer_pos));
         if esc_pressed || (pointer_pressed && !area_resp.rect.contains(pointer_pos) && !on_pill) {
             self.incall_aec_menu_open = false;
+        }
+    }
+
+    fn render_incall_voice_popover(&mut self, ctx: &Context, snap: &AppStateSnapshot) {
+        let pal = self.palette;
+        let screen = ctx.screen_rect();
+        let menu_w = 296.0_f32.min((screen.width() - 24.0).max(240.0));
+        let anchor = self
+            .incall_voice_pill_rect
+            .map(|r| {
+                let x = r
+                    .left()
+                    .clamp(12.0, (screen.right() - menu_w - 12.0).max(12.0));
+                Pos2::new(x, r.bottom() + 5.0)
+            })
+            .unwrap_or_else(|| Pos2::new(14.0, 124.0));
+
+        let mut prefs = snap.preferences.clone();
+        let mut prefs_changed = false;
+        let mut dsp_cmd: Option<UiCommand> = None;
+
+        let area_resp = egui::Area::new(Id::new("incall-voice-mixer-popover"))
+            .order(Order::Foreground)
+            .fixed_pos(anchor)
+            .show(ctx, |ui| {
+                ui.set_width(menu_w);
+                Frame::new()
+                    .fill(pal.bg_card)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(TOKENS.popover_radius))
+                    .inner_margin(Margin::same(10))
+                    .shadow(Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if pal.is_dark { 96 } else { 44 }),
+                    })
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+
+                        ui.label(
+                            RichText::new("Microphone")
+                                .size(11.0)
+                                .color(pal.fg_muted)
+                                .strong(),
+                        );
+                        prefs_changed |= super::settings_view::render_percentage_gain_slider(
+                            ui,
+                            &pal,
+                            "incall_mic_gain_slider",
+                            "Mic Gain",
+                            &mut prefs.audio.mic_gain_db,
+                            prefs.audio.mic_agc.is_active(),
+                        );
+                        let mut mic_agc = prefs.audio.mic_agc;
+                        if render_dsp_level_menu_row(
+                            ui,
+                            &pal,
+                            "incall_mic_agc_seg",
+                            "Auto Gain (AGC)",
+                            "Auto Mic Gain (Low +10 dB · Med +16 dB · High +24 dB) with residual-echo guard & limiter",
+                            &mut mic_agc,
+                        ) {
+                            dsp_cmd = Some(UiCommand::SetMicAgc { level: mic_agc });
+                        }
+                        let mut mic_ns = prefs.audio.mic_noise_suppression;
+                        if render_dsp_level_menu_row(
+                            ui,
+                            &pal,
+                            "incall_mic_ns_seg",
+                            "Noise Filter (DNR)",
+                            "Spectral Noise Suppression (Low ~6 dB · Med ~12 dB · High ~21 dB)",
+                            &mut mic_ns,
+                        ) {
+                            dsp_cmd = Some(UiCommand::SetMicNoiseSuppression { level: mic_ns });
+                        }
+
+                        ui.add_space(2.0);
+                        let div_y = ui.cursor().top();
+                        let div_rect = ui.available_rect_before_wrap();
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(div_rect.left() + 2.0, div_y),
+                                Pos2::new(div_rect.right() - 2.0, div_y),
+                            ],
+                            Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)),
+                        );
+                        ui.add_space(4.0);
+
+                        ui.label(
+                            RichText::new("Speakers")
+                                .size(11.0)
+                                .color(pal.fg_muted)
+                                .strong(),
+                        );
+                        prefs_changed |= super::settings_view::render_percentage_gain_slider(
+                            ui,
+                            &pal,
+                            "incall_spk_gain_slider",
+                            "Speaker Gain",
+                            &mut prefs.audio.speaker_gain_db,
+                            false,
+                        );
+                        let mut spk_agc = prefs.audio.speaker_agc;
+                        if render_dsp_level_menu_row(
+                            ui,
+                            &pal,
+                            "incall_spk_agc_seg",
+                            "Auto Level (ALC)",
+                            "Incoming Speaker Normalization + Limiter (Low +10 dB · Med +16 dB · High +22 dB)",
+                            &mut spk_agc,
+                        ) {
+                            dsp_cmd = Some(UiCommand::SetSpeakerAgc { level: spk_agc });
+                        }
+                    });
+            })
+            .response;
+
+        if prefs_changed {
+            self.dispatch(UiCommand::UpdatePreferences { preferences: prefs });
+            return;
+        }
+        if let Some(cmd) = dsp_cmd {
+            self.dispatch(cmd);
+            return;
+        }
+
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let pointer_pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let pointer_pos = ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default();
+        let on_pill = self
+            .incall_voice_pill_rect
+            .is_some_and(|r| r.contains(pointer_pos));
+        if esc_pressed || (pointer_pressed && !area_resp.rect.contains(pointer_pos) && !on_pill) {
+            self.incall_voice_menu_open = false;
         }
     }
 
@@ -1163,14 +1345,14 @@ impl BmphoneApp {
 
 pub(super) fn compute_post_call_duration_secs(state: TerminalCallState) -> f32 {
     match state {
-        TerminalCallState::Cancelled => 1.6,
-        TerminalCallState::Ended => 2.6,
+        TerminalCallState::Cancelled => 3.2,
+        TerminalCallState::Ended => 5.2,
         TerminalCallState::Missed
         | TerminalCallState::Busy
         | TerminalCallState::NoAnswer
         | TerminalCallState::Declined
         | TerminalCallState::Unavailable
-        | TerminalCallState::Failed => 4.5,
+        | TerminalCallState::Failed => 9.0,
     }
 }
 
@@ -1266,39 +1448,66 @@ fn resolve_call_security_badges<'a>(
     )
 }
 
-/// Segmented split AEC pill button: left `[▾]` segment opens the engine picker dropdown,
-/// and right `[AEC: <Engine>]` / `[AEC: OFF]` segment toggles AEC on/off immediately.
-fn render_split_aec_button(
+/// Unified dropdown pill button for Echo Cancellation (`[ AEC: <Engine> ▾ ]` / `[ AEC: Off ▾ ]`).
+fn render_aec_dropdown_pill(
     ui: &mut Ui,
     pal: &GnomeYaruPalette,
     aec_on: bool,
     backend: EchoCancellerBackend,
     menu_open: bool,
-) -> (egui::Rect, bool, bool) {
+    delay_ms: u16,
+    erle_db: f32,
+) -> (egui::Rect, bool) {
     use egui::emath::GuiRounding as _;
 
-    let total_w = 114.0_f32;
-    let h = TOKENS.chip_height;
-    let left_seg_w = 25.0_f32;
-    let r = 9u8;
-
-    let (raw_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
+    let label = if aec_on {
+        format!("AEC: {}", backend.short_badge())
+    } else {
+        "AEC: Off".to_string()
+    };
+    let active = aec_on || menu_open;
+    let fg_col = if aec_on {
+        pal.accent_yaru
+    } else if menu_open {
+        pal.fg_primary
+    } else {
+        pal.fg_muted
+    };
+    let chevron = if menu_open {
+        ph::CARET_UP
+    } else {
+        ph::CARET_DOWN
+    };
+    let lbl_galley = ui.fonts(|f| f.layout_no_wrap(label, FontId::proportional(11.5), fg_col));
+    let chev_galley = ui.fonts(|f| {
+        f.layout_no_wrap(
+            chevron.to_string(),
+            FontId::proportional(10.5),
+            if aec_on {
+                pal.accent_yaru
+            } else {
+                pal.fg_muted
+            },
+        )
+    });
+    let w = (lbl_galley.size().x + chev_galley.size().x + 22.0).clamp(78.0, 124.0);
+    let h = 26.0_f32;
+    let tip = if aec_on {
+        format!(
+            "Echo Cancellation: {} (Delay {delay_ms} ms · ERLE {erle_db:.1} dB) — click to switch",
+            backend.label()
+        )
+    } else {
+        "Echo Cancellation is Off — click to enable or choose engine".to_string()
+    };
+    let (raw_rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::CLICK);
+    let resp = resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tip);
     let ppp = ui.painter().pixels_per_point();
     let rect = raw_rect.round_to_pixels(ppp);
-    let split_x = (rect.left() + left_seg_w).round_to_pixels(ppp);
 
-    let left_rect = egui::Rect::from_min_max(rect.min, Pos2::new(split_x, rect.bottom()));
-    let right_rect = egui::Rect::from_min_max(Pos2::new(split_x, rect.top()), rect.max);
-
-    let base_id = ui.id().with("split_aec_btn");
-    let left_resp = ui
-        .interact(left_rect, base_id.with("menu"), Sense::CLICK)
-        .on_hover_cursor(CursorIcon::PointingHand);
-    let right_resp = ui
-        .interact(right_rect, base_id.with("toggle"), Sense::CLICK)
-        .on_hover_cursor(CursorIcon::PointingHand);
-
-    let base_fill = if aec_on {
+    let base_fill = if active {
         tint_surface(
             pal.bg_card,
             pal.accent_yaru,
@@ -1307,105 +1516,46 @@ fn render_split_aec_button(
     } else {
         pal.bg_card
     };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(r), base_fill);
-
-    if left_resp.hovered() || menu_open {
-        let l_fill = tint_surface(
-            base_fill,
-            pal.accent_yaru,
-            if menu_open { 0.22 } else { 0.14 },
-        );
-        ui.painter().rect_filled(
-            left_rect,
-            CornerRadius {
-                nw: r,
-                sw: r,
-                ne: 0,
-                se: 0,
-            },
-            l_fill,
-        );
-    }
-    if right_resp.hovered() {
-        let r_fill = tint_surface(base_fill, pal.accent_yaru, 0.14);
-        ui.painter().rect_filled(
-            right_rect,
-            CornerRadius {
-                nw: 0,
-                sw: 0,
-                ne: r,
-                se: r,
-            },
-            r_fill,
-        );
-    }
-
-    let any_active = aec_on || menu_open || left_resp.hovered() || right_resp.hovered();
-    let border_col = if aec_on || menu_open {
+    let fill = if resp.hovered() {
+        tint_surface(base_fill, pal.accent_yaru, 0.12)
+    } else {
+        base_fill
+    };
+    let border_col = if active {
         pal.accent_yaru
-    } else if any_active {
+    } else if resp.hovered() {
         tint_surface(pal.border, pal.accent_yaru, 0.55)
     } else {
         pal.border
     };
-    ui.painter().rect_stroke(
+    ui.painter().rect(
         rect,
-        CornerRadius::same(r),
+        CornerRadius::same(9),
+        fill,
         Stroke::new(1.0_f32, border_col),
         StrokeKind::Inside,
     );
 
-    let div_col = if aec_on || menu_open {
-        pal.accent_yaru.gamma_multiply(0.55)
-    } else {
-        pal.border
-    };
-    ui.painter().line_segment(
-        [
-            Pos2::new(split_x, rect.top() + 4.0),
-            Pos2::new(split_x, rect.bottom() - 4.0),
-        ],
-        Stroke::new(1.0_f32, div_col),
+    let cy = rect.center().y;
+    ui.painter().galley(
+        Pos2::new(rect.left() + 9.0, cy - lbl_galley.size().y * 0.5),
+        lbl_galley,
+        fg_col,
+    );
+    ui.painter().galley(
+        Pos2::new(
+            rect.right() - 8.0 - chev_galley.size().x,
+            cy - chev_galley.size().y * 0.5,
+        ),
+        chev_galley,
+        if aec_on {
+            pal.accent_yaru
+        } else {
+            pal.fg_muted
+        },
     );
 
-    let chevron = if menu_open {
-        ph::CARET_UP
-    } else {
-        ph::CARET_DOWN
-    };
-    let left_col = if aec_on || menu_open {
-        pal.accent_yaru
-    } else {
-        pal.fg_muted
-    };
-    ui.painter().text(
-        left_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        chevron,
-        FontId::proportional(11.5),
-        left_col,
-    );
-
-    let main_lbl = if aec_on {
-        format!("AEC: {}", backend.short_badge())
-    } else {
-        "AEC: OFF".to_string()
-    };
-    let right_col = if aec_on {
-        pal.accent_yaru
-    } else {
-        pal.fg_primary
-    };
-    ui.painter().text(
-        right_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        main_lbl,
-        FontId::proportional(11.5),
-        right_col,
-    );
-
-    (rect, left_resp.clicked(), right_resp.clicked())
+    (rect, resp.clicked())
 }
 
 fn paint_codec_chip(
@@ -1492,6 +1642,205 @@ fn render_aec_menu_item(ui: &mut Ui, pal: &GnomeYaruPalette, label: &str, select
     }
 
     resp.clicked()
+}
+
+/// Dedicated dropdown pill `[ 🎚 AGC · DNR · ALC ▾ ]` highlighting active DSP modules individually.
+fn render_voice_enhancers_pill(
+    ui: &mut Ui,
+    pal: &GnomeYaruPalette,
+    mic_agc: bmphone_core::VoiceDspLevel,
+    mic_ns: bmphone_core::VoiceDspLevel,
+    speaker_agc: bmphone_core::VoiceDspLevel,
+    menu_open: bool,
+) -> (egui::Rect, bool) {
+    use egui::emath::GuiRounding as _;
+
+    let any_on = mic_agc.is_active() || mic_ns.is_active() || speaker_agc.is_active();
+    let active = any_on || menu_open;
+    let muted_off = pal.fg_muted.gamma_multiply(0.62);
+    let dot_col = pal.fg_muted.gamma_multiply(0.45);
+    let main_icon_col = if active {
+        pal.accent_yaru
+    } else {
+        pal.fg_muted
+    };
+    let chev = if menu_open {
+        ph::CARET_UP
+    } else {
+        ph::CARET_DOWN
+    };
+
+    let font_badge = FontId::proportional(11.0);
+    let font_sep = FontId::proportional(11.0);
+    let icon_g = ui.fonts(|f| {
+        f.layout_no_wrap(
+            ph::FADERS_HORIZONTAL.to_string(),
+            FontId::proportional(11.5),
+            main_icon_col,
+        )
+    });
+    let agc_col = if mic_agc.is_active() {
+        pal.accent_yaru
+    } else {
+        muted_off
+    };
+    let dnr_col = if mic_ns.is_active() {
+        pal.accent_yaru
+    } else {
+        muted_off
+    };
+    let alc_col = if speaker_agc.is_active() {
+        pal.accent_yaru
+    } else {
+        muted_off
+    };
+    let agc_g = ui.fonts(|f| f.layout_no_wrap("AGC".to_string(), font_badge.clone(), agc_col));
+    let sep1_g = ui.fonts(|f| f.layout_no_wrap("·".to_string(), font_sep.clone(), dot_col));
+    let dnr_g = ui.fonts(|f| f.layout_no_wrap("DNR".to_string(), font_badge.clone(), dnr_col));
+    let sep2_g = ui.fonts(|f| f.layout_no_wrap("·".to_string(), font_sep, dot_col));
+    let alc_g = ui.fonts(|f| f.layout_no_wrap("ALC".to_string(), font_badge, alc_col));
+    let chev_g = ui.fonts(|f| {
+        f.layout_no_wrap(
+            chev.to_string(),
+            FontId::proportional(10.5),
+            if any_on {
+                pal.accent_yaru
+            } else {
+                pal.fg_muted
+            },
+        )
+    });
+
+    let content_w = icon_g.size().x
+        + 5.0
+        + agc_g.size().x
+        + 3.0
+        + sep1_g.size().x
+        + 3.0
+        + dnr_g.size().x
+        + 3.0
+        + sep2_g.size().x
+        + 3.0
+        + alc_g.size().x
+        + 6.0
+        + chev_g.size().x;
+    let w = (content_w + 18.0).max(122.0);
+    let h = 26.0_f32;
+    let tip = format!(
+        "Voice Enhancers — AGC: {} · DNR: {} · ALC: {} (click to adjust)",
+        mic_agc.short_label(),
+        mic_ns.short_label(),
+        speaker_agc.short_label()
+    );
+
+    let (raw_rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::CLICK);
+    let resp = resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tip);
+    let ppp = ui.painter().pixels_per_point();
+    let rect = raw_rect.round_to_pixels(ppp);
+
+    let base_fill = if active {
+        tint_surface(
+            pal.bg_card,
+            pal.accent_yaru,
+            if pal.is_dark { 0.20 } else { 0.10 },
+        )
+    } else {
+        pal.bg_card
+    };
+    let fill = if resp.hovered() {
+        tint_surface(base_fill, pal.accent_yaru, 0.12)
+    } else {
+        base_fill
+    };
+    let border_col = if active {
+        pal.accent_yaru
+    } else if resp.hovered() {
+        tint_surface(pal.border, pal.accent_yaru, 0.55)
+    } else {
+        pal.border
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(9),
+        fill,
+        Stroke::new(1.0_f32, border_col),
+        StrokeKind::Inside,
+    );
+
+    let cy = rect.center().y;
+    let mut x = rect.left() + 9.0;
+    for (galley, col, gap_after) in [
+        (icon_g, main_icon_col, 5.0),
+        (agc_g, agc_col, 3.0),
+        (sep1_g, dot_col, 3.0),
+        (dnr_g, dnr_col, 3.0),
+        (sep2_g, dot_col, 3.0),
+        (alc_g, alc_col, 6.0),
+    ] {
+        let gw = galley.size().x;
+        let gh = galley.size().y;
+        ui.painter()
+            .galley(Pos2::new(x, cy - gh * 0.5), galley, col);
+        x += gw + gap_after;
+    }
+    let chev_w = chev_g.size().x;
+    let chev_h = chev_g.size().y;
+    ui.painter().galley(
+        Pos2::new(rect.right() - 8.0 - chev_w, cy - chev_h * 0.5),
+        chev_g,
+        if any_on {
+            pal.accent_yaru
+        } else {
+            pal.fg_muted
+        },
+    );
+
+    (rect, resp.clicked())
+}
+
+fn render_dsp_level_menu_row(
+    ui: &mut Ui,
+    pal: &GnomeYaruPalette,
+    id_salt: &str,
+    label: &str,
+    tooltip: &str,
+    current: &mut bmphone_core::VoiceDspLevel,
+) -> bool {
+    let w = ui.available_width();
+    let h = 28.0_f32;
+    let (_, row_rect) = ui.allocate_space(Vec2::new(w, h));
+    let label_w = 104.0_f32;
+
+    let lbl_rect = egui::Rect::from_min_size(row_rect.min, Vec2::new(label_w, h));
+    let lbl_resp = ui.interact(lbl_rect, ui.id().with((id_salt, "lbl")), Sense::hover());
+    let _ = lbl_resp.on_hover_text(tooltip);
+
+    let text_col = if current.is_active() {
+        pal.fg_primary
+    } else {
+        pal.fg_muted
+    };
+    ui.painter().text(
+        Pos2::new(lbl_rect.left() + 4.0, lbl_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(11.8),
+        text_col,
+    );
+
+    let track_rect = egui::Rect::from_min_max(
+        Pos2::new(row_rect.left() + label_w + 4.0, row_rect.top()),
+        row_rect.max,
+    );
+    let opts = [
+        (bmphone_core::VoiceDspLevel::Off, "Off"),
+        (bmphone_core::VoiceDspLevel::Low, "Low"),
+        (bmphone_core::VoiceDspLevel::Medium, "Med"),
+        (bmphone_core::VoiceDspLevel::High, "High"),
+    ];
+    paint_segmented_track(ui, pal, id_salt, track_rect, 8, 6, 11.0, &opts, current)
 }
 
 fn security_chip_width(ui: &Ui, icon: &str, label: &str) -> f32 {

@@ -6,18 +6,14 @@ use bmphone_core::{
     truncate_with_dots, AppStateSnapshot, ContactEntry, ContactId, StorageManager, UiCommand,
     MAX_CONTACT_GROUP_CHARS, MAX_DISPLAY_NAME_CHARS, MAX_SIP_TARGET_CHARS,
 };
-use egui::emath::GuiRounding as _;
-use egui::{
-    Align, Align2, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin, Pos2, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
-};
+use egui::{Align, Align2, FontId, Layout, Pos2, RichText, ScrollArea, Sense, Ui, Vec2};
 use egui_phosphor::regular as ph;
 
 use crate::components::{
     animated_collapsible, card_frame, compact_input_with, empty_state_card, labeled_control_row,
-    labeled_input_row, lerp_color, list_row, outline_icon_button, outline_icon_button_enabled,
-    outline_pill_button, solid_button, solid_button_sized, solid_button_sized_enabled,
-    styled_input_clearable, tint_surface, ToastKind, COMPACT_INPUT_HEIGHT,
+    labeled_input_row, list_row, outline_icon_button, outline_icon_button_enabled,
+    outline_pill_button, scrollable_segmented_tabs, solid_button, solid_button_sized,
+    solid_button_sized_enabled, styled_input_clearable, ToastKind, COMPACT_INPUT_HEIGHT,
 };
 use crate::theme::{GnomeYaruPalette, TOKENS};
 use crate::ui::{
@@ -61,6 +57,15 @@ impl BmphoneApp {
                     self.selected_contact_group =
                         Some(ContactGroupTab::Group(existing_groups[0].clone()));
                 }
+            }
+            let resolved_key = self
+                .selected_contact_group
+                .as_ref()
+                .map(ContactGroupTab::to_pref_key);
+            if resolved_key.is_some() && snap.preferences.last_contact_group != resolved_key {
+                self.dispatch(UiCommand::SetLastContactGroup {
+                    group: resolved_key,
+                });
             }
         }
 
@@ -144,22 +149,37 @@ impl BmphoneApp {
             }
         });
 
-        // Items 18 & 22: Horizontally scrollable group switcher (`<Groups A–Z> [| Other]`),
-        // completely hidden when zero groups exist.
+        // Items 18 & 22: Standard scrollable segmented group switcher (`<Groups A–Z> [| Other]`)
+        // with left/right arrows & horizontal wheel/drag scrolling, hidden when zero groups exist.
         if !existing_groups.is_empty() {
+            let mut newly_selected_key: Option<String> = None;
             if let Some(ref mut active_tab) = self.selected_contact_group {
                 ui.add_space(4.0);
-                if render_scrollable_group_bar(
+                let mut tabs: Vec<(ContactGroupTab, String)> = existing_groups
+                    .iter()
+                    .map(|g| (ContactGroupTab::Group(g.clone()), truncate_with_dots(g, 24)))
+                    .collect();
+                if has_ungrouped {
+                    tabs.push((ContactGroupTab::Other, "Other".to_string()));
+                }
+                if scrollable_segmented_tabs(
                     ui,
                     &pal,
-                    &existing_groups,
-                    has_ungrouped,
+                    "contacts-group-tabs",
+                    &tabs,
                     active_tab,
                     is_searching,
-                ) && is_searching
-                {
-                    self.search_or_uri.clear();
+                ) {
+                    newly_selected_key = Some(active_tab.to_pref_key());
+                    if is_searching {
+                        self.search_or_uri.clear();
+                    }
                 }
+            }
+            if let Some(new_key) = newly_selected_key {
+                self.dispatch(UiCommand::SetLastContactGroup {
+                    group: Some(new_key),
+                });
             }
         }
 
@@ -274,6 +294,13 @@ impl BmphoneApp {
                     return;
                 }
 
+                let default_acc = snap
+                    .default_outbound_account
+                    .as_ref()
+                    .and_then(|id| snap.accounts.iter().find(|a| &a.profile.id == id))
+                    .or_else(|| snap.accounts.iter().find(|a| a.profile.enabled))
+                    .or_else(|| snap.accounts.first());
+
                 card_frame(&pal).show(ui, |ui| {
                     for (idx, contact) in filtered.iter().enumerate() {
                         if idx > 0 {
@@ -287,26 +314,26 @@ impl BmphoneApp {
                         let mut edit_clicked = false;
                         let btn_h = TOKENS.row_btn_height;
 
-                        let non_default_line: Option<&str> = contact
-                            .preferred_account
-                            .as_ref()
-                            .filter(|acc_id| {
-                                Some(*acc_id) != snap.default_outbound_account.as_ref()
-                            })
-                            .map(|acc_id| {
-                                snap.accounts
+                        let line_binding: Option<(&str, bool)> =
+                            if let Some(ref acc_id) = contact.preferred_account {
+                                let lbl = snap
+                                    .accounts
                                     .iter()
                                     .find(|a| &a.profile.id == acc_id)
                                     .map(|a| a.profile.label.as_str())
-                                    .unwrap_or_else(|| acc_id.as_str())
-                            });
+                                    .unwrap_or_else(|| acc_id.as_str());
+                                let is_custom = Some(acc_id) != default_acc.map(|a| &a.profile.id);
+                                Some((lbl, is_custom))
+                            } else {
+                                default_acc.map(|a| (a.profile.label.as_str(), false))
+                            };
 
                         render_contact_directory_row(
                             ui,
                             &pal,
                             &contact.display_name,
                             &contact.target,
-                            non_default_line,
+                            line_binding,
                             156.0,
                             |ui| {
                                 let call_resp = solid_button_sized_enabled(
@@ -599,8 +626,14 @@ impl BmphoneApp {
                     notes: None,
                     created_at_epoch_ms: now_ms(),
                 };
+                let has_group = entry.group.is_some();
                 self.dispatch(UiCommand::UpsertContact { contact: entry });
-                self.selected_contact_group = next_tab;
+                self.selected_contact_group = next_tab.clone();
+                if !existing_groups.is_empty() || has_group {
+                    self.dispatch(UiCommand::SetLastContactGroup {
+                        group: next_tab.as_ref().map(ContactGroupTab::to_pref_key),
+                    });
+                }
                 self.contact_form_open = false;
             }
             if outline_pill_button(
@@ -652,149 +685,19 @@ fn filter_contacts_by_group(contacts: &[ContactEntry], tab: &ContactGroupTab) ->
     }
 }
 
-/// Horizontally scrollable segmented group switcher (`<Groups A–Z> [| Other]`) supporting both
-/// vertical mouse-wheel horizontal translation and pointer drag scrolling.
-fn render_scrollable_group_bar(
-    ui: &mut Ui,
-    pal: &GnomeYaruPalette,
-    groups: &[String],
-    has_ungrouped: bool,
-    selected: &mut ContactGroupTab,
-    dimmed_by_global_search: bool,
-) -> bool {
-    let mut clicked_any = false;
-    let bar_alpha = if dimmed_by_global_search { 0.68 } else { 1.0 };
-
-    ui.scope(|ui| {
-        ui.multiply_opacity(bar_alpha);
-        let frame_resp = Frame::new()
-            .fill(pal.bg_subtle)
-            .stroke(Stroke::new(1.0_f32, pal.border))
-            .corner_radius(CornerRadius::same(11))
-            .inner_margin(Margin::same(3))
-            .show(ui, |ui| {
-                let avail_w = ui.available_width();
-                ui.set_width(avail_w);
-                let wheel_y = ui.input(|i| {
-                    if !i.modifiers.ctrl
-                        && !i.modifiers.command
-                        && i.smooth_scroll_delta.x.abs() < 0.5
-                    {
-                        i.smooth_scroll_delta.y
-                    } else {
-                        0.0
-                    }
-                });
-                let bar_hovered = ui.rect_contains_pointer(ui.max_rect().expand(3.0));
-
-                let mut tabs: Vec<(ContactGroupTab, String, f32)> =
-                    Vec::with_capacity(groups.len() + usize::from(has_ungrouped));
-                for grp in groups {
-                    let lbl = truncate_with_dots(grp, 24);
-                    let w = ui.fonts(|f| {
-                        f.layout_no_wrap(lbl.clone(), FontId::proportional(13.0), pal.fg_primary)
-                            .size()
-                            .x
-                    });
-                    tabs.push((
-                        ContactGroupTab::Group(grp.clone()),
-                        lbl,
-                        (w + 22.0).max(48.0),
-                    ));
-                }
-                if has_ungrouped {
-                    let lbl = "Other".to_string();
-                    let w = ui.fonts(|f| {
-                        f.layout_no_wrap(lbl.clone(), FontId::proportional(13.0), pal.fg_primary)
-                            .size()
-                            .x
-                    });
-                    tabs.push((ContactGroupTab::Other, lbl, (w + 22.0).max(48.0)));
-                }
-
-                let gap = 3.0_f32;
-                ScrollArea::horizontal()
-                    .id_salt("contacts-group-tabs-scroll")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        if bar_hovered && wheel_y.abs() > 0.1 {
-                            ui.scroll_with_delta(Vec2::new(wheel_y, 0.0));
-                        }
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for (idx, (tab_val, label, pill_w)) in tabs.into_iter().enumerate() {
-                                let is_sel = !dimmed_by_global_search && *selected == tab_val;
-                                let pill_h = 30.0;
-                                let (raw_rect, _) = ui
-                                    .allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::hover());
-                                let ppp = ui.painter().pixels_per_point();
-                                let pill_rect = raw_rect.round_to_pixels(ppp);
-                                let seg_id = ui.id().with(("grp_tab", idx));
-                                let resp = ui
-                                    .interact(pill_rect, seg_id, Sense::CLICK)
-                                    .on_hover_cursor(CursorIcon::PointingHand);
-                                let hover_t = ui
-                                    .ctx()
-                                    .animate_bool_responsive(seg_id.with("h"), resp.hovered());
-
-                                if is_sel {
-                                    ui.painter().rect(
-                                        pill_rect,
-                                        CornerRadius::same(8),
-                                        pal.bg_card,
-                                        Stroke::new(1.0_f32, pal.border),
-                                        StrokeKind::Inside,
-                                    );
-                                } else if hover_t > 0.01 {
-                                    let hover_fill =
-                                        tint_surface(pal.bg_subtle, pal.bg_card, 0.65 * hover_t);
-                                    ui.painter().rect_filled(
-                                        pill_rect,
-                                        CornerRadius::same(8),
-                                        hover_fill,
-                                    );
-                                }
-
-                                let text_col = if is_sel {
-                                    pal.fg_primary
-                                } else {
-                                    lerp_color(pal.fg_muted, pal.fg_primary, hover_t)
-                                };
-                                ui.painter().text(
-                                    pill_rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    label,
-                                    FontId::proportional(13.0),
-                                    text_col,
-                                );
-
-                                if resp.clicked() {
-                                    *selected = tab_val;
-                                    clicked_any = true;
-                                }
-                            }
-                        });
-                    });
-            });
-        let _ = frame_resp;
-    });
-
-    clicked_any
-}
-
-/// Renders a directory contact row, displaying any non-default `SIP Line` inline after the number/URI
-/// when horizontal room permits, or cleanly wrapped onto a third line when narrow (`TODO.md` #17).
+/// Renders a directory contact row, always displaying the effective `SIP Line` inline after the number/URI
+/// when horizontal room permits (highlighted in Yaru accent for custom overrides, subtle muted for default),
+/// or cleanly wrapped onto a third line when narrow.
 fn render_contact_directory_row(
     ui: &mut Ui,
     pal: &GnomeYaruPalette,
     display_name: &str,
     target: &str,
-    non_default_line: Option<&str>,
+    line_binding: Option<(&str, bool)>,
     actions_width: f32,
     actions_slot: impl FnOnce(&mut Ui),
 ) {
-    let Some(line_lbl) = non_default_line else {
+    let Some((line_lbl, is_custom_line)) = line_binding else {
         list_row(
             ui,
             pal,
@@ -805,6 +708,12 @@ fn render_contact_directory_row(
             actions_slot,
         );
         return;
+    };
+
+    let line_col = if is_custom_line {
+        pal.accent_yaru
+    } else {
+        pal.fg_muted.gamma_multiply(0.72)
     };
 
     ui.horizontal(|ui| {
@@ -823,13 +732,9 @@ fn render_contact_directory_row(
             .x
         });
         let suffix_w = ui.fonts(|f| {
-            f.layout_no_wrap(
-                inline_suffix.clone(),
-                FontId::proportional(11.5),
-                pal.accent_yaru,
-            )
-            .size()
-            .x
+            f.layout_no_wrap(inline_suffix.clone(), FontId::proportional(11.5), line_col)
+                .size()
+                .x
         });
         let fits_inline = (target_w + suffix_w + 2.0) <= text_w;
         let row_h = if fits_inline {
@@ -875,7 +780,7 @@ fn render_contact_directory_row(
                         Align2::LEFT_CENTER,
                         inline_suffix,
                         FontId::proportional(11.5),
-                        pal.accent_yaru,
+                        line_col,
                     );
                 } else {
                     ui.add(
@@ -888,10 +793,8 @@ fn render_contact_directory_row(
                         .truncate(),
                     );
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(short_line).size(11.5).color(pal.accent_yaru),
-                        )
-                        .truncate(),
+                        egui::Label::new(RichText::new(short_line).size(11.5).color(line_col))
+                            .truncate(),
                     );
                 }
             },

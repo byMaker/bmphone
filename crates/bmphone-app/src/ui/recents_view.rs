@@ -14,8 +14,8 @@ use egui::{Align, Align2, FontId, Layout, Pos2, RichText, ScrollArea, Sense, Str
 use egui_phosphor::regular as ph;
 
 use crate::components::{
-    card_frame, empty_state_card, outline_icon_button, outline_pill_sized, segmented_tabs,
-    solid_button_sized, ToastKind,
+    card_frame, empty_state_card, outline_icon_button, outline_pill_sized, segmented_tabs_compact,
+    solid_button_sized, ToastKind, COMPACT_SEGMENTED_HEIGHT,
 };
 use crate::theme::TOKENS;
 use crate::ui::{BmphoneApp, ContactDraft, PendingConfirm, PrimaryTab};
@@ -113,19 +113,18 @@ impl BmphoneApp {
     pub(super) fn render_recents_tab(&mut self, ui: &mut Ui, snap: &AppStateSnapshot) {
         let pal = self.palette;
         ui.horizontal(|ui| {
-            let seg_w = (ui.available_width() - 84.0).max(140.0);
-            ui.allocate_ui(Vec2::new(seg_w, 42.0), |ui| {
-                segmented_tabs(
-                    ui,
-                    &pal,
-                    "recents_filter",
-                    &[
-                        (RecentsFilter::All, "All"),
-                        (RecentsFilter::Missed, "Missed"),
-                    ],
-                    &mut self.recents_filter,
-                );
-            });
+            let seg_w = 180.0_f32.min((ui.available_width() - 88.0).max(128.0));
+            segmented_tabs_compact(
+                ui,
+                &pal,
+                "recents_filter",
+                seg_w,
+                &[
+                    (RecentsFilter::All, "All"),
+                    (RecentsFilter::Missed, "Missed"),
+                ],
+                &mut self.recents_filter,
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !snap.recents.is_empty()
                     && outline_pill_sized(
@@ -133,7 +132,7 @@ impl BmphoneApp {
                         &pal,
                         &format!("{} Clear", ph::TRASH),
                         false,
-                        Vec2::new(76.0, 34.0),
+                        Vec2::new(76.0, COMPACT_SEGMENTED_HEIGHT),
                         13.0,
                     )
                     .clicked()
