@@ -6,10 +6,14 @@
 
 <br clear="left" />
 
-- **Current Version:** `0.8.1` ([CHANGELOG.md](./CHANGELOG.md))
+- **Current Version:** `0.8.2` ([CHANGELOG.md](./CHANGELOG.md))
 - **Architecture Specification:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 - **Developer & Security Guides:** [Audio & AEC3 Pipeline](./docs/AUDIO_AND_AEC.md) · [Configuration & Security](./docs/CONFIGURATION_AND_SECURITY.md) · [Multi-PBX Testing Guide](./docs/TESTING.md)
 - **License:** `AGPL-3.0-only` ([LICENSE](./LICENSE) · [NOTICE](./NOTICE) · [bymaker.com](https://bymaker.com))
+
+<p align="center">
+  <img src="./assets/showcase.png" width="100%" alt="bmphone — Multi-Account SIP, 48 kHz Sonora AEC3 & SDES-SRTP Active Call, and Call History" />
+</p>
 
 ---
 
@@ -30,7 +34,7 @@
 
 ```text
 bmphone/
-├── assets/                 # Brand mark (logo.svg), 512x512 avatar (logo-512.png), and 1280x640 social preview
+├── assets/                 # Brand mark (logo.svg), 512x512 avatar, UI showcase (showcase.png), and 1280x640 social preview
 ├── crates/
 │   ├── bmphone-storage/    # Atomic JSON persistence & secret-free models (Accounts, Contacts, Recents, Preferences)
 │   ├── bmphone-platform/   # OS Keyring, redacted `AppLogBuffer`, XDG Portal theme, SNI tray, Freedesktop notifications

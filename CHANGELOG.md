@@ -5,6 +5,14 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2026-11-29
+
+### Added
+- `README.md` & `assets/showcase.png`: added multi-account SIP, 2-line active call (`48 kHz` Sonora `AEC3` + `SDES-SRTP`), and call history UI showcase banner.
+
+### Fixed
+- `bmphone-platform::linux_dbus::single_instance` & `bmphone-app`: hardened session D-Bus single-instance IPC with 3-attempt forwarding retry (`60 ms` backoff), bus-owner re-acquisition on race/exit, and explicit `SingleInstanceOutcome::ExistingUnreachable` error exit (`--replace` hint) instead of opening a duplicate GUI window when an existing owner fails to respond, plus unit tests for consecutive `DialUri` / `Activate` / `Quit` dispatch.
+
 ## [0.8.1] - 2026-11-29
 
 ### Added

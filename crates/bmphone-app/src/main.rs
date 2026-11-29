@@ -231,6 +231,14 @@ fn main() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        SingleInstanceOutcome::ExistingUnreachable(err) => {
+            if !opts.quiet {
+                eprintln!(
+                    "bmphone error: another bmphone instance owns the session bus name, but failed to respond ({err}); use --replace to restart it."
+                );
+            }
+            return ExitCode::FAILURE;
+        }
     };
 
     let console_level = resolve_console_log_level(&opts);
