@@ -144,6 +144,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          mapfile -t ASSETS < <(find dist -type f | sort)
+          echo "Resolved ${#ASSETS[@]} release assets:"
+          printf '  %s\n' "${ASSETS[@]}"
+          if [[ "${#ASSETS[@]}" -ne 5 ]]; then
+            echo "error: expected 5 release files under dist/, found ${#ASSETS[@]}" >&2
+            exit 1
+          fi
+
+          # Remove any leftover unpublished draft releases for this tag from earlier failed runs.
+          DRAFT_IDS="$(gh api "/repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.draft == true and .tag_name == \"${TAG}\") | .id")"
+          for id in ${DRAFT_IDS}; do
+            echo "Removing stale draft release id=${id} for ${TAG}..."
+            gh api --method DELETE "/repos/${GITHUB_REPOSITORY}/releases/${id}"
+          done
+
           PRERELEASE_FLAGS=()
           TITLE="bmphone ${TAG}"
           if [[ "${TAG}" == v0.* || "${TAG}" == *-* ]]; then
@@ -154,12 +169,17 @@ jobs:
           fi
 
           # Create as draft first so all files attach cleanly before release immutability locks the tag/assets.
-          gh release create "${TAG}" dist/* \
+          gh release create "${TAG}" "${ASSETS[@]}" \
             --title "${TITLE}" \
             --notes-file release-notes.md \
             --verify-tag \
             --draft \
             "${PRERELEASE_FLAGS[@]}"
 
-          gh release edit "${TAG}" --draft=false
+          NEW_ID="$(gh api "/repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.draft == true and .tag_name == \"${TAG}\") | .id" | head -n1)"
+          if [[ -z "${NEW_ID}" ]]; then
+            echo "error: unable to locate newly created draft release for ${TAG}" >&2
+            exit 1
+          fi
+          gh api --method PATCH "/repos/${GITHUB_REPOSITORY}/releases/${NEW_ID}" -F draft=false >/dev/null
 
