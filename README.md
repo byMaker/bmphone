@@ -1,15 +1,21 @@
-<img src="./assets/logo.svg" width="84" height="84" align="left" alt="bmphone logo" />
-
-# bmphone
-
-**bmphone** is a minimalist Linux desktop SIP softphone written in safe Rust on top of [`bmsip`](https://github.com/byMaker/bmsip) (`v0.17.1`), designed around an Ubuntu GNOME (Libadwaita + Yaru) compact single-window interface, concurrent multi-account SIP lines, RFC 3842 / RFC 6665 Voicemail MWI, `48 kHz` real-time audio with three selectable pure-Rust echo cancellation engines (`Built-in P-MDF`, `Sonora WebRTC AEC3`, and `AEC3 WebRTC Port`) + 4-level `WebRTC AGC2` / Noise Suppression DSP, and OS Keyring secret storage.
-
-<br clear="left" />
-
-- **Current Version:** `0.9.0` ([CHANGELOG.md](./CHANGELOG.md))
-- **Architecture Specification:** [ARCHITECTURE.md](./ARCHITECTURE.md)
-- **Developer & Security Guides:** [Audio & AEC3 Pipeline](./docs/AUDIO_AND_AEC.md) · [Configuration & Security](./docs/CONFIGURATION_AND_SECURITY.md) · [Multi-PBX Testing Guide](./docs/TESTING.md)
-- **License:** `AGPL-3.0-only` ([LICENSE](./LICENSE) · [NOTICE](./NOTICE) · [bymaker.com](https://bymaker.com))
+<div align="center">
+  <img src="./assets/logo.svg" width="96" height="96" alt="bmphone logo" />
+  <h1>bmphone</h1>
+  <p>
+    <strong>Minimalist Linux desktop SIP &amp; SRTP softphone written in safe Rust</strong><br />
+    Built on <a href="https://github.com/byMaker/bmsip"><code>bmsip</code></a> (<code>v0.17.1</code>) · Ubuntu GNOME (Libadwaita + Yaru) UI · Multi-Account SIP &amp; Voicemail MWI · <code>48 kHz</code> Pure-Rust AEC3 &amp; Voice DSP · OS Keyring Security
+  </p>
+  <p>
+    <a href="https://github.com/byMaker/bmphone/releases"><strong>Releases (<code>v0.9.0</code>)</strong></a> ·
+    <a href="./CHANGELOG.md">Changelog</a> ·
+    <a href="./ARCHITECTURE.md">Architecture</a> ·
+    <a href="./docs/AUDIO_AND_AEC.md">Audio &amp; AEC3</a> ·
+    <a href="./docs/CONFIGURATION_AND_SECURITY.md">Config &amp; Security</a> ·
+    <a href="./docs/TESTING.md">PBX Lab</a> ·
+    <a href="./LICENSE">AGPL-3.0-only</a> ·
+    <a href="https://bymaker.com">bymaker.com</a>
+  </p>
+</div>
 
 <p align="center">
   <img src="./assets/showcase.png" width="100%" alt="bmphone — Multi-Account SIP, 48 kHz Sonora AEC3 & SDES-SRTP Active Call, and Call History" />
