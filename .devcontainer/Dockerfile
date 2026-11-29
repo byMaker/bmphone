@@ -17,6 +17,10 @@ RUN apt-get update \
         libfontconfig1-dev \
         pulseaudio-utils \
         alsa-utils \
+        file \
+        libarchive-tools \
+        rpm \
+        zstd \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add rustfmt clippy \
     && mkdir -p /cargo /workspace \

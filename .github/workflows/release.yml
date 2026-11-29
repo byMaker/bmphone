@@ -1,0 +1,165 @@
+name: Linux Release Packages
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-packages:
+    name: Build Linux Packages (x86_64)
+    runs-on: ubuntu-24.04
+    container:
+      image: rust:1-bookworm
+    steps:
+      - name: Install build & packaging toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git \
+            ca-certificates \
+            pkg-config \
+            libopus-dev \
+            libasound2-dev \
+            libdbus-1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libfontconfig1-dev \
+            file \
+            libarchive-tools \
+            rpm \
+            zstd
+          rm -rf /var/lib/apt/lists/*
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Cargo registry, git deps, and release target
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+            target/dist-build
+          key: ${{ runner.os }}-bookworm-dist-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-bookworm-dist-
+
+      - name: Build production Linux packages
+        run: |
+          chmod +x ./scripts/package-linux.sh
+          ./scripts/package-linux.sh
+
+      - name: Verify package metadata & checksums
+        run: |
+          VERSION="$(grep -m1 '^version = "' Cargo.toml | cut -d'"' -f2)"
+          OUT_DIR="target/dist/v${VERSION}"
+          cd "${OUT_DIR}"
+          sha256sum -c SHA256SUMS
+          dpkg-deb -I "bmphone_${VERSION}_amd64.deb"
+          dpkg-deb -c "bmphone_${VERSION}_amd64.deb"
+          rpm --dbpath /tmp/rpmdb -qpi "bmphone-${VERSION}-1.x86_64.rpm"
+          rpm --dbpath /tmp/rpmdb -qpR "bmphone-${VERSION}-1.x86_64.rpm"
+          rpm --dbpath /tmp/rpmdb -qpl "bmphone-${VERSION}-1.x86_64.rpm"
+          bsdtar -tvf "bmphone-${VERSION}-1-x86_64.pkg.tar.zst"
+          tar -ztvf "bmphone-v${VERSION}-linux-x86_64.tar.gz"
+
+      - name: Upload built packages as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: target/dist/v*/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-packages
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built Linux packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist
+
+      - name: Prepare release notes from CHANGELOG.md
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          NOTES_FILE="release-notes.md"
+          awk -v ver="${VER}" '
+            $0 ~ "^## \\[" ver "\\]" { capture=1; print; next }
+            capture && /^## \[/ { exit }
+            capture { print }
+          ' CHANGELOG.md > "${NOTES_FILE}"
+
+          if [[ ! -s "${NOTES_FILE}" ]]; then
+            echo "Release ${TAG}" > "${NOTES_FILE}"
+          fi
+
+          cat >> "${NOTES_FILE}" <<EOF
+
+          ---
+
+          ### Linux Installation (\`${TAG}\`, \`x86_64\`)
+
+          - **Ubuntu / Debian / Mint / Pop!_OS (\`.deb\`):**
+            \`\`\`bash
+            sudo apt install ./bmphone_${VER}_amd64.deb
+            \`\`\`
+          - **Fedora / openSUSE / RHEL 10+ (\`.rpm\`):**
+            \`\`\`bash
+            sudo dnf install ./bmphone-${VER}-1.x86_64.rpm
+            \`\`\`
+          - **Arch / Manjaro / EndeavourOS (\`.pkg.tar.zst\`):**
+            \`\`\`bash
+            sudo pacman -U ./bmphone-${VER}-1-x86_64.pkg.tar.zst
+            \`\`\`
+          - **Portable Universal Binary (\`.tar.gz\`):**
+            \`\`\`bash
+            tar -xzf bmphone-${TAG}-linux-x86_64.tar.gz
+            ./bmphone-${TAG}-linux-x86_64/bmphone
+            \`\`\`
+          EOF
+
+      - name: Create draft release with assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PRERELEASE_FLAGS=()
+          TITLE="bmphone ${TAG}"
+          if [[ "${TAG}" == v0.* || "${TAG}" == *-* ]]; then
+            PRERELEASE_FLAGS=(--prerelease)
+            if [[ "${TAG}" == v0.* ]]; then
+              TITLE="bmphone ${TAG} (Beta)"
+            fi
+          fi
+
+          # Create as draft first so all files attach cleanly before release immutability locks the tag/assets.
+          gh release create "${TAG}" dist/* \
+            --title "${TITLE}" \
+            --notes-file release-notes.md \
+            --verify-tag \
+            --draft \
+            "${PRERELEASE_FLAGS[@]}"
+
+          gh release edit "${TAG}" --draft=false
+

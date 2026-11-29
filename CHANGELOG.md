@@ -5,6 +5,19 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-11-29
+
+### Added
+- **Multi-Distro Linux Release Packaging & GitHub Actions Pipeline (`scripts/package-linux.sh`, `.github/workflows/release.yml`, `.devcontainer`):**
+  - Added isolated `BMPHONE_BUILD_MODE=prod` stripped binary packaging (`scripts/package-linux.sh`) producing `.deb` (Ubuntu 22.04+ / Debian 12+ / Mint), `.rpm` (Fedora / openSUSE / RHEL 10+ via 64-bit SONAME dependencies), Arch Linux `.pkg.tar.zst` (`pacman -U` with `.PKGINFO` + `.MTREE`), portable `.tar.gz`, and `SHA256SUMS` without overwriting local `dev` builds.
+  - Added automated Debian Bookworm (`glibc 2.35`) GitHub Actions workflow (`.github/workflows/release.yml`) publishing draft-to-immutable GitHub Releases (`Pre-release` for `0.x.y`).
+- **Theme Selector (`bmphone-storage`, `bmphone-core`, `bmphone-app`):**
+  - Added persisted `ThemePreference` (`Auto | Light | Dark` in `preferences.json`) and an `Appearance -> Theme` selector in `Settings -> General`.
+
+### Changed
+- `bmphone-platform::paths`: `ensure_user_desktop_integration` skips redundant `~/.local/share` writes when system-wide package files (`/usr/share/applications/bmphone.desktop` and `/usr/share/icons/hicolor/scalable/apps/bmphone.svg`) are installed.
+- `bmphone-app::ui::settings::accounts`: separated `Audio & DTMF` and `Voicemail & MWI` into distinct editor sections.
+
 ## [0.8.2] - 2026-11-29
 
 ### Added

@@ -1,9 +1,10 @@
-//! MODULE_CONTRACT: `Settings -> General` view (`Desktop Behavior & Scale`, `Voice Visualizer`, and `Contacts Directory` sort order).
+//! MODULE_CONTRACT: `Settings -> General` view (`Appearance`, `Desktop Behavior & Scale`, `Voice Visualizer`, and `Contacts Directory` sort order).
 //! INVARIANTS: `#![forbid(unsafe_code)]`; enforces discrete `UI_SCALE_STEPS_PCT` (`90%..180%`) and standardized `card_frame` / `inline_pill_selector` geometry.
 //! SAFETY_AND_RT: Pure immediate-mode UI rendering; dispatches typed `UiCommand` intents.
 
 use bmphone_core::{
-    AppStateSnapshot, ContactSortOrder, UiCommand, MAX_UI_SCALE, MIN_UI_SCALE, UI_SCALE_STEPS_PCT,
+    AppStateSnapshot, ContactSortOrder, ThemePreference, UiCommand, MAX_UI_SCALE, MIN_UI_SCALE,
+    UI_SCALE_STEPS_PCT,
 };
 use egui::{RichText, ScrollArea, Ui};
 
@@ -20,6 +21,23 @@ impl BmphoneApp {
         ScrollArea::vertical()
             .id_salt("settings-general-scroll")
             .show(ui, |ui| {
+                card_frame(&pal).show(ui, |ui| {
+                    section_header(ui, &pal, "Appearance", TOKENS.font_body, 22.0, |_ui| {});
+                    changed |= inline_pill_selector(
+                        ui,
+                        &pal,
+                        "theme_preference_toggle",
+                        "Theme",
+                        &[
+                            (ThemePreference::Auto, "Auto"),
+                            (ThemePreference::Light, "Light"),
+                            (ThemePreference::Dark, "Dark"),
+                        ],
+                        &mut prefs.theme_preference,
+                    );
+                });
+
+                ui.add_space(TOKENS.section_gap);
                 card_frame(&pal).show(ui, |ui| {
                     section_header(
                         ui,
@@ -106,6 +124,7 @@ impl BmphoneApp {
 
         if changed {
             self.dispatch(UiCommand::UpdatePreferences { preferences: prefs });
+            ui.ctx().request_repaint();
         }
     }
 }

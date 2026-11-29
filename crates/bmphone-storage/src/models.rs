@@ -927,6 +927,29 @@ pub const MIN_UI_SCALE: f32 = 0.90;
 pub const MAX_UI_SCALE: f32 = 1.80;
 pub const UI_SCALE_STEPS_PCT: [i32; 10] = [90, 100, 110, 120, 130, 140, 150, 160, 170, 180];
 
+/// User color-scheme preference persisted in `preferences.json` (`Auto | Light | Dark`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    /// Follow the desktop environment / XDG Desktop Portal color scheme.
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Light, Self::Dark];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
 fn default_ui_scale() -> f32 {
     1.0
 }
@@ -937,6 +960,8 @@ pub struct AppPreferences {
     pub default_outbound_account: Option<AccountId>,
     pub close_to_tray: bool,
     pub do_not_disturb: bool,
+    #[serde(default)]
+    pub theme_preference: ThemePreference,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
     #[serde(default)]
@@ -952,6 +977,7 @@ impl Default for AppPreferences {
             default_outbound_account: None,
             close_to_tray: true,
             do_not_disturb: false,
+            theme_preference: ThemePreference::Auto,
             ui_scale: 1.0,
             contact_sort_order: ContactSortOrder::ByName,
             last_contact_group: None,
@@ -969,12 +995,48 @@ mod tests {
         let mut prefs = AppPreferences::default();
         assert!(prefs.audio.visualizer.enabled);
         assert_eq!(prefs.last_contact_group, None);
+        assert_eq!(prefs.theme_preference, ThemePreference::Auto);
 
         prefs.last_contact_group = Some("Engineering".to_string());
         let json = serde_json::to_string(&prefs).expect("serialize prefs");
         let parsed: AppPreferences = serde_json::from_str(&json).expect("deserialize prefs");
         assert_eq!(parsed.last_contact_group.as_deref(), Some("Engineering"));
         assert!(parsed.audio.visualizer.enabled);
+    }
+
+    #[test]
+    fn preferences_theme_migration_and_roundtrip() {
+        let legacy_json = r#"{
+            "default_outbound_account": null,
+            "close_to_tray": true,
+            "do_not_disturb": false,
+            "audio": {
+                "input_device": null,
+                "output_device": null,
+                "ringtone_id": "yaru_soft_pulse",
+                "aec3_enabled": false,
+                "mic_gain_db": 6.0,
+                "visualizer": {
+                    "enabled": true,
+                    "style": "spectrum_bars"
+                }
+            }
+        }"#;
+        let legacy: AppPreferences =
+            serde_json::from_str(legacy_json).expect("deserialize legacy prefs");
+        assert_eq!(legacy.theme_preference, ThemePreference::Auto);
+
+        for mode in ThemePreference::ALL {
+            let mut prefs = AppPreferences {
+                theme_preference: mode,
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&prefs).expect("serialize theme pref");
+            let parsed: AppPreferences = serde_json::from_str(&json).expect("roundtrip theme pref");
+            assert_eq!(parsed.theme_preference, mode);
+            prefs.theme_preference = ThemePreference::Auto;
+            assert_eq!(prefs.theme_preference.label(), "Auto");
+        }
     }
 
     #[test]

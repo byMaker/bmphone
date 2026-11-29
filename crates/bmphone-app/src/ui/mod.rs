@@ -17,7 +17,7 @@ use bmphone_core::{
     truncate_with_dots, AccountId, AppStateSnapshot, CodecChoice, ContactId,
     CustomRingtonePickerResult, DtmfMode, FileDialogBackend, InstanceWakeEvent, LastCallOutcome,
     LogLevel, PhoneController, RecentsFilter, SingleInstanceHandle, SipTransportKind, SrtpPolicy,
-    TerminalCallState, ThemeDetector, ThemeMode, TransferProgressState, UiCommand,
+    TerminalCallState, ThemeDetector, ThemeMode, ThemePreference, TransferProgressState, UiCommand,
     VoicemailMwiPolicy, MAX_UI_SCALE, MIN_UI_SCALE,
 };
 use egui::{CornerRadius, Frame, Id, LayerId, Margin, Order, Rect, Stroke, StrokeKind, Vec2};
@@ -306,6 +306,14 @@ pub struct BmphoneApp {
     pub(super) about_logo_tex: Option<egui::TextureHandle>,
 }
 
+pub(super) fn resolve_effective_theme(pref: ThemePreference, detected: ThemeMode) -> ThemeMode {
+    match pref {
+        ThemePreference::Auto => detected,
+        ThemePreference::Light => ThemeMode::Light,
+        ThemePreference::Dark => ThemeMode::Dark,
+    }
+}
+
 impl BmphoneApp {
     pub fn new(
         controller: PhoneController,
@@ -313,8 +321,11 @@ impl BmphoneApp {
         file_dialogs: Arc<dyn FileDialogBackend>,
         single_instance: SingleInstanceHandle,
     ) -> Self {
-        let initial_mode = theme_detector.current_theme();
         let init_snap = controller.snapshot();
+        let initial_mode = resolve_effective_theme(
+            init_snap.preferences.theme_preference,
+            theme_detector.current_theme(),
+        );
         let initial_scale = init_snap
             .preferences
             .ui_scale
@@ -752,12 +763,6 @@ impl eframe::App for BmphoneApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let detected_theme = self.theme_detector.current_theme();
-        if self.applied_theme != Some(detected_theme) {
-            self.palette = apply_gnome_yaru_theme(ctx, detected_theme);
-            self.applied_theme = Some(detected_theme);
-        }
-
         while let Some(wake) = self.single_instance.poll_event() {
             match wake {
                 InstanceWakeEvent::ShowWindow => {
@@ -839,6 +844,14 @@ impl eframe::App for BmphoneApp {
         }
 
         let snap = self.controller.snapshot();
+        let effective_theme = resolve_effective_theme(
+            snap.preferences.theme_preference,
+            self.theme_detector.current_theme(),
+        );
+        if self.applied_theme != Some(effective_theme) {
+            self.palette = apply_gnome_yaru_theme(ctx, effective_theme);
+            self.applied_theme = Some(effective_theme);
+        }
         self.apply_or_sync_ui_scale(ctx, &snap);
         let cur_sz = ctx.screen_rect().size();
         if cur_sz.x >= 320.0 && cur_sz.y >= 480.0 {
@@ -1217,6 +1230,26 @@ mod tests {
         assert_eq!(
             ContactGroupTab::from_pref_key("Work"),
             ContactGroupTab::Group("Work".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_effective_theme_handles_auto_light_and_dark() {
+        assert_eq!(
+            resolve_effective_theme(ThemePreference::Auto, ThemeMode::Dark),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            resolve_effective_theme(ThemePreference::Auto, ThemeMode::Light),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            resolve_effective_theme(ThemePreference::Light, ThemeMode::Dark),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            resolve_effective_theme(ThemePreference::Dark, ThemeMode::Light),
+            ThemeMode::Dark
         );
     }
 }

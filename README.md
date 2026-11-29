@@ -6,7 +6,7 @@
 
 <br clear="left" />
 
-- **Current Version:** `0.8.2` ([CHANGELOG.md](./CHANGELOG.md))
+- **Current Version:** `0.9.0` ([CHANGELOG.md](./CHANGELOG.md))
 - **Architecture Specification:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 - **Developer & Security Guides:** [Audio & AEC3 Pipeline](./docs/AUDIO_AND_AEC.md) · [Configuration & Security](./docs/CONFIGURATION_AND_SECURITY.md) · [Multi-PBX Testing Guide](./docs/TESTING.md)
 - **License:** `AGPL-3.0-only` ([LICENSE](./LICENSE) · [NOTICE](./NOTICE) · [bymaker.com](https://bymaker.com))
@@ -23,7 +23,7 @@
 
 - **Full Multi-Line Telephony, Voicemail MWI & Live Security Indicators:** Hold/Resume across concurrent SIP lines, `DTMF` keypad & keyboard input (`RFC 4733`, `SIP INFO`, or `Dual`) with ITU-T Q.23 dual-band spectrum visualization, `183` Early Media, Blind (`REFER`) & Attended (`Replaces`) Transfer, per-account codec priority ordering (`Opus`, `G.722`, `PCMU`, `PCMA`), RFC 3842 / RFC 6665 Voicemail Message Waiting Indication (`Auto` hybrid Solicited `SUBSCRIBE` + Unsolicited `NOTIFY`, zero-clutter HeaderBar unread pill, 1-click mailbox dial, and auto-opening in-call `DTMF` keypad), live in-call codec + signaling (`TLS` / `UDP` / `TCP`) & media (`SRTP` / `RTP`) encryption status chips with downgrade warnings, TLS SNI / validation, custom `bmphone/<ver> (bmsip/<ver>)` SIP `User-Agent`, automatic `25 s` RFC 5626 UDP CRLF NAT keep-alives, and automatic + manual `NetworkChanged` route recovery.
 
-- **Contacts-First Minimalist UI (Ubuntu GNOME Aesthetic):** Frameless resizable rounded single-window Libadwaita + Yaru layout (`420x640` up to `840x1280 px`, `90%..180%` UI scale selector or `Ctrl` + `+/-`/`0`/Wheel, zero secondary OS sub-windows for seamless floating DE and tiling WM compatibility) with automatic Light/Dark XDG Portal detection, system Ubuntu Sans typography + MIT-licensed Phosphor icons, persisted contact groups (`<Groups A–Z> | Other`), global search & global sort order (`Name` or `Extension`), always-visible `SIP Line` bindings (accented when custom, subtle muted when default), OS Keyring password status indicator & per-transport port/security preservation in `Settings -> Accounts`, `History` call log with SIP termination reasons, `Settings -> About` license/credits view, and an on-demand `#` dialpad.
+- **Contacts-First Minimalist UI (Ubuntu GNOME Aesthetic):** Frameless resizable rounded single-window Libadwaita + Yaru layout (`420x640` up to `840x1280 px`, `90%..180%` UI scale selector or `Ctrl` + `+/-`/`0`/Wheel, zero secondary OS sub-windows for seamless floating DE and tiling WM compatibility) with selectable Auto (XDG Portal) / Light / Dark appearance, system Ubuntu Sans typography + MIT-licensed Phosphor icons, persisted contact groups (`<Groups A–Z> | Other`), global search & global sort order (`Name` or `Extension`), always-visible `SIP Line` bindings (accented when custom, subtle muted when default), OS Keyring password status indicator & per-transport port/security preservation in `Settings -> Accounts`, `History` call log with SIP termination reasons, `Settings -> About` license/credits view, and an on-demand `#` dialpad.
 - **Linux System Tray, Notifications & Desktop Integration:** `StatusNotifierItem` + `dbusmenu` tray badge (`ksni`) for Ubuntu AppIndicator, KDE, XFCE, and Waybar with Variant A status handset, contextual active call / hold / mute / line switcher & `Call Voicemail (N)` menu actions; actionable `org.freedesktop.Notifications` (`Answer` / `Decline` on incoming calls, `Call Voicemail` on new voicemail) with automatic dismissal on answer/`CANCEL`; clean Wayland/X11 `[×]` hide-to-background lifecycle, automatic user `.desktop` / `hicolor` SVG icon + `sip:` URI handler registration, and D-Bus single-instance wakeup (`com.bymaker.bmphone.SingleInstance`).
 - **Concurrent Multi-Account & Multi-Line SIP:** Powered by isolated `bmsip-engine` instances (`0..10` simultaneously registered SIP accounts) with a HeaderBar outbound line switcher and automatic single-focus `SIP Hold` arbitration when switching between active calls.
 - **Zero-Plaintext Credentials & Redacted Diagnostics:** SIP passwords live exclusively in the Linux OS Keyring (`Secret Service` / `KWallet`) via `bmphone-platform`; bounded live application logs automatically scrub secrets, `Authorization` headers, and SDES keys, alongside 1-click `bmsip` Black-Box JSON call exports.
@@ -42,15 +42,52 @@ bmphone/
 │   ├── bmphone-core/       # Headless multi-account `PhoneController`, auto-Hold focus arbitration, and PBX test suite
 │   └── bmphone-app/        # Ubuntu GNOME `eframe`/`egui` desktop UI (`theme`, `components/`, `ui/`, `visualizer`, `main`)
 ├── ringtones/              # Embedded 48 kHz Ogg Opus 8-bit ringtone assets
+├── scripts/
+│   └── package-linux.sh    # Stripped prod release packager (.deb, .rpm, .pkg.tar.zst, .tar.gz)
 ├── docs/
 │   ├── AUDIO_AND_AEC.md              # 48 kHz framing, lock-free SPSC queues, AEC3 invariants, and audio metrics
 │   ├── CONFIGURATION_AND_SECURITY.md # XDG layout, OS Keyring secrets, TLS/SDES-SRTP rules, and Black-Box diagnostics
 │   └── TESTING.md                    # Multi-PBX lab cheat-sheet (Asterisk, FreeSWITCH, Kamailio) & test extensions
 ├── .env.example            # Compile-time build mode template (`BMPHONE_BUILD_MODE=prod|dev`)
 ├── .devcontainer/          # Rust dev container + Asterisk 20 (PJSIP), FreeSWITCH 1.10, Kamailio 5.8
+├── .github/workflows/      # Automated tagged Linux release builder & publisher
 ├── ARCHITECTURE.md         # Layer contracts, crate DAG, concurrency model, and staged roadmap
 └── CHANGELOG.md            # Release history synchronized with workspace Cargo.toml
 ```
+
+---
+
+## Installation (Linux Packages & Portable Binary)
+
+Prebuilt `x86_64` beta packages are attached to [GitHub Releases](https://github.com/byMaker/bmphone/releases) for every tagged release (`0.x.y` releases are marked as `Pre-release`):
+
+- **Ubuntu / Debian / Linux Mint / Pop!_OS (`.deb`):**
+
+  ```bash
+  sudo apt install ./bmphone_0.9.0_amd64.deb
+  ```
+
+- **Fedora / openSUSE / RHEL 10+ (`.rpm`):**
+
+  ```bash
+  sudo dnf install ./bmphone-0.9.0-1.x86_64.rpm
+  # or on openSUSE: sudo zypper install ./bmphone-0.9.0-1.x86_64.rpm
+  ```
+
+- **Arch / Manjaro / EndeavourOS (`.pkg.tar.zst`):**
+
+  ```bash
+  sudo pacman -U ./bmphone-0.9.0-1-x86_64.pkg.tar.zst
+  ```
+
+- **Portable Universal Binary (`.tar.gz`, no root required):**
+
+  ```bash
+  tar -xzf bmphone-v0.9.0-linux-x86_64.tar.gz
+  ./bmphone-v0.9.0-linux-x86_64/bmphone
+  ```
+
+System packages install `/usr/bin/bmphone`, the scalable Yaru `hicolor` SVG icon, and `/usr/share/applications/bmphone.desktop` (`sip:` / `sips:` / `tel:` URI handler). The portable archive automatically installs a user-local `.desktop` entry and SVG icon under `~/.local/share/` on first launch when no system package is present.
 
 ---
 
@@ -65,8 +102,11 @@ docker compose up -d --build dev asterisk freeswitch kamailio
 # 2. Run formatting, strict clippy lints, and headless + PBX integration tests
 docker compose exec -T dev sh -c "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
 
-# 3. Build the Linux desktop GUI binary inside dev
+# 3. Build the Linux desktop GUI binary inside dev (dev mode, unstripped symbols)
 docker compose exec -T dev sh -c "cargo build --release -p bmphone-app"
+
+# 4. Build stripped production release packages (.deb, .rpm, .pkg.tar.zst, .tar.gz)
+docker compose exec -T dev sh -c "./scripts/package-linux.sh"
 ```
 
 Then launch the compiled GUI directly on your Linux host desktop (Wayland or X11):

@@ -506,7 +506,24 @@ impl BmphoneApp {
         }
         self.account_draft.save_current_transport_state();
 
-        render_editor_group_header(ui, &pal, "Audio, DTMF & Voicemail", false);
+        render_editor_group_header(ui, &pal, "Audio & DTMF", false);
+        inline_pill_selector(
+            ui,
+            &pal,
+            "acc_dtmf",
+            "DTMF",
+            &[
+                (DtmfMode::Rfc4733, "RFC 4733"),
+                (DtmfMode::SipInfo, "INFO"),
+                (DtmfMode::Dual, "Both"),
+            ],
+            &mut self.account_draft.dtmf_mode,
+        );
+
+        ui.add_space(4.0);
+        render_linked_codec_dropdowns(ui, &pal, &mut self.account_draft.preferred_codecs);
+
+        render_editor_group_header(ui, &pal, "Voicemail & MWI", false);
         labeled_input_row(
             ui,
             &pal,
@@ -532,21 +549,6 @@ impl BmphoneApp {
             ],
             &mut self.account_draft.voicemail_mwi,
         );
-        inline_pill_selector(
-            ui,
-            &pal,
-            "acc_dtmf",
-            "DTMF",
-            &[
-                (DtmfMode::Rfc4733, "RFC 4733"),
-                (DtmfMode::SipInfo, "INFO"),
-                (DtmfMode::Dual, "Both"),
-            ],
-            &mut self.account_draft.dtmf_mode,
-        );
-
-        ui.add_space(4.0);
-        render_linked_codec_dropdowns(ui, &pal, &mut self.account_draft.preferred_codecs);
 
         ui.add_space(4.0);
         ui.separator();

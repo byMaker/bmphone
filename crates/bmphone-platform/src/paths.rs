@@ -42,6 +42,12 @@ impl AppPaths {
 /// Ensures `~/.local/share/icons/hicolor/scalable/apps/bmphone.svg` and (if no system-wide desktop entry exists)
 /// `~/.local/share/applications/bmphone.desktop` exist so Wayland compositors (GNOME Dock, `Alt+Tab`) match `app_id="bmphone"`.
 pub fn ensure_user_desktop_integration() {
+    let system_desktop = Path::new("/usr/share/applications/bmphone.desktop");
+    let system_icon = Path::new("/usr/share/icons/hicolor/scalable/apps/bmphone.svg");
+    if system_desktop.exists() && system_icon.exists() {
+        return;
+    }
+
     let Some(base_dirs) = BaseDirs::new() else {
         return;
     };
@@ -58,7 +64,6 @@ pub fn ensure_user_desktop_integration() {
         updated_any = true;
     }
 
-    let system_desktop = Path::new("/usr/share/applications/bmphone.desktop");
     let apps_dir = data_local.join("applications");
     if !system_desktop.exists() {
         if let Ok(exe_path) = std::env::current_exe() {
