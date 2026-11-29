@@ -205,6 +205,7 @@ pub struct AppStateSnapshot {
     pub last_call_outcome: Option<LastCallOutcome>,
     pub last_black_box_call: Option<(AccountId, String)>,
     pub muted: bool,
+    pub unread_missed_calls: u32,
     pub preferences: Arc<AppPreferences>,
     pub voice_vis: VoiceVisSnapshot,
     pub audio_devices: Arc<AudioDeviceList>,
@@ -246,6 +247,7 @@ pub enum UiCommand {
         display_name: Option<String>,
     },
     ClearRecents,
+    ClearUnreadMissedCalls,
     Dial {
         account_id: Option<AccountId>,
         target: String,

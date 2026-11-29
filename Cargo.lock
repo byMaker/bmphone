@@ -393,18 +393,19 @@ dependencies = [
 
 [[package]]
 name = "bmphone-app"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bmphone-core",
  "eframe",
  "egui",
  "egui-phosphor",
  "winit",
+ "x11rb",
 ]
 
 [[package]]
 name = "bmphone-audio"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "aec3",
  "bmsip-engine",
@@ -418,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bmphone-audio",
  "bmphone-platform",
@@ -432,9 +433,10 @@ dependencies = [
 
 [[package]]
 name = "bmphone-platform"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "ab_glyph",
+ "ctrlc",
  "dbus",
  "directories",
  "keyring",
@@ -443,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-storage"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -451,13 +453,13 @@ dependencies = [
 
 [[package]]
 name = "bmsip-core"
-version = "0.17.0"
-source = "git+https://github.com/byMaker/bmsip.git?rev=c4dc5dd8fe2109c94136b10a1a8b7e426eff4aad#c4dc5dd8fe2109c94136b10a1a8b7e426eff4aad"
+version = "0.17.1"
+source = "git+https://github.com/byMaker/bmsip.git?rev=019072d1500e354d14471332e4c1dc6b08139335#019072d1500e354d14471332e4c1dc6b08139335"
 
 [[package]]
 name = "bmsip-engine"
-version = "0.17.0"
-source = "git+https://github.com/byMaker/bmsip.git?rev=c4dc5dd8fe2109c94136b10a1a8b7e426eff4aad#c4dc5dd8fe2109c94136b10a1a8b7e426eff4aad"
+version = "0.17.1"
+source = "git+https://github.com/byMaker/bmsip.git?rev=019072d1500e354d14471332e4c1dc6b08139335#019072d1500e354d14471332e4c1dc6b08139335"
 dependencies = [
  "bmsip-core",
  "bmsip-media",
@@ -469,8 +471,8 @@ dependencies = [
 
 [[package]]
 name = "bmsip-media"
-version = "0.17.0"
-source = "git+https://github.com/byMaker/bmsip.git?rev=c4dc5dd8fe2109c94136b10a1a8b7e426eff4aad#c4dc5dd8fe2109c94136b10a1a8b7e426eff4aad"
+version = "0.17.1"
+source = "git+https://github.com/byMaker/bmsip.git?rev=019072d1500e354d14471332e4c1dc6b08139335#019072d1500e354d14471332e4c1dc6b08139335"
 dependencies = [
  "bmsip-core",
 ]
@@ -826,6 +828,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctrlc"
+version = "3.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11247e6c4f83c2b15748f4873805483deaa2bbc855e773817c07a9f987f55c62"
+dependencies = [
+ "dispatch2",
+ "nix 0.32.0",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -954,6 +967,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
 ]
 
@@ -2218,6 +2233,18 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "memoffset",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
 ]
 
 [[package]]
@@ -4933,7 +4960,7 @@ dependencies = [
  "futures-sink",
  "futures-util",
  "hex",
- "nix",
+ "nix 0.29.0",
  "ordered-stream",
  "rand",
  "serde",

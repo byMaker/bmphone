@@ -16,11 +16,20 @@ Commercial licensing inquiries may be directed to the copyright holder:
   Email: git@bymaker.com
   Web:   https://bymaker.com
 
-Permissive Third-Party Audio & UI Components
---------------------------------------------
-bmphone embeds permissive open-source Rust crates (retaining their respective
-copyright notices and permissive BSD/MIT/Apache-2.0 terms), including:
+Third-Party Open-Source Components & Embedded Audio Assets
+----------------------------------------------------------
+bmphone embeds open-source Rust crates (retaining their respective copyright
+notices and license terms), including:
 - sonora / sonora-aec3 (BSD-3-Clause, pure-Rust port of WebRTC AudioProcessing)
 - aec3 (MIT OR BSD-3-Clause, pure-Rust port of WebRTC AEC3)
+- symphonia (MPL-2.0, unmodified pure-Rust multi-format audio decoder crate)
 - opus-pure (MIT OR Apache-2.0), cpal (Apache-2.0), rtrb (MIT OR Apache-2.0),
-  egui / eframe (MIT OR Apache-2.0), and egui-phosphor (MIT).
+  egui / eframe (MIT OR Apache-2.0), egui-phosphor (MIT), rustls
+  (Apache-2.0 OR ISC OR MIT), keyring (MIT OR Apache-2.0), ksni (Apache-2.0),
+  and ctrlc (MIT OR Apache-2.0).
+
+Embedded Ringtones (ringtones/*.opus)
+-------------------------------------
+The embedded 8-bit chiptune ringtone tracks in `ringtones/` are original
+AI-generated audio assets produced for bmphone and distributed under the same
+AGPL-3.0-only and commercial dual-licensing terms as bmphone.

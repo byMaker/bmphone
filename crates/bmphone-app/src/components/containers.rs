@@ -484,6 +484,7 @@ pub fn confirm_modal(
     title: &str,
     detail: &str,
     confirm_label: &str,
+    window_radius: u8,
 ) -> ConfirmModalOutcome {
     let screen = ctx.screen_rect();
     let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -496,7 +497,7 @@ pub fn confirm_modal(
             let (scrim_rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             ui.painter().rect_filled(
                 scrim_rect,
-                CornerRadius::same(TOKENS.window_radius),
+                CornerRadius::same(window_radius),
                 pal.scrim_modal,
             );
             resp

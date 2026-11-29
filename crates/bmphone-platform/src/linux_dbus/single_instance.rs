@@ -23,6 +23,7 @@ const SINGLE_INSTANCE_IFACE: &str = "com.bymaker.bmphone.SingleInstance";
 pub enum InstanceWakeEvent {
     ShowWindow,
     DialUri(String),
+    Quit,
 }
 
 /// Outcome of single-instance D-Bus registration at process startup.
@@ -81,8 +82,10 @@ pub fn acquire_or_forward_single_instance(initial_uri: Option<&str>) -> SingleIn
             let _ = thread::Builder::new()
                 .name("bmphone-single-instance".to_string())
                 .spawn(move || {
-                    let rule = MatchRule::new_method_call();
+                    let mut rule = MatchRule::new_method_call();
+                    rule.interface = Some(SINGLE_INSTANCE_IFACE.into());
                     let events_cb = Arc::clone(&worker_events);
+                    let quit_stop = Arc::clone(&worker_stop);
                     let _ = conn.start_receive(
                         rule,
                         Box::new(move |msg: Message, channel| {
@@ -109,18 +112,24 @@ pub fn acquire_or_forward_single_instance(initial_uri: Option<&str>) -> SingleIn
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .push_back(InstanceWakeEvent::ShowWindow);
+                                } else if member == "Quit" {
+                                    events_cb
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push_back(InstanceWakeEvent::Quit);
+                                    quit_stop.store(true, Ordering::Release);
                                 }
                                 let reply = msg.method_return();
                                 let _ = channel.send(reply);
-                                return false;
                             }
                             true
                         }),
                     );
 
                     while !worker_stop.load(Ordering::Acquire) {
-                        let _ = conn.process(Duration::from_millis(200));
+                        let _ = conn.process(Duration::from_millis(80));
                     }
+                    let _ = conn.release_name(SINGLE_INSTANCE_BUS_NAME);
                 });
 
             SingleInstanceOutcome::Primary(SingleInstanceHandle { events, stop })
@@ -174,4 +183,58 @@ pub fn has_status_notifier_watcher() -> bool {
         )
         .map(|(owned,)| owned)
         .unwrap_or(false)
+}
+
+/// Sends a graceful `Quit` request to any already-running `bmphone` instance over session D-Bus
+/// and waits up to `wait_timeout` for the D-Bus bus name to be released.
+/// Returns `true` if a running instance was found and signaled.
+pub fn request_quit_running_instance(wait_timeout: Duration) -> bool {
+    let Ok(conn) = Connection::new_session() else {
+        return false;
+    };
+    let dbus_proxy = conn.with_proxy(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        Duration::from_millis(500),
+    );
+    let owned = dbus_proxy
+        .method_call::<(bool,), _, _, _>(
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            (SINGLE_INSTANCE_BUS_NAME,),
+        )
+        .map(|(has_owner,)| has_owner)
+        .unwrap_or(false);
+    if !owned {
+        return false;
+    }
+
+    let app_proxy = conn.with_proxy(
+        SINGLE_INSTANCE_BUS_NAME,
+        SINGLE_INSTANCE_PATH,
+        Duration::from_millis(1_500),
+    );
+    if app_proxy
+        .method_call::<(), _, _, _>(SINGLE_INSTANCE_IFACE, "Quit", ())
+        .is_err()
+    {
+        return false;
+    }
+
+    let deadline = std::time::Instant::now() + wait_timeout;
+    while std::time::Instant::now() < deadline {
+        let still_owned = dbus_proxy
+            .method_call::<(bool,), _, _, _>(
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                (SINGLE_INSTANCE_BUS_NAME,),
+            )
+            .map(|(has_owner,)| has_owner)
+            .unwrap_or(false);
+        if !still_owned {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    true
 }

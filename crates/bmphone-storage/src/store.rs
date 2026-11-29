@@ -9,8 +9,8 @@ use crate::atomic::{
 };
 use crate::error::StorageError;
 use crate::models::{
-    sort_contacts, AccountId, AccountProfile, AppPreferences, CallHistoryEntry, ContactEntry,
-    ContactId, ContactSortOrder, RecentsFilter, MAX_SIP_ACCOUNTS,
+    sort_accounts, sort_contacts, AccountId, AccountProfile, AppPreferences, CallHistoryEntry,
+    ContactEntry, ContactId, ContactSortOrder, RecentsFilter, MAX_SIP_ACCOUNTS,
 };
 
 /// Maximum number of call history items retained in `recents.json` (oldest items beyond `10 000` wrap off the tail).
@@ -124,6 +124,7 @@ impl StorageManager {
             acc.clamp_field_lengths();
             acc.validate()?;
         }
+        sort_accounts(&mut accounts);
         Ok(accounts)
     }
 
@@ -136,7 +137,9 @@ impl StorageManager {
         for acc in accounts {
             acc.validate()?;
         }
-        write_json_atomic(&self.accounts_path(), &accounts)
+        let mut sorted = accounts.to_vec();
+        sort_accounts(&mut sorted);
+        write_json_atomic(&self.accounts_path(), &sorted)
     }
 
     pub fn upsert_account(
@@ -156,6 +159,7 @@ impl StorageManager {
             }
             accounts.push(profile);
         }
+        sort_accounts(&mut accounts);
         self.save_accounts(&accounts)?;
         Ok(accounts)
     }
@@ -572,8 +576,13 @@ mod tests {
         fifth.enabled = false;
         let updated_list = store.upsert_account(fifth).unwrap();
         assert_eq!(updated_list.len(), MAX_SIP_ACCOUNTS);
-        assert_eq!(updated_list[4].label, "Updated Line 5");
-        assert!(!updated_list[4].enabled);
+        let updated_fifth = updated_list
+            .iter()
+            .find(|a| a.id.as_str() == "acc-5")
+            .unwrap();
+        assert_eq!(updated_fifth.label, "Updated Line 5");
+        assert!(!updated_fifth.enabled);
+        assert_eq!(updated_list.last().unwrap().id.as_str(), "acc-5");
 
         // Removing one frees a slot for a new 10th account.
         let after_rm = store
@@ -646,6 +655,44 @@ mod tests {
         sort_contacts(&mut loaded, ContactSortOrder::ByExtension);
         let by_ext: Vec<&str> = loaded.iter().map(|c| c.display_name.as_str()).collect();
         assert_eq!(by_ext, vec!["Bob", "Charlie", "Zoe", "Alice", "Dave"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn accounts_sort_alphabetically_ascending_automatically() {
+        let root = unique_temp_dir("accounts-sort-az");
+        let store = StorageManager::single_root(&root);
+
+        for (id, label, user) in [
+            ("id-b", "branch-sip", "36"),
+            ("id-k", "Kamailio Proxy", "1001"),
+            ("id-o", "Ω Office PBX", "200"),
+            ("id-a", "Asterisk", "1002"),
+            ("id-f", "FreeSWITCH", "1004"),
+        ] {
+            let acc = AccountProfile::new(
+                AccountId::new(id).unwrap(),
+                label,
+                user,
+                "pbx.local",
+                "127.0.0.1",
+            );
+            store.upsert_account(acc).unwrap();
+        }
+
+        let loaded = store.load_accounts().unwrap();
+        let labels: Vec<&str> = loaded.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Asterisk",
+                "branch-sip",
+                "FreeSWITCH",
+                "Kamailio Proxy",
+                "Ω Office PBX"
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

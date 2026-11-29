@@ -243,6 +243,9 @@ impl PhoneController {
                 .release_focus_if_matches(account_id.as_str(), cid);
         }
         self.calls.retain(|c| &c.account_id != account_id);
+        if self.calls.is_empty() {
+            self.audio_hub.set_muted(false);
+        }
         if self
             .focused_call
             .as_ref()

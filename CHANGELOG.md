@@ -5,6 +5,19 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-11-29
+
+### Added
+- **Standard Linux CLI UX & Signal Shutdown (`bmphone-app`, `bmphone-platform`):**
+  - Added `-h` / `--help`, `-V` / `--version`, `-v` / `--verbose`, `-q` / `--quiet`, `--replace`, `--quit` (via D-Bus `SingleInstance`), `BMPHONE_LOG`, `NO_COLOR`, and POSIX/GNU exit codes (`0`, `1`, `2`, `130`), plus `SIGINT`/`SIGTERM` handling via `ctrlc` for clean SIP unregistration on console shutdown.
+  - Added automatic user-level freedesktop desktop entry and scalable `hicolor` icon installation (`ensure_user_desktop_integration`).
+  - Added repository brand kit (`assets/logo.svg`, `assets/logo-512.png`, `assets/social-preview.png`) and `rustdoc` logo branding.
+
+### Changed
+- **Brand Mark, Variant A Smart System Tray & Dependency Maintenance (`bmphone-platform`, `bmphone-app`, `NOTICE`):**
+  - Updated the window and `Settings -> About` brand icon to the 14-dot `bm` Yaru squircle (`render_app_squircle_rgba`) and redesigned the SNI system tray to Variant A (`phone.svg` outline/solid handset + status dot with registration breathing, call ringing blink, and contextual call/hold/mute/line switching menu actions).
+  - Upgraded `bmsip` (`bmsip-core`, `bmsip-media`, `bmsip-engine`) to `v0.17.1` (`019072d`) and expanded `NOTICE` / `Settings -> About` credits (`symphonia`, `ctrlc`, and embedded AI-generated ringtones).
+
 ## [0.8.0] - 2026-11-28
 
 ### Added

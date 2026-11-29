@@ -27,6 +27,56 @@ impl ThemeDetector for StaticThemeDetector {
     }
 }
 
+/// Registration and availability summary for a single enabled SIP line shown in the tray menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAccountStatus {
+    Online,
+    DoNotDisturb,
+    Registering,
+    Error,
+}
+
+impl TrayAccountStatus {
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Online => "Online",
+            Self::DoNotDisturb => "DND",
+            Self::Registering => "Registering…",
+            Self::Error => "Error",
+        }
+    }
+}
+
+/// Compact metadata for one enabled SIP account in the tray line switcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayAccountSummary {
+    pub id: String,
+    pub label: String,
+    pub username: String,
+    pub status: TrayAccountStatus,
+    pub is_active_outbound: bool,
+}
+
+/// Simplified call phase surfaced in the system tray call-control section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayCallPhase {
+    Incoming,
+    OutboundRinging,
+    Active,
+    OnHold { local_hold: bool, remote_hold: bool },
+}
+
+/// Active or ringing call summary shown at the top of the system tray menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayCallSummary {
+    pub account_id: String,
+    pub account_label: String,
+    pub call_id: String,
+    pub peer: String,
+    pub phase: TrayCallPhase,
+    pub is_focused: bool,
+}
+
 /// Summary pushed to the `StatusNotifierItem` tray icon and menu.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TrayState {
@@ -36,16 +86,36 @@ pub struct TrayState {
     pub has_error: bool,
     pub do_not_disturb: bool,
     pub in_call: bool,
+    pub muted: bool,
+    pub unread_missed_calls: u32,
     pub unread_voicemails: u32,
+    pub accounts: Vec<TrayAccountSummary>,
+    pub calls: Vec<TrayCallSummary>,
 }
 
 /// User actions triggered from the system tray menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     ShowWindow,
+    ShowMissedCalls,
+    AnswerCall {
+        account_id: String,
+        call_id: String,
+    },
+    HangupCall {
+        account_id: String,
+        call_id: String,
+    },
+    SetCallHold {
+        account_id: String,
+        call_id: String,
+        hold: bool,
+    },
+    SetMuted(bool),
     ToggleDoNotDisturb,
     CallVoicemail,
     SelectOutboundAccount(String),
+    ReconnectAllLines,
     QuitApplication,
 }
 

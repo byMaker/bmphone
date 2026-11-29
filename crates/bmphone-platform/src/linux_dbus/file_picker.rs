@@ -224,8 +224,8 @@ mod tests {
     #[test]
     fn decodes_percent_encoded_and_localhost_file_uris() {
         assert_eq!(
-            decode_file_uri("file:///home/maker/Music/My%20Ringtone%20%231.mp3"),
-            Some(PathBuf::from("/home/maker/Music/My Ringtone #1.mp3"))
+            decode_file_uri("file:///home/user/Music/My%20Ringtone%20%231.mp3"),
+            Some(PathBuf::from("/home/user/Music/My Ringtone #1.mp3"))
         );
         assert_eq!(
             decode_file_uri("file://localhost/tmp/test_tone.opus"),

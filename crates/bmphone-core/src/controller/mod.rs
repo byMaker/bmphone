@@ -18,7 +18,8 @@ use bmphone_audio::{
 };
 use bmphone_platform::{
     AppLogBuffer, CredentialStore, FileDialogBackend, LogLevel, NotificationAction,
-    NotificationBackend, TrayAction, TrayBackend, TrayState,
+    NotificationBackend, TrayAccountStatus, TrayAccountSummary, TrayAction, TrayBackend,
+    TrayCallPhase, TrayCallSummary, TrayState,
 };
 use bmphone_storage::{
     sort_contacts, AccountId, AccountProfile, AppPreferences, CallDirectionRecord,
@@ -200,6 +201,8 @@ pub struct PhoneController {
     pub(super) last_audio_call_state: AudioCallState,
     pub(super) last_route_probe_at: Instant,
     pub(super) last_route_ip: Option<IpAddr>,
+    pub(super) unread_missed_calls: u32,
+    pub(super) open_missed_history_requested: bool,
     pub(super) window_raise_requested: bool,
     pub(super) should_quit: bool,
 }
@@ -270,6 +273,8 @@ impl PhoneController {
             last_audio_call_state: AudioCallState::default(),
             last_route_probe_at: Instant::now(),
             last_route_ip: None,
+            unread_missed_calls: 0,
+            open_missed_history_requested: false,
             window_raise_requested: false,
             should_quit: false,
         };
@@ -310,6 +315,13 @@ impl PhoneController {
         req
     }
 
+    /// Consumes a pending tray request to jump directly to `History -> Missed`.
+    pub fn take_open_missed_history_request(&mut self) -> bool {
+        let req = self.open_missed_history_requested;
+        self.open_missed_history_requested = false;
+        req
+    }
+
     pub fn log_buffer(&self) -> &Arc<AppLogBuffer> {
         &self.logs
     }
@@ -330,6 +342,53 @@ impl PhoneController {
                 TrayAction::ShowWindow => {
                     self.window_raise_requested = true;
                 }
+                TrayAction::ShowMissedCalls => {
+                    self.window_raise_requested = true;
+                    self.open_missed_history_requested = true;
+                    if self.unread_missed_calls > 0 {
+                        self.unread_missed_calls = 0;
+                        self.sync_tray_state();
+                    }
+                }
+                TrayAction::AnswerCall {
+                    account_id,
+                    call_id,
+                } => {
+                    self.window_raise_requested = true;
+                    if let Ok(id) = AccountId::new(account_id) {
+                        let _ = self.handle_command(UiCommand::Answer {
+                            account_id: id,
+                            call_id,
+                        });
+                    }
+                }
+                TrayAction::HangupCall {
+                    account_id,
+                    call_id,
+                } => {
+                    if let Ok(id) = AccountId::new(account_id) {
+                        let _ = self.handle_command(UiCommand::Hangup {
+                            account_id: id,
+                            call_id,
+                        });
+                    }
+                }
+                TrayAction::SetCallHold {
+                    account_id,
+                    call_id,
+                    hold,
+                } => {
+                    if let Ok(id) = AccountId::new(account_id) {
+                        let _ = self.handle_command(UiCommand::SetHold {
+                            account_id: id,
+                            call_id,
+                            hold,
+                        });
+                    }
+                }
+                TrayAction::SetMuted(muted) => {
+                    let _ = self.handle_command(UiCommand::SetMuted { muted });
+                }
                 TrayAction::ToggleDoNotDisturb => {
                     let next = !self.preferences.do_not_disturb;
                     let _ = self.handle_command(UiCommand::SetDoNotDisturb { enabled: next });
@@ -344,6 +403,9 @@ impl PhoneController {
                             account_id: Some(id),
                         });
                     }
+                }
+                TrayAction::ReconnectAllLines => {
+                    let _ = self.handle_command(UiCommand::ReconnectNetwork);
                 }
                 TrayAction::QuitApplication => {
                     let _ = self.handle_command(UiCommand::Shutdown);
@@ -620,6 +682,7 @@ impl PhoneController {
             last_call_outcome: self.last_call_outcome.clone(),
             last_black_box_call,
             muted: self.audio_hub.is_muted(),
+            unread_missed_calls: self.unread_missed_calls,
             preferences: Arc::clone(&self.preferences),
             voice_vis: self.audio_hub.voice_telemetry(),
             audio_devices,
@@ -656,14 +719,91 @@ impl PhoneController {
             .count();
         let has_error =
             !self.failed_accounts.is_empty() || self.engines.values().any(|r| r.status.is_error());
-        let active_outbound_label = self
+
+        let active_outbound_id = self
             .preferences
             .default_outbound_account
             .as_ref()
-            .and_then(|id| self.accounts.iter().find(|a| &a.id == id && a.enabled))
-            .or_else(|| self.accounts.iter().find(|a| a.enabled))
+            .filter(|id| self.accounts.iter().any(|a| &a.id == *id && a.enabled))
+            .or_else(|| self.accounts.iter().find(|a| a.enabled).map(|a| &a.id));
+
+        let active_outbound_label = active_outbound_id
+            .and_then(|id| self.accounts.iter().find(|a| &a.id == id))
             .map(|a| format!("{} ({})", a.label, a.username))
             .unwrap_or_else(|| "No Active Line".to_string());
+
+        let accounts: Vec<TrayAccountSummary> = self
+            .accounts
+            .iter()
+            .filter(|a| a.enabled)
+            .map(|profile| {
+                let runtime_status = if let Some(running) = self.engines.get(&profile.id) {
+                    &running.status
+                } else if self.pending_dns.contains_key(&profile.id) {
+                    &AccountRegistrationStatus::Registering
+                } else if let Some(failed) = self.failed_accounts.get(&profile.id) {
+                    failed
+                } else {
+                    &AccountRegistrationStatus::Registering
+                };
+                let status = match runtime_status {
+                    AccountRegistrationStatus::Failed { .. } => TrayAccountStatus::Error,
+                    AccountRegistrationStatus::Registering
+                    | AccountRegistrationStatus::Unregistering
+                    | AccountRegistrationStatus::Disabled => TrayAccountStatus::Registering,
+                    AccountRegistrationStatus::Registered { .. } => {
+                        if self.preferences.do_not_disturb || profile.do_not_disturb {
+                            TrayAccountStatus::DoNotDisturb
+                        } else {
+                            TrayAccountStatus::Online
+                        }
+                    }
+                };
+                TrayAccountSummary {
+                    id: profile.id.0.clone(),
+                    label: profile.label.clone(),
+                    username: profile.username.clone(),
+                    status,
+                    is_active_outbound: active_outbound_id == Some(&profile.id),
+                }
+            })
+            .collect();
+
+        let calls: Vec<TrayCallSummary> = self
+            .calls
+            .iter()
+            .map(|c| {
+                let phase = match c.phase {
+                    CallLinePhase::Incoming => TrayCallPhase::Incoming,
+                    CallLinePhase::Dialing | CallLinePhase::Ringing | CallLinePhase::EarlyMedia => {
+                        TrayCallPhase::OutboundRinging
+                    }
+                    CallLinePhase::Active => TrayCallPhase::Active,
+                    CallLinePhase::OnHold {
+                        local_hold,
+                        remote_hold,
+                    } => TrayCallPhase::OnHold {
+                        local_hold,
+                        remote_hold,
+                    },
+                };
+                let is_focused = self
+                    .focused_call
+                    .as_ref()
+                    .is_some_and(|(a, cid)| a == &c.account_id && cid == &c.call_id);
+                TrayCallSummary {
+                    account_id: c.account_id.0.clone(),
+                    account_label: c.account_label.clone(),
+                    call_id: c.call_id.clone(),
+                    peer: c
+                        .peer_display
+                        .clone()
+                        .unwrap_or_else(|| c.peer_target.clone()),
+                    phase,
+                    is_focused,
+                }
+            })
+            .collect();
 
         let unread_voicemails: u32 = self
             .accounts
@@ -680,7 +820,11 @@ impl PhoneController {
             has_error,
             do_not_disturb: self.preferences.do_not_disturb,
             in_call: !self.calls.is_empty(),
+            muted: self.audio_hub.is_muted(),
+            unread_missed_calls: self.unread_missed_calls,
             unread_voicemails,
+            accounts,
+            calls,
         });
     }
 
@@ -780,6 +924,7 @@ impl PhoneController {
             self.stop_account_engine(&id);
         }
         self.audio_hub.clear_focus();
+        self.audio_hub.set_muted(false);
         if let Some(rt) = &self.audio_runtime {
             rt.set_call_state(AudioCallState::default());
             rt.shutdown();
@@ -895,6 +1040,366 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(ctrl.account_local_sip_addr(&acc_id).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_actions_sync_state_and_route_missed_calls_and_mute() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct MockTray {
+            states: Mutex<Vec<TrayState>>,
+            actions: Mutex<VecDeque<TrayAction>>,
+        }
+
+        impl TrayBackend for MockTray {
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn update_state(&self, state: &TrayState) {
+                self.states.lock().unwrap().push(state.clone());
+            }
+            fn poll_action(&self) -> Option<TrayAction> {
+                self.actions.lock().unwrap().pop_front()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bmphone-tray-ctrl-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let storage = StorageManager::new(dir.join("cfg"), dir.join("data"));
+        let tray = Arc::new(MockTray::default());
+        let deps = ControllerDeps {
+            storage,
+            credentials: Arc::new(bmphone_platform::InMemoryCredentialStore::default()),
+            logs: Arc::new(AppLogBuffer::default()),
+            audio_hub: Arc::new(SingleFocusAudioHub::new()),
+            audio_runtime: None,
+            tray: Arc::clone(&tray) as Arc<dyn TrayBackend>,
+            notifications: Arc::new(bmphone_platform::NoopNotificationBackend),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let mut ctrl = PhoneController::boot(deps).expect("boot");
+        ctrl.unread_missed_calls = 3;
+
+        let acc1 = AccountProfile::new(
+            AccountId::new("acc-1").expect("id1"),
+            "Office",
+            "1001",
+            "127.0.0.1",
+            "127.0.0.1",
+        );
+        let acc2 = AccountProfile::new(
+            AccountId::new("acc-2").expect("id2"),
+            "Support",
+            "1002",
+            "127.0.0.1",
+            "127.0.0.1",
+        );
+        ctrl.handle_command(UiCommand::UpsertAccount {
+            profile: acc1,
+            password: None,
+        })
+        .expect("upsert1");
+        ctrl.handle_command(UiCommand::UpsertAccount {
+            profile: acc2,
+            password: None,
+        })
+        .expect("upsert2");
+
+        {
+            let states = tray.states.lock().unwrap();
+            let last = states.last().expect("tray state");
+            assert_eq!(last.accounts.len(), 2);
+            assert!(last.accounts[0].is_active_outbound);
+            assert_eq!(last.unread_missed_calls, 3);
+        }
+
+        {
+            let mut q = tray.actions.lock().unwrap();
+            q.push_back(TrayAction::SetMuted(true));
+            q.push_back(TrayAction::SelectOutboundAccount("acc-2".to_string()));
+            q.push_back(TrayAction::ShowMissedCalls);
+        }
+        ctrl.tick();
+
+        assert!(ctrl.snapshot().muted);
+        assert_eq!(ctrl.snapshot().unread_missed_calls, 0);
+        assert!(ctrl.take_window_raise_request());
+        assert!(ctrl.take_open_missed_history_request());
+
+        let states = tray.states.lock().unwrap();
+        let final_state = states.last().expect("final tray state");
+        assert!(final_state.muted);
+        assert_eq!(final_state.unread_missed_calls, 0);
+        assert_eq!(final_state.active_outbound_label, "Support (1002)");
+        assert!(final_state.accounts[1].is_active_outbound);
+
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn call_lifecycle_updates_tray_phase_and_resets_mute_on_termination() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct MockTray {
+            states: Mutex<Vec<TrayState>>,
+            actions: Mutex<VecDeque<TrayAction>>,
+        }
+
+        impl TrayBackend for MockTray {
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn update_state(&self, state: &TrayState) {
+                self.states.lock().unwrap().push(state.clone());
+            }
+            fn poll_action(&self) -> Option<TrayAction> {
+                self.actions.lock().unwrap().pop_front()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bmphone-tray-call-lifecycle-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let storage = StorageManager::new(dir.join("cfg"), dir.join("data"));
+        let tray = Arc::new(MockTray::default());
+        let deps = ControllerDeps {
+            storage,
+            credentials: Arc::new(bmphone_platform::InMemoryCredentialStore::default()),
+            logs: Arc::new(AppLogBuffer::default()),
+            audio_hub: Arc::new(SingleFocusAudioHub::new()),
+            audio_runtime: None,
+            tray: Arc::clone(&tray) as Arc<dyn TrayBackend>,
+            notifications: Arc::new(bmphone_platform::NoopNotificationBackend),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let mut ctrl = PhoneController::boot(deps).expect("boot");
+
+        let acc_id = AccountId::new("acc-1").expect("acc");
+        let acc = AccountProfile::new(acc_id.clone(), "Work", "1001", "127.0.0.1", "127.0.0.1");
+        ctrl.handle_command(UiCommand::UpsertAccount {
+            profile: acc,
+            password: None,
+        })
+        .expect("upsert");
+
+        let visual_of = |tray_ref: &MockTray| {
+            let states = tray_ref.states.lock().unwrap();
+            let last = states.last().expect("tray state").clone();
+            let vis = bmphone_platform::resolve_tray_handset_visual(&last, 0);
+            (last, vis)
+        };
+
+        // Registered idle -> green hollow handset, no dot.
+        let now = Instant::now();
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::RegistrationChanged(bmsip_core::dialog::RegistrationState::Registered {
+                expires_secs: 300,
+                refresh_at: now + Duration::from_secs(240),
+                expires_at: now + Duration::from_secs(300),
+            }),
+        );
+        ctrl.sync_tray_state();
+        let (st, vis) = visual_of(&tray);
+        assert_eq!(st.online_accounts, 1);
+        assert_eq!(
+            vis,
+            bmphone_platform::TrayHandsetVisual {
+                handset_color: bmphone_platform::icon::TRAY_ONLINE_GREEN_RGBA,
+                handset_filled: false,
+                badge_dot: None,
+            }
+        );
+
+        // OutboundCallStarted -> CallRinging -> EarlyMediaStarted must stay OutboundRinging (not In Call).
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::OutboundCallStarted {
+                call_id: "c-out".to_string(),
+            },
+        );
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::CallRinging {
+                call_id: "c-out".to_string(),
+                status_code: 180,
+            },
+        );
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::EarlyMediaStarted {
+                call_id: "c-out".to_string(),
+                codec: "PCMU/8000".to_string(),
+                remote_rtp: std::net::SocketAddr::from(([127, 0, 0, 1], 40000)),
+            },
+        );
+        ctrl.sync_tray_state();
+        let (st, vis) = visual_of(&tray);
+        assert_eq!(st.calls.len(), 1);
+        assert_eq!(st.calls[0].phase, TrayCallPhase::OutboundRinging);
+        assert_eq!(
+            vis.handset_color,
+            bmphone_platform::icon::BRAND_ORANGE_B_RGBA
+        );
+        assert_eq!(
+            vis.badge_dot,
+            Some(bmphone_platform::icon::BRAND_BLUE_M_RGBA)
+        );
+
+        // CallEstablished -> Active (filled orange + blue dot).
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::CallEstablished {
+                call_id: "c-out".to_string(),
+                codec: "PCMU/8000".to_string(),
+                remote_rtp: std::net::SocketAddr::from(([127, 0, 0, 1], 40000)),
+            },
+        );
+        ctrl.sync_tray_state();
+        let (st, vis) = visual_of(&tray);
+        assert_eq!(st.calls[0].phase, TrayCallPhase::Active);
+        assert!(vis.handset_filled);
+        assert_eq!(
+            vis.handset_color,
+            bmphone_platform::icon::BRAND_ORANGE_B_RGBA
+        );
+        assert_eq!(
+            vis.badge_dot,
+            Some(bmphone_platform::icon::BRAND_BLUE_M_RGBA)
+        );
+
+        // SetMuted(true) -> dot turns red while handset stays solid orange.
+        ctrl.handle_command(UiCommand::SetMuted { muted: true })
+            .expect("mute");
+        let (st, vis) = visual_of(&tray);
+        assert!(st.muted);
+        assert_eq!(
+            vis.badge_dot,
+            Some(bmphone_platform::icon::TRAY_ERROR_RED_RGBA)
+        );
+
+        // SetHold(true) -> amber handset + red muted dot; SetHold(false) -> Active again.
+        ctrl.handle_command(UiCommand::SetHold {
+            account_id: acc_id.clone(),
+            call_id: "c-out".to_string(),
+            hold: true,
+        })
+        .expect("hold");
+        let (st, vis) = visual_of(&tray);
+        assert!(matches!(
+            st.calls[0].phase,
+            TrayCallPhase::OnHold {
+                local_hold: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            vis.handset_color,
+            bmphone_platform::icon::TRAY_HOLD_AMBER_RGBA
+        );
+        assert_eq!(
+            vis.badge_dot,
+            Some(bmphone_platform::icon::TRAY_ERROR_RED_RGBA)
+        );
+
+        ctrl.handle_command(UiCommand::SetHold {
+            account_id: acc_id.clone(),
+            call_id: "c-out".to_string(),
+            hold: false,
+        })
+        .expect("resume");
+        let (st, vis) = visual_of(&tray);
+        assert_eq!(st.calls[0].phase, TrayCallPhase::Active);
+        assert_eq!(
+            vis.handset_color,
+            bmphone_platform::icon::BRAND_ORANGE_B_RGBA
+        );
+
+        // CallTerminated while muted MUST clear `muted` and return to hollow green with no dot.
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::CallTerminated {
+                call_id: "c-out".to_string(),
+                status_code: Some(200),
+                reason: "BYE".to_string(),
+                black_box_json: String::new(),
+            },
+        );
+        ctrl.sync_tray_state();
+        let (st, vis) = visual_of(&tray);
+        assert!(!st.muted);
+        assert!(!st.in_call);
+        assert!(!vis.handset_filled);
+        assert_eq!(
+            vis.handset_color,
+            bmphone_platform::icon::TRAY_ONLINE_GREEN_RGBA
+        );
+        assert_eq!(vis.badge_dot, None);
+
+        // Unanswered IncomingCall -> Ringing green hollow<->filled + Missed orange dot on cancel.
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::IncomingCall {
+                call_id: "c-in".to_string(),
+                from: "sip:1003@127.0.0.1".to_string(),
+                to: "sip:1001@127.0.0.1".to_string(),
+            },
+        );
+        ctrl.sync_tray_state();
+        let (st, vis) = visual_of(&tray);
+        assert_eq!(st.calls[0].phase, TrayCallPhase::Incoming);
+        assert_eq!(
+            vis.handset_color,
+            bmphone_platform::icon::TRAY_ONLINE_GREEN_RGBA
+        );
+        assert!(vis.handset_filled);
+        assert_eq!(
+            vis.badge_dot,
+            Some(bmphone_platform::icon::BRAND_BLUE_M_RGBA)
+        );
+
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::CallTerminated {
+                call_id: "c-in".to_string(),
+                status_code: Some(487),
+                reason: "Request Terminated".to_string(),
+                black_box_json: String::new(),
+            },
+        );
+        ctrl.sync_tray_state();
+        let (st, vis) = visual_of(&tray);
+        assert_eq!(st.unread_missed_calls, 1);
+        assert!(!vis.handset_filled);
+        assert_eq!(
+            vis.handset_color,
+            bmphone_platform::icon::TRAY_ONLINE_GREEN_RGBA
+        );
+        assert_eq!(
+            vis.badge_dot,
+            Some(bmphone_platform::icon::BRAND_ORANGE_B_RGBA)
+        );
+
+        // Clicking Missed Calls in tray clears the orange badge dot.
+        tray.actions
+            .lock()
+            .unwrap()
+            .push_back(TrayAction::ShowMissedCalls);
+        ctrl.tick();
+        let (st, vis) = visual_of(&tray);
+        assert_eq!(st.unread_missed_calls, 0);
+        assert_eq!(vis.badge_dot, None);
+
+        drop(ctrl);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

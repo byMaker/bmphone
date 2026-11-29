@@ -3,8 +3,21 @@
 //! SAFETY_AND_RT: Lock-protected ring buffer for control-plane diagnostics (`Settings -> Logs`); never called from real-time `cpal` audio callbacks.
 
 use std::collections::VecDeque;
+use std::io::IsTerminal;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Parses a `BMPHONE_LOG`-style log threshold (`error`, `warn`, `info`, `off`), returning
+/// `Some(Some(level))` for enabled thresholds, `Some(None)` for `"off"`, and `None` if unrecognized.
+pub fn parse_env_log_level(raw: &str) -> Option<Option<LogLevel>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "quiet" | "0" => Some(None),
+        "error" | "err" => Some(Some(LogLevel::Error)),
+        "warn" | "warning" => Some(Some(LogLevel::Warn)),
+        "info" | "debug" | "trace" | "1" | "true" => Some(Some(LogLevel::Info)),
+        _ => None,
+    }
+}
 
 /// Severity level for structured application log entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,6 +68,7 @@ struct LogBufferInner {
     sensitive_tokens: Vec<String>,
     seq: u64,
     cached_snapshot: Option<(u64, LogLevel, Arc<[LogEntry]>)>,
+    console_min_level: Option<LogLevel>,
 }
 
 /// Thread-safe, secret-redacting bounded log buffer backing `Settings -> Logs`.
@@ -78,8 +92,15 @@ impl AppLogBuffer {
                 sensitive_tokens: Vec::new(),
                 seq: 1,
                 cached_snapshot: None,
+                console_min_level: None,
             }),
         }
+    }
+
+    /// Enables or disables mirroring redacted entries at or above `min_level` to `stderr`.
+    pub fn set_console_mirror(&self, min_level: Option<LogLevel>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.console_min_level = min_level;
     }
 
     /// Registers a secret string (e.g. a loaded SIP password) so any accidental occurrence is scrubbed before logging.
@@ -109,19 +130,43 @@ impl AppLogBuffer {
         category: impl Into<String>,
         message: impl AsRef<str>,
     ) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let scrubbed = redact_sensitive_text(message.as_ref(), &guard.sensitive_tokens);
-        if guard.entries.len() >= guard.capacity {
-            guard.entries.pop_front();
+        let mirror_entry = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let scrubbed = redact_sensitive_text(message.as_ref(), &guard.sensitive_tokens);
+            if guard.entries.len() >= guard.capacity {
+                guard.entries.pop_front();
+            }
+            let entry = LogEntry {
+                epoch_ms,
+                level,
+                category: category.into(),
+                message: scrubbed,
+            };
+            let should_mirror = guard.console_min_level.is_some_and(|min| level >= min);
+            guard.entries.push_back(entry.clone());
+            guard.seq = guard.seq.wrapping_add(1);
+            guard.cached_snapshot = None;
+            should_mirror.then_some(entry)
+        };
+
+        if let Some(entry) = mirror_entry {
+            let use_color =
+                std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+            if use_color {
+                let dt = crate::localtime::LocalDateTime::from_epoch_ms(entry.epoch_ms);
+                let lvl_col = match entry.level {
+                    LogLevel::Info => "\x1b[32mINFO\x1b[0m",
+                    LogLevel::Warn => "\x1b[33mWARN\x1b[0m",
+                    LogLevel::Error => "\x1b[31;1mERROR\x1b[0m",
+                };
+                eprintln!(
+                    "\x1b[2m{:02}:{:02}:{:02}\x1b[0m [{lvl_col}] \x1b[1m[{}]\x1b[0m {}",
+                    dt.hour, dt.minute, dt.second, entry.category, entry.message
+                );
+            } else {
+                eprintln!("{}", entry.format_line());
+            }
         }
-        guard.entries.push_back(LogEntry {
-            epoch_ms,
-            level,
-            category: category.into(),
-            message: scrubbed,
-        });
-        guard.seq = guard.seq.wrapping_add(1);
-        guard.cached_snapshot = None;
     }
 
     /// Returns a zero-copy cached `Arc` slice of entries at or above `min_level`.
@@ -229,5 +274,16 @@ mod tests {
         let s3 = buf.snapshot_arc(LogLevel::Info);
         assert!(!Arc::ptr_eq(&s1, &s3));
         assert_eq!(s3.len(), 2);
+    }
+
+    #[test]
+    fn parses_console_log_levels_case_insensitively() {
+        assert_eq!(parse_env_log_level("off"), Some(None));
+        assert_eq!(parse_env_log_level("QUIET"), Some(None));
+        assert_eq!(parse_env_log_level("error"), Some(Some(LogLevel::Error)));
+        assert_eq!(parse_env_log_level("warn"), Some(Some(LogLevel::Warn)));
+        assert_eq!(parse_env_log_level("INFO"), Some(Some(LogLevel::Info)));
+        assert_eq!(parse_env_log_level("debug"), Some(Some(LogLevel::Info)));
+        assert_eq!(parse_env_log_level("bogus"), None);
     }
 }

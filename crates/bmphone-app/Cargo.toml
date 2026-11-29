@@ -18,3 +18,4 @@ egui.workspace = true
 egui-phosphor.workspace = true
 eframe.workspace = true
 winit.workspace = true
+x11rb.workspace = true

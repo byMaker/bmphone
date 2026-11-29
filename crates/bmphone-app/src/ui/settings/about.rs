@@ -9,8 +9,8 @@ use egui::{
 use egui_phosphor::regular as ph;
 
 use crate::components::{
-    animated_collapsible, card_frame, icon_badge, outline_button_sized, outline_icon_button,
-    section_header, ToastKind,
+    animated_collapsible, card_frame, outline_button_sized, outline_icon_button, section_header,
+    ToastKind,
 };
 use crate::theme::{ControlSize, GnomeYaruPalette, TOKENS};
 use crate::ui::BmphoneApp;
@@ -27,14 +27,17 @@ impl BmphoneApp {
                 card_frame(&pal).show(ui, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(6.0);
-                        icon_badge(
-                            ui,
-                            &pal,
-                            ph::PHONE_CALL,
-                            pal.accent_yaru,
-                            54.0,
-                            if pal.is_dark { 0.22 } else { 0.14 },
-                        );
+                        let logo_tex = self.about_logo_tex.get_or_insert_with(|| {
+                            let side = 128usize;
+                            let rgba = bmphone_core::render_app_squircle_rgba(side as u32);
+                            let image = egui::ColorImage::from_rgba_unmultiplied([side, side], &rgba);
+                            ctx.load_texture(
+                                "bmphone-about-logo",
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            )
+                        });
+                        ui.image((logo_tex.id(), Vec2::splat(60.0)));
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new("bmphone")
@@ -307,6 +310,12 @@ impl BmphoneApp {
                                     "Apache-2.0",
                                     "StatusNotifierItem D-Bus system tray",
                                     "https://github.com/iovxw/ksni",
+                                ),
+                                (
+                                    "ctrlc",
+                                    "MIT OR Apache-2.0",
+                                    "Graceful POSIX SIGINT / SIGTERM signal handling",
+                                    "https://github.com/Detegr/rust-ctrlc",
                                 ),
                             ]
                             .into_iter()

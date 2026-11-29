@@ -58,7 +58,7 @@ pub fn styled_input_clearable_max(
 }
 
 /// Compact labeled form row (`label` on the left, arbitrary `COMPACT_INPUT_HEIGHT` control on the right)
-/// whose control column aligns to the exact same X-origin and width as [`labeled_input_row`] and [`inline_pill_selector`].
+/// whose control column aligns to the exact same X-origin and width as [`labeled_input_row`] and [`crate::components::inline_pill_selector`].
 pub fn labeled_control_row<R>(
     ui: &mut Ui,
     pal: &GnomeYaruPalette,

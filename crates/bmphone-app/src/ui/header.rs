@@ -144,7 +144,7 @@ impl BmphoneApp {
                 .on_hover_text("Minimize")
                 .clicked()
                 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    self.handle_minimize_action(ctx, snap);
                 }
 
                 let pad_active = self.tab == PrimaryTab::Dialpad

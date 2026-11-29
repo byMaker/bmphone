@@ -516,6 +516,7 @@ pub fn bottom_nav_bar<T: Copy + PartialEq>(
     pal: &GnomeYaruPalette,
     items: &[(T, &str)],
     current: T,
+    outer_bottom_radius: u8,
 ) -> Option<T> {
     if items.is_empty() {
         return None;
@@ -532,8 +533,8 @@ pub fn bottom_nav_bar<T: Copy + PartialEq>(
         CornerRadius {
             nw: 0,
             ne: 0,
-            sw: TOKENS.window_radius,
-            se: TOKENS.window_radius,
+            sw: outer_bottom_radius,
+            se: outer_bottom_radius,
         },
         pal.bg_card,
     );

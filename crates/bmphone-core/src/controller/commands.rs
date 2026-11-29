@@ -24,6 +24,9 @@ impl PhoneController {
     pub fn handle_command(&mut self, command: UiCommand) -> Result<Option<PathBuf>, CoreError> {
         let res = self.dispatch_command(command);
         self.sync_audio_call_state();
+        if !self.should_quit {
+            self.sync_tray_state();
+        }
         res
     }
 
@@ -175,6 +178,11 @@ impl PhoneController {
             UiCommand::ClearRecents => {
                 self.storage.clear_recents()?;
                 self.recents = Arc::from([]);
+                self.unread_missed_calls = 0;
+                Ok(None)
+            }
+            UiCommand::ClearUnreadMissedCalls => {
+                self.unread_missed_calls = 0;
                 Ok(None)
             }
             UiCommand::Dial { account_id, target } => {

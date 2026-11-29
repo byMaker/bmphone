@@ -10,7 +10,7 @@ pub mod theme;
 pub use file_picker::{spawn_ringtone_file_picker, LinuxFileDialogBackend};
 pub use notifications::LinuxNotificationBackend;
 pub use single_instance::{
-    acquire_or_forward_single_instance, has_status_notifier_watcher, InstanceWakeEvent,
-    SingleInstanceHandle, SingleInstanceOutcome,
+    acquire_or_forward_single_instance, has_status_notifier_watcher, request_quit_running_instance,
+    InstanceWakeEvent, SingleInstanceHandle, SingleInstanceOutcome,
 };
 pub use theme::LinuxThemeDetector;

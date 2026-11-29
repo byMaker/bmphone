@@ -371,6 +371,9 @@ impl PhoneController {
                     .position(|c| &c.account_id == account_id && c.call_id == call_id)
                 {
                     let finished = self.calls.remove(pos);
+                    if self.calls.is_empty() {
+                        self.audio_hub.set_muted(false);
+                    }
                     let now_ms = now_epoch_ms();
                     let was_connected = finished.connected_at_epoch_ms.is_some();
                     let duration_secs = finished
@@ -460,6 +463,7 @@ impl PhoneController {
                                 .unwrap_or_else(|| finished.peer_target.clone());
                             self.notifications
                                 .notify_missed_call(&caller, &finished.account_label);
+                            self.unread_missed_calls = self.unread_missed_calls.saturating_add(1);
                             CallOutcomeRecord::Missed
                         }
                     } else {

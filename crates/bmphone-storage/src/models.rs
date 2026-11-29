@@ -598,6 +598,19 @@ fn extension_sort_key(target: &str) -> (u8, u128, String, String) {
     (2, u128::MAX, user_part.to_string(), lower_full)
 }
 
+/// Sorts `accounts` in place alphabetically ascending by `label` (case-insensitive),
+/// with deterministic tie-breakers on `username` and `id`.
+pub fn sort_accounts(accounts: &mut [AccountProfile]) {
+    accounts.sort_by(|a, b| {
+        a.label
+            .trim()
+            .to_lowercase()
+            .cmp(&b.label.trim().to_lowercase())
+            .then_with(|| extension_sort_key(&a.username).cmp(&extension_sort_key(&b.username)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 /// Sorts `contacts` in place according to the global [`ContactSortOrder`].
 pub fn sort_contacts(contacts: &mut [ContactEntry], order: ContactSortOrder) {
     match order {

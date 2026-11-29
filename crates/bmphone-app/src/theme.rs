@@ -351,38 +351,13 @@ pub fn apply_gnome_yaru_theme(ctx: &Context, mode: ThemeMode) -> GnomeYaruPalett
     pal
 }
 
-/// Generates a clean `32x32` RGBA rounded Yaru orange badge icon for Wayland/X11 window decorations.
+/// Generates the `64x64` RGBA brand application icon (orange logo on dark graphite squircle)
+/// for Wayland/X11 window decorations and taskbars.
 pub fn build_window_icon() -> IconData {
-    let side = 32usize;
-    let mut rgba = vec![0u8; side * side * 4];
-    for y in 0..side {
-        for x in 0..side {
-            let fx = (x as f32 + 0.5) - 16.0;
-            let fy = (y as f32 + 0.5) - 16.0;
-            let dist = (fx * fx + fy * fy).sqrt();
-            let idx = (y * side + x) * 4;
-            if dist <= 14.5 {
-                let edge_alpha = ((14.5 - dist) * 255.0).clamp(0.0, 255.0) as u8;
-                let dot_left = ((fx + 4.5).powi(2) + (fy - 2.0).powi(2)).sqrt();
-                let dot_mid = (fx.powi(2) + fy.powi(2)).sqrt();
-                let dot_right = ((fx - 4.5).powi(2) + (fy + 2.0).powi(2)).sqrt();
-                if dot_left <= 2.4 || dot_mid <= 2.0 || dot_right <= 2.4 {
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
-                    rgba[idx + 3] = edge_alpha;
-                } else {
-                    rgba[idx] = YARU_ACCENT_RGB.0;
-                    rgba[idx + 1] = YARU_ACCENT_RGB.1;
-                    rgba[idx + 2] = YARU_ACCENT_RGB.2;
-                    rgba[idx + 3] = edge_alpha;
-                }
-            }
-        }
-    }
+    let side = 64u32;
     IconData {
-        rgba,
-        width: side as u32,
-        height: side as u32,
+        rgba: bmphone_core::render_app_squircle_rgba(side),
+        width: side,
+        height: side,
     }
 }

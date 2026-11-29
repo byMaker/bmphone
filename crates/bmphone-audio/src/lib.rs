@@ -3,6 +3,10 @@
 //! SAFETY_AND_RT: Lock-free atomic focus/mute/telemetry primitives; real-time callback paths strictly forbid heap allocations, mutexes, syscalls, panics, and logging.
 
 #![forbid(unsafe_code)]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/byMaker/bmphone/master/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/byMaker/bmphone/master/assets/logo.svg"
+)]
 
 pub mod aec3;
 pub mod aec_backends;

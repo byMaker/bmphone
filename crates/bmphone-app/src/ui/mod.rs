@@ -11,7 +11,7 @@ mod settings;
 mod window_chrome;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bmphone_core::{
     truncate_with_dots, AccountId, AppStateSnapshot, CodecChoice, ContactId,
@@ -297,8 +297,13 @@ pub struct BmphoneApp {
     pub(super) pending_ringtone_picker:
         Option<std::sync::mpsc::Receiver<CustomRingtonePickerResult>>,
     last_dispatch_ms: u64,
+    last_frame_tick_at: Instant,
     pub(super) allow_close_now: bool,
+    reopen_immediately: bool,
+    pending_raise_while_occluded: bool,
     last_logical_size: Vec2,
+    rounded_window_corners: bool,
+    pub(super) about_logo_tex: Option<egui::TextureHandle>,
 }
 
 impl BmphoneApp {
@@ -359,14 +364,23 @@ impl BmphoneApp {
             active_toast: None,
             pending_ringtone_picker: None,
             last_dispatch_ms: 0,
+            last_frame_tick_at: Instant::now(),
             allow_close_now: false,
+            reopen_immediately: false,
+            pending_raise_while_occluded: false,
             last_logical_size: Vec2::new(420.0, 640.0),
+            rounded_window_corners: true,
+            about_logo_tex: None,
         }
     }
 
     /// Re-initializes window-bound state before attaching to a newly opened `eframe` viewport.
-    pub fn prepare_for_window(&mut self, ctx: &egui::Context) {
+    pub fn prepare_for_window(&mut self, ctx: &egui::Context, rounded_window_corners: bool) {
         self.allow_close_now = false;
+        self.reopen_immediately = false;
+        self.rounded_window_corners = rounded_window_corners;
+        self.about_logo_tex = None;
+        self.last_frame_tick_at = Instant::now();
         self.applied_theme = None;
         let scale = self
             .controller
@@ -376,6 +390,15 @@ impl BmphoneApp {
             .clamp(MIN_UI_SCALE, MAX_UI_SCALE);
         self.applied_ui_scale = scale;
         ctx.set_zoom_factor(scale);
+    }
+
+    /// Returns the outer window corner radius (`0` when running on an uncomposited X11 WM).
+    pub fn shell_window_radius(&self) -> u8 {
+        if self.rounded_window_corners {
+            TOKENS.window_radius
+        } else {
+            0
+        }
     }
 
     /// Returns `(logical_window_size, ui_scale)` for recreating the viewport after background hide.
@@ -392,6 +415,79 @@ impl BmphoneApp {
     /// Returns `true` when a permanent application exit (`Shutdown` / `Quit`) was requested.
     pub fn should_quit(&self) -> bool {
         self.controller.should_quit()
+    }
+
+    /// Initiates a clean shutdown (e.g. from OS signals or D-Bus `--quit`), flushing SIP un-registrations.
+    pub fn request_graceful_quit(&mut self) {
+        if self.was_in_audio_settings {
+            self.was_in_audio_settings = false;
+            self.dispatch(UiCommand::SetAudioMonitorActive { active: false });
+        }
+        self.active_popover = None;
+        self.allow_close_now = true;
+        let _ = self.controller.handle_command(UiCommand::Shutdown);
+    }
+
+    /// Consumes a request to immediately recreate the GUI surface (used on Wayland to raise an unfocused window).
+    pub fn take_reopen_immediately(&mut self) -> bool {
+        std::mem::take(&mut self.reopen_immediately)
+    }
+
+    /// Returns elapsed wall time since `eframe::App::update` last ticked `PhoneController`.
+    pub fn last_frame_tick_elapsed(&self) -> Duration {
+        self.last_frame_tick_at.elapsed()
+    }
+
+    /// Polls SIP engines, tray actions, and single-instance events while the open window is occluded or minimized.
+    /// Returns `(wake_window, should_quit)`.
+    pub fn poll_while_occluded(&mut self) -> (bool, bool) {
+        let mut wake = false;
+        while let Some(event) = self.single_instance.poll_event() {
+            match event {
+                InstanceWakeEvent::ShowWindow => {
+                    wake = true;
+                }
+                InstanceWakeEvent::DialUri(uri) => {
+                    self.dismiss_call_overlay = false;
+                    self.dispatch(UiCommand::Dial {
+                        account_id: None,
+                        target: uri,
+                    });
+                    wake = true;
+                }
+                InstanceWakeEvent::Quit => {
+                    self.request_graceful_quit();
+                }
+            }
+        }
+
+        self.controller.tick();
+        if self.controller.take_window_raise_request() {
+            self.dismiss_call_overlay = false;
+            wake = true;
+        }
+        if self.controller.take_open_missed_history_request() {
+            self.apply_open_missed_history_navigation();
+            wake = true;
+        }
+        if wake {
+            self.pending_raise_while_occluded = true;
+        }
+        (wake, self.controller.should_quit())
+    }
+
+    /// Consumes a tray/notification wakeup for opening `History -> Missed`.
+    fn apply_open_missed_history_navigation(&mut self) {
+        self.active_popover = None;
+        self.tab = PrimaryTab::Recents;
+        self.recents_filter = RecentsFilter::Missed;
+        let snap = self.controller.snapshot();
+        if snap.last_call_outcome.is_some() {
+            self.dispatch(UiCommand::DismissLastCallOutcome);
+        }
+        if !snap.active_calls.is_empty() {
+            self.dismiss_call_overlay = true;
+        }
     }
 
     /// Ticks SIP engines, tray actions, and D-Bus single-instance wakeups while the GUI window is closed to background.
@@ -411,12 +507,20 @@ impl BmphoneApp {
                     });
                     should_reopen = true;
                 }
+                InstanceWakeEvent::Quit => {
+                    self.request_graceful_quit();
+                    should_reopen = true;
+                }
             }
         }
 
         self.controller.tick();
         if self.controller.take_window_raise_request() {
             self.dismiss_call_overlay = false;
+            should_reopen = true;
+        }
+        if self.controller.take_open_missed_history_request() {
+            self.apply_open_missed_history_navigation();
             should_reopen = true;
         }
         should_reopen || self.controller.should_quit()
@@ -516,9 +620,47 @@ impl BmphoneApp {
     }
 
     fn raise_and_focus_window(&mut self, ctx: &egui::Context) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if crate::window_platform::is_wayland_session() {
+            let already_focused = ctx.input(|i| i.focused);
+            if !already_focused {
+                if self.was_in_audio_settings {
+                    self.was_in_audio_settings = false;
+                    self.dispatch(UiCommand::SetAudioMonitorActive { active: false });
+                }
+                self.active_popover = None;
+                self.reopen_immediately = true;
+                self.allow_close_now = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
+            }
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+    }
+
+    /// Minimizes on X11 (or Wayland without tray) and parks to background tray on Wayland when a tray host exists,
+    /// because Wayland's `xdg_toplevel` cannot un-minimize or raise windows programmatically.
+    pub(super) fn handle_minimize_action(&mut self, ctx: &egui::Context, snap: &AppStateSnapshot) {
+        if crate::window_platform::is_wayland_session() && snap.tray_available {
+            if self.was_in_audio_settings {
+                self.was_in_audio_settings = false;
+                self.dispatch(UiCommand::SetAudioMonitorActive { active: false });
+            }
+            if snap.tone_playing {
+                self.dispatch(UiCommand::StopAudioPreview);
+            }
+            self.active_popover = None;
+            self.allow_close_now = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
     }
 
     pub(super) fn handle_close_action(&mut self, ctx: &egui::Context, snap: &AppStateSnapshot) {
@@ -568,7 +710,14 @@ impl BmphoneApp {
             ),
         };
 
-        match confirm_modal(ctx, &self.palette, title, &detail, &confirm_label) {
+        match confirm_modal(
+            ctx,
+            &self.palette,
+            title,
+            &detail,
+            &confirm_label,
+            self.shell_window_radius(),
+        ) {
             ConfirmModalOutcome::Confirmed => {
                 self.confirm_modal = None;
                 match pending {
@@ -622,6 +771,9 @@ impl eframe::App for BmphoneApp {
                         target: uri,
                     });
                 }
+                InstanceWakeEvent::Quit => {
+                    self.request_graceful_quit();
+                }
             }
         }
 
@@ -666,8 +818,16 @@ impl eframe::App for BmphoneApp {
         }
 
         self.controller.tick();
+        self.last_frame_tick_at = Instant::now();
+        let occluded_raise = std::mem::take(&mut self.pending_raise_while_occluded);
         if self.controller.take_window_raise_request() {
             self.dismiss_call_overlay = false;
+            self.raise_and_focus_window(ctx);
+        } else if occluded_raise {
+            self.raise_and_focus_window(ctx);
+        }
+        if self.controller.take_open_missed_history_request() {
+            self.apply_open_missed_history_navigation();
             self.raise_and_focus_window(ctx);
         }
 
@@ -787,6 +947,13 @@ impl eframe::App for BmphoneApp {
             }
         }
         let showing_post_call = post_call_timing.is_some();
+        if snap.unread_missed_calls > 0
+            && (snap.active_calls.is_empty() || self.dismiss_call_overlay)
+            && !showing_post_call
+            && self.tab == PrimaryTab::Recents
+        {
+            self.dispatch(UiCommand::ClearUnreadMissedCalls);
+        }
 
         // Automatically surface new in-call Transfer progress/errors as a floating top mini-toast
         for line in &snap.active_calls {
@@ -829,6 +996,7 @@ impl eframe::App for BmphoneApp {
         }
 
         let pal = self.palette;
+        let shell_radius = self.shell_window_radius();
 
         egui::TopBottomPanel::top("header-bar")
             .show_separator_line(true)
@@ -836,8 +1004,8 @@ impl eframe::App for BmphoneApp {
                 Frame::new()
                     .fill(pal.bg_card)
                     .corner_radius(CornerRadius {
-                        nw: TOKENS.window_radius,
-                        ne: TOKENS.window_radius,
+                        nw: shell_radius,
+                        ne: shell_radius,
                         sw: 0,
                         se: 0,
                     })
@@ -855,8 +1023,8 @@ impl eframe::App for BmphoneApp {
                     .corner_radius(CornerRadius {
                         nw: 0,
                         ne: 0,
-                        sw: TOKENS.window_radius,
-                        se: TOKENS.window_radius,
+                        sw: shell_radius,
+                        se: shell_radius,
                     })
                     .inner_margin(Margin::ZERO),
             )
@@ -886,6 +1054,7 @@ impl eframe::App for BmphoneApp {
                         (PrimaryTab::Settings, settings_label.as_str()),
                     ],
                     active_nav,
+                    shell_radius,
                 ) {
                     if showing_post_call {
                         self.dispatch(UiCommand::DismissLastCallOutcome);
@@ -986,7 +1155,7 @@ impl eframe::App for BmphoneApp {
         ))
         .rect_stroke(
             ctx.screen_rect().shrink(0.5),
-            CornerRadius::same(TOKENS.window_radius),
+            CornerRadius::same(shell_radius),
             Stroke::new(1.0_f32, pal.border),
             StrokeKind::Inside,
         );
