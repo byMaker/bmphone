@@ -160,6 +160,7 @@ pub struct IncomingCallNotification {
 pub enum NotificationAction {
     Answer { account_id: String, call_id: String },
     Decline { account_id: String, call_id: String },
+    ShowMissedCalls,
     DialVoicemail { account_id: String },
     FocusWindow,
 }
@@ -173,6 +174,9 @@ pub trait NotificationBackend: Send + Sync {
 
     fn notify_missed_call(&self, caller_display: &str, account_label: &str);
 
+    /// Closes all tracked missed-call notifications (e.g. after viewing History -> Missed).
+    fn dismiss_missed_calls(&self) {}
+
     fn notify_voicemail(
         &self,
         account_id: &str,
@@ -180,6 +184,12 @@ pub trait NotificationBackend: Send + Sync {
         new_count: u32,
         urgent_count: u32,
     );
+
+    /// Closes any tracked voicemail notification for `account_id` (e.g. `MWI = 0` or retrieval dial).
+    fn dismiss_voicemail(&self, _account_id: &str) {}
+
+    /// Closes all tracked desktop notifications (used on clean application shutdown).
+    fn dismiss_all(&self) {}
 
     fn poll_action(&self) -> Option<NotificationAction>;
 }

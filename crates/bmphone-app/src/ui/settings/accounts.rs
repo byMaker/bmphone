@@ -5,8 +5,9 @@
 use bmphone_core::{
     truncate_with_dots, AccountId, AccountProfile, AppStateSnapshot, CodecChoice, DtmfMode,
     RedactedSecret, SipTransportKind, SrtpPolicy, UiCommand, VoicemailMwiPolicy,
-    MAX_ACCOUNT_LABEL_CHARS, MAX_DISPLAY_NAME_CHARS, MAX_HOST_DOMAIN_CHARS, MAX_SIP_ACCOUNTS,
-    MAX_SIP_PASSWORD_CHARS, MAX_SIP_TARGET_CHARS, MAX_SIP_USERNAME_CHARS,
+    MAX_ACCOUNT_LABEL_CHARS, MAX_DISPLAY_NAME_CHARS, MAX_HOST_DOMAIN_CHARS,
+    MAX_PICKUP_PREFIX_CHARS, MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS, MAX_SIP_TARGET_CHARS,
+    MAX_SIP_USERNAME_CHARS,
 };
 use egui::{Frame, Margin, RichText, ScrollArea, Ui, Vec2};
 use egui_phosphor::regular as ph;
@@ -291,6 +292,7 @@ impl BmphoneApp {
                                             .voicemail_target
                                             .clone()
                                             .unwrap_or_default(),
+                                        pickup_prefix: acc.profile.pickup_prefix.clone(),
                                         preferred_codecs: if acc.profile.preferred_codecs.is_empty()
                                         {
                                             CodecChoice::default_priority()
@@ -523,7 +525,7 @@ impl BmphoneApp {
         ui.add_space(4.0);
         render_linked_codec_dropdowns(ui, &pal, &mut self.account_draft.preferred_codecs);
 
-        render_editor_group_header(ui, &pal, "Voicemail & MWI", false);
+        render_editor_group_header(ui, &pal, "Voicemail, MWI & BLF", false);
         labeled_input_row(
             ui,
             &pal,
@@ -548,6 +550,18 @@ impl BmphoneApp {
                 (VoicemailMwiPolicy::Disabled, "Off"),
             ],
             &mut self.account_draft.voicemail_mwi,
+        );
+        labeled_input_row(
+            ui,
+            &pal,
+            "acc_pickup_prefix",
+            "Pickup Prefix",
+            &mut self.account_draft.pickup_prefix,
+            "** (empty = SIP Replaces)",
+            false,
+            false,
+            true,
+            MAX_PICKUP_PREFIX_CHARS,
         );
 
         ui.add_space(4.0);
@@ -606,6 +620,7 @@ impl BmphoneApp {
                 profile.voicemail_mwi = self.account_draft.voicemail_mwi;
                 profile.voicemail_target = (!self.account_draft.voicemail_target.trim().is_empty())
                     .then(|| self.account_draft.voicemail_target.trim().to_string());
+                profile.pickup_prefix = self.account_draft.pickup_prefix.trim().to_string();
                 if !self.account_draft.preferred_codecs.is_empty() {
                     profile.preferred_codecs = self.account_draft.preferred_codecs.clone();
                 }

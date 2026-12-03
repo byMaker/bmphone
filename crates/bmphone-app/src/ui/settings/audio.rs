@@ -14,9 +14,9 @@ use egui::{
 use egui_phosphor::regular as ph;
 
 use crate::components::{
-    anchored_popover, card_frame, circle_icon_button, outline_button_sized, outline_icon_button,
-    outline_icon_button_enabled, paint_close_x, paint_segmented_track, percentage_gain_slider,
-    section_header, COMPACT_INPUT_HEIGHT,
+    card_frame, help_popover, inline_pill_selector, outline_button_sized, outline_icon_button,
+    outline_icon_button_enabled, paint_segmented_track, percentage_gain_slider, section_header,
+    COMPACT_INPUT_HEIGHT,
 };
 use crate::theme::{ControlSize, GnomeYaruPalette, TOKENS};
 use crate::ui::{ActivePopover, AudioHelpTopic, BmphoneApp};
@@ -373,14 +373,14 @@ impl BmphoneApp {
                     let mut remove_custom_clicked = false;
                     let mut newly_selected_ringtone: Option<String> = None;
                     let picker_open = self.pending_ringtone_picker.is_some();
-                    let preview_btn_label = if snap.tone_playing {
+                    let preview_btn_label = if snap.ringtone_preview_playing {
                         format!("{} Stop", ph::STOP)
                     } else {
                         format!("{} Preview", ph::PLAY)
                     };
 
                     section_header(ui, &pal, "Ringtone", TOKENS.font_body, 28.0, |ui| {
-                        let tip = if snap.tone_playing {
+                        let tip = if snap.ringtone_preview_playing {
                             "Stop preview"
                         } else {
                             "Preview ringtone (up to 20s)"
@@ -389,7 +389,7 @@ impl BmphoneApp {
                             ui,
                             &pal,
                             &preview_btn_label,
-                            snap.tone_playing,
+                            snap.ringtone_preview_playing,
                             86.0,
                             ControlSize::Sm,
                         )
@@ -479,7 +479,7 @@ impl BmphoneApp {
                     } else if remove_custom_clicked {
                         self.dispatch(UiCommand::ClearCustomRingtone);
                     } else if preview_clicked {
-                        if snap.tone_playing {
+                        if snap.ringtone_preview_playing {
                             self.dispatch(UiCommand::StopAudioPreview);
                         } else {
                             self.dispatch(UiCommand::PreviewRingtone {
@@ -487,13 +487,52 @@ impl BmphoneApp {
                             });
                         }
                     } else if let Some(new_id) = newly_selected_ringtone {
-                        if snap.tone_playing {
+                        if snap.ringtone_preview_playing {
                             self.dispatch(UiCommand::PreviewRingtone {
                                 ringtone_id: new_id,
                             });
                         }
                     }
                 });
+
+                ui.add_space(TOKENS.section_gap);
+                let mut preview_cue: Option<bool> = None;
+                card_frame(&pal).show(ui, |ui| {
+                    section_header(ui, &pal, "Call Tones", TOKENS.font_body, 22.0, |_ui| {});
+                    ui.add_space(4.0);
+                    let prev_connect = prefs.audio.connect_tone_enabled;
+                    if inline_pill_selector(
+                        ui,
+                        &pal,
+                        "call_connect_tone_sel",
+                        "Connect Tone",
+                        &[(false, "Off"), (true, "On")],
+                        &mut prefs.audio.connect_tone_enabled,
+                    ) {
+                        changed = true;
+                        if !prev_connect && prefs.audio.connect_tone_enabled {
+                            preview_cue = Some(true);
+                        }
+                    }
+                    ui.add_space(8.0);
+                    let prev_end = prefs.audio.end_tone_enabled;
+                    if inline_pill_selector(
+                        ui,
+                        &pal,
+                        "call_end_tone_sel",
+                        "End Tone",
+                        &[(false, "Off"), (true, "On")],
+                        &mut prefs.audio.end_tone_enabled,
+                    ) {
+                        changed = true;
+                        if !prev_end && prefs.audio.end_tone_enabled {
+                            preview_cue = Some(false);
+                        }
+                    }
+                });
+                if let Some(connect) = preview_cue {
+                    self.dispatch(UiCommand::PlayCallCuePreview { connect });
+                }
             });
 
         if changed {
@@ -505,126 +544,61 @@ impl BmphoneApp {
         }
     }
 
-    fn render_audio_help_popover(
+    pub(in crate::ui) fn render_audio_help_popover(
         &mut self,
         ctx: &Context,
         topic: AudioHelpTopic,
         anchor_rect: Rect,
     ) {
         let pal = self.palette;
-        let screen = ctx.screen_rect();
-        let pop_w = 296.0_f32.min((screen.width() - 24.0).max(220.0));
-        let est_h = 192.0_f32;
-        let x = anchor_rect
-            .left()
-            .clamp(12.0, (screen.right() - pop_w - 12.0).max(12.0));
-        let y = if anchor_rect.bottom() + est_h + 10.0 <= screen.bottom() {
-            anchor_rect.bottom() + 6.0
-        } else {
-            (anchor_rect.top() - est_h - 6.0).max(40.0)
-        };
-
         let (title, summary, bullets): (&str, &str, [&str; 3]) = match topic {
             AudioHelpTopic::MicAutoGain => (
-                "Microphone Auto Gain (AGC)",
-                "Automatically levels your voice and prevents loud peaks from clipping without boosting background silence. While active, manual Mic Gain is set to Auto.",
+                "Microphone Auto Gain",
+                "Levels your voice automatically without boosting silence; Mic Gain switches to Auto.",
                 [
-                    "Low — Gentle lift (+10 dB max). Best for speakerphone.",
-                    "Med — Balanced leveling (+16 dB max) for headsets and USB mics.",
-                    "High — Strong boost (+24 dB max) for very quiet laptop mics.",
+                    "Low (+10 dB) — Gentle lift for speakerphones.",
+                    "Med (+16 dB) — Balanced for headsets & USB mics.",
+                    "High (+24 dB) — Strong boost for quiet laptop mics.",
                 ],
             ),
             AudioHelpTopic::SpeakerAutoLevel => (
-                "Speaker Auto Level (ALC)",
-                "Balances quiet and loud callers to a steady listening level and softens sudden loud clicks. The Speaker Gain slider still controls your headphone volume.",
+                "Speaker Auto Level",
+                "Balances quiet and loud callers and softens sudden peaks. Speaker Gain stays manual.",
                 [
-                    "Low — Peak limiter + gentle lift (+10 dB) with zero hiss boost.",
-                    "Med — Balanced everyday caller normalization (+16 dB max).",
-                    "High — Maximum boost (+22 dB max) for whisper-quiet callers.",
+                    "Low (+10 dB) — Limiter + light lift, no hiss boost.",
+                    "Med (+16 dB) — Everyday caller normalization.",
+                    "High (+22 dB) — Boosts whisper-quiet callers.",
                 ],
             ),
             AudioHelpTopic::EchoCancel => (
-                "Acoustic Echo Cancellation (AEC)",
-                "Removes your speakers' sound from your microphone so the caller doesn't hear an echo. Keep Off when wearing headphones for purest audio.",
+                "Echo Cancellation (AEC)",
+                "Removes speaker echo from your mic. Keep Off on headphones for purest audio.",
                 [
-                    "Built-in — Dual-filter P-MDF tuned for wide desktop/USB delays.",
-                    "Sonora — Pure-Rust port of WebRTC APM (AEC3 + HPF).",
-                    "AEC3 — Pure-Rust WebRTC linear AEC3 graph pipeline.",
+                    "Built-in — Dual-filter P-MDF for wide USB delays.",
+                    "Sonora — WebRTC APM (AEC3 + high-pass filter).",
+                    "AEC3 — Pure-Rust WebRTC linear AEC3 pipeline.",
                 ],
             ),
             AudioHelpTopic::NoiseSuppress => (
-                "Microphone Noise Filter (DNR)",
-                "Reduces steady background microphone noise such as fans, air conditioning, and high-frequency USB interference.",
+                "Microphone Noise Filter",
+                "Reduces steady background fan, AC, and USB interference noise.",
                 [
-                    "Low (~6 dB) — Light hiss cleanup keeping natural voice warmth.",
-                    "Med (~12 dB) — Office background, fan, and USB whine cleanup.",
-                    "High (~21 dB) — Strong suppression for noisy environments.",
+                    "Low (~6 dB) — Light cleanup keeping natural warmth.",
+                    "Med (~12 dB) — Office, fan, and USB whine cleanup.",
+                    "High (~21 dB) — Strong filtering for noisy rooms.",
                 ],
             ),
         };
 
-        let (close_clicked, should_close) = anchored_popover(
+        if help_popover(
             ctx,
             &pal,
             Id::new(("audio-help-popover", topic as u8)),
-            Pos2::new(x, y),
-            pop_w,
-            12,
             anchor_rect,
-            4.0,
-            |ui| {
-                let mut close_clicked = false;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(
-                        RichText::new(ph::QUESTION)
-                            .size(TOKENS.font_body)
-                            .color(pal.accent_yaru),
-                    );
-                    ui.label(
-                        RichText::new(title)
-                            .size(TOKENS.font_label)
-                            .color(pal.fg_primary)
-                            .strong(),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if circle_icon_button(ui, &pal, 20.0, false, |p, c, col| {
-                            paint_close_x(p, c, 8.5, col);
-                        })
-                        .clicked()
-                        {
-                            close_clicked = true;
-                        }
-                    });
-                });
-                ui.add_space(5.0);
-                ui.label(
-                    RichText::new(summary)
-                        .size(TOKENS.font_sub)
-                        .color(pal.fg_muted),
-                );
-                ui.add_space(6.0);
-                for bullet in bullets {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        ui.label(
-                            RichText::new("•")
-                                .size(TOKENS.font_tiny)
-                                .color(pal.accent_yaru)
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(bullet)
-                                .size(TOKENS.font_tiny)
-                                .color(pal.fg_primary),
-                        );
-                    });
-                }
-                close_clicked
-            },
-        );
-
-        if close_clicked || should_close {
+            title,
+            summary,
+            &bullets,
+        ) {
             self.active_popover = None;
         }
     }

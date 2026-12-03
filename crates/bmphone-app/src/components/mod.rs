@@ -8,6 +8,7 @@ pub mod icons;
 pub mod inputs;
 pub mod navigation;
 
+pub(crate) use buttons::fit_galley_with_dots;
 pub use buttons::{
     circle_icon_button, dropdown_account_row, outline_button_sized, outline_icon_button,
     outline_icon_button_enabled, outline_pill_button, outline_pill_sized, solid_button,
@@ -16,8 +17,8 @@ pub use buttons::{
 };
 pub use containers::{
     anchored_popover, animated_collapsible, card_frame, confirm_modal, empty_state_card,
-    floating_toast_overlay, list_row, list_row_3line, paint_tinted_badge, section_header,
-    ConfirmModalOutcome, ToastKind,
+    floating_toast_overlay, help_popover, list_row, list_row_3line, paint_tinted_badge,
+    section_header, ConfirmModalOutcome, ToastKind,
 };
 pub use icons::{
     icon_badge, paint_backspace_icon, paint_close_x, paint_hash_icon, paint_minimize_dash,

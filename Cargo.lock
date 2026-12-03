@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-app"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bmphone-core",
  "eframe",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-audio"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "aec3",
  "bmsip-engine",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bmphone-audio",
  "bmphone-platform",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-platform"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ab_glyph",
  "ctrlc",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-storage"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -453,13 +453,13 @@ dependencies = [
 
 [[package]]
 name = "bmsip-core"
-version = "0.17.1"
-source = "git+https://github.com/byMaker/bmsip.git?rev=019072d1500e354d14471332e4c1dc6b08139335#019072d1500e354d14471332e4c1dc6b08139335"
+version = "0.18.0"
+source = "git+https://github.com/byMaker/bmsip.git?rev=749fe69ce5eb156aa28078bef15543e618180da8#749fe69ce5eb156aa28078bef15543e618180da8"
 
 [[package]]
 name = "bmsip-engine"
-version = "0.17.1"
-source = "git+https://github.com/byMaker/bmsip.git?rev=019072d1500e354d14471332e4c1dc6b08139335#019072d1500e354d14471332e4c1dc6b08139335"
+version = "0.18.0"
+source = "git+https://github.com/byMaker/bmsip.git?rev=749fe69ce5eb156aa28078bef15543e618180da8#749fe69ce5eb156aa28078bef15543e618180da8"
 dependencies = [
  "bmsip-core",
  "bmsip-media",
@@ -471,8 +471,8 @@ dependencies = [
 
 [[package]]
 name = "bmsip-media"
-version = "0.17.1"
-source = "git+https://github.com/byMaker/bmsip.git?rev=019072d1500e354d14471332e4c1dc6b08139335#019072d1500e354d14471332e4c1dc6b08139335"
+version = "0.18.0"
+source = "git+https://github.com/byMaker/bmsip.git?rev=749fe69ce5eb156aa28078bef15543e618180da8#749fe69ce5eb156aa28078bef15543e618180da8"
 dependencies = [
  "bmsip-core",
 ]
@@ -3766,7 +3766,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

@@ -55,11 +55,17 @@ pub fn anchored_popover<R>(
 ) -> (R, bool) {
     let egui::InnerResponse { inner, response } = egui::Area::new(id)
         .order(Order::Foreground)
+        .constrain_to(ctx.screen_rect().shrink(10.0))
         .fixed_pos(pos)
         .show(ctx, |ui| {
             ui.set_width(width);
             popover_frame(pal, inner_margin)
-                .show(ui, add_contents)
+                .show(ui, |ui| {
+                    let inner_w = (width - f32::from(inner_margin) * 2.0).max(64.0);
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    add_contents(ui)
+                })
                 .inner
         });
 
@@ -70,6 +76,123 @@ pub fn anchored_popover<R>(
     let should_close =
         esc_pressed || (pointer_pressed && !response.rect.contains(pointer_pos) && !on_anchor);
     (inner, should_close)
+}
+
+/// Renders a compact, strictly width-bounded `(?)` contextual help popover with a flush
+/// top-right close button (`×`) and wrapped summary/bullet points.
+/// Returns `true` when dismissed via `×`, `Escape`, or outside click.
+pub fn help_popover(
+    ctx: &Context,
+    pal: &GnomeYaruPalette,
+    id: Id,
+    anchor_rect: Rect,
+    title: &str,
+    summary: &str,
+    bullets: &[&str],
+) -> bool {
+    let screen = ctx.screen_rect();
+    let pop_w = 268.0_f32.min((screen.width() - 24.0).max(200.0));
+    let inner_margin = 12_i8;
+    let inner_w = (pop_w - f32::from(inner_margin) * 2.0).max(150.0);
+    let est_h = 200.0_f32;
+    let x = anchor_rect
+        .left()
+        .clamp(12.0, (screen.right() - pop_w - 12.0).max(12.0));
+    let y = if anchor_rect.bottom() + est_h + 12.0 <= screen.bottom() {
+        anchor_rect.bottom() + 6.0
+    } else {
+        (anchor_rect.top() - est_h - 6.0).max(12.0)
+    };
+
+    let (close_clicked, should_close) = anchored_popover(
+        ctx,
+        pal,
+        id,
+        Pos2::new(x, y),
+        pop_w,
+        inner_margin,
+        anchor_rect,
+        4.0,
+        |ui| {
+            let mut close_clicked = false;
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 22.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if circle_icon_button(ui, pal, 20.0, false, |p, c, col| {
+                        paint_close_x(p, c, 8.5, col);
+                    })
+                    .clicked()
+                    {
+                        close_clicked = true;
+                    }
+                    let rem_w = ui.available_width().max(40.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(rem_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(ph::QUESTION)
+                                    .size(TOKENS.font_body)
+                                    .color(pal.accent_yaru),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(title)
+                                        .size(TOKENS.font_label)
+                                        .color(pal.fg_primary)
+                                        .strong(),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                },
+            );
+            ui.add_space(5.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(summary)
+                        .size(TOKENS.font_sub)
+                        .color(pal.fg_muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            for bullet in bullets {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(
+                        RichText::new("•")
+                            .size(TOKENS.font_tiny)
+                            .color(pal.accent_yaru)
+                            .strong(),
+                    );
+                    let text_w = ui.available_width().max(80.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_max_width(text_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(*bullet)
+                                        .size(TOKENS.font_tiny)
+                                        .color(pal.fg_primary),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                });
+                ui.add_space(2.0);
+            }
+            close_clicked
+        },
+    );
+
+    close_clicked || should_close
 }
 
 /// Paints a standardized compact tinted pill badge (`TOKENS.radius_sm`, `pal.tinted_pair(accent)`).

@@ -389,6 +389,7 @@ impl BmphoneApp {
                                 target: item.peer_target.clone(),
                                 group: String::new(),
                                 preferred_account: Some(item.account_id.clone()),
+                                blf_enabled: false,
                             });
                         }
                     }

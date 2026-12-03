@@ -17,6 +17,14 @@ pub const MAX_SIP_PASSWORD_CHARS: usize = 128;
 pub const MAX_HOST_DOMAIN_CHARS: usize = 96;
 pub const MAX_SIP_TARGET_CHARS: usize = 96;
 pub const MAX_CONTACT_GROUP_CHARS: usize = 50;
+pub const MAX_PICKUP_PREFIX_CHARS: usize = 16;
+
+/// Default feature-access code dialed before an extension for directed BLF call pickup (`**1002`).
+pub const DEFAULT_PICKUP_PREFIX: &str = "**";
+
+fn default_pickup_prefix() -> String {
+    DEFAULT_PICKUP_PREFIX.to_string()
+}
 
 /// Truncates `text` to at most `max_chars` Unicode scalar values, appending `"..."` if shortened.
 pub fn truncate_with_dots(text: &str, max_chars: usize) -> String {
@@ -230,6 +238,8 @@ pub struct AccountProfile {
     pub voicemail_mwi: VoicemailMwiPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voicemail_target: Option<String>,
+    #[serde(default = "default_pickup_prefix")]
+    pub pickup_prefix: String,
 }
 
 impl AccountProfile {
@@ -262,6 +272,7 @@ impl AccountProfile {
             do_not_disturb: false,
             voicemail_mwi: VoicemailMwiPolicy::Auto,
             voicemail_target: None,
+            pickup_prefix: DEFAULT_PICKUP_PREFIX.to_string(),
         }
     }
 
@@ -309,6 +320,12 @@ impl AccountProfile {
                 self.voicemail_target = None;
             }
         }
+        self.pickup_prefix = self
+            .pickup_prefix
+            .trim()
+            .chars()
+            .take(MAX_PICKUP_PREFIX_CHARS)
+            .collect();
     }
 
     /// Validates transport/security and field-length invariants before persisting or spawning a `SipEngine`.
@@ -387,6 +404,17 @@ impl AccountProfile {
                     "voicemail target must not contain spaces".to_string(),
                 ));
             }
+        }
+        let pickup_trimmed = self.pickup_prefix.trim();
+        if pickup_trimmed.chars().count() > MAX_PICKUP_PREFIX_CHARS {
+            return Err(StorageError::Validation(format!(
+                "pickup prefix must be at most {MAX_PICKUP_PREFIX_CHARS} characters"
+            )));
+        }
+        if pickup_trimmed.chars().any(char::is_whitespace) {
+            return Err(StorageError::Validation(
+                "pickup prefix must not contain spaces".to_string(),
+            ));
         }
         Ok(())
     }
@@ -507,6 +535,8 @@ pub struct ContactEntry {
     pub group: Option<String>,
     pub preferred_account: Option<AccountId>,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub blf_enabled: bool,
     pub created_at_epoch_ms: u64,
 }
 
@@ -716,6 +746,7 @@ impl CallHistoryEntry {
             group: None,
             preferred_account: Some(self.account_id.clone()),
             notes: None,
+            blf_enabled: false,
             created_at_epoch_ms: now_epoch_ms,
         }
     }
@@ -899,6 +930,10 @@ pub struct AudioPreferences {
     pub mic_noise_suppression: VoiceDspLevel,
     #[serde(default, alias = "speaker_agc_enabled")]
     pub speaker_agc: VoiceDspLevel,
+    #[serde(default)]
+    pub connect_tone_enabled: bool,
+    #[serde(default)]
+    pub end_tone_enabled: bool,
     pub visualizer: VisualizerConfig,
 }
 
@@ -917,6 +952,8 @@ impl Default for AudioPreferences {
             mic_agc: VoiceDspLevel::Off,
             mic_noise_suppression: VoiceDspLevel::Off,
             speaker_agc: VoiceDspLevel::Off,
+            connect_tone_enabled: false,
+            end_tone_enabled: false,
             visualizer: VisualizerConfig::default(),
         }
     }
@@ -1025,15 +1062,21 @@ mod tests {
         let legacy: AppPreferences =
             serde_json::from_str(legacy_json).expect("deserialize legacy prefs");
         assert_eq!(legacy.theme_preference, ThemePreference::Auto);
+        assert!(!legacy.audio.connect_tone_enabled);
+        assert!(!legacy.audio.end_tone_enabled);
 
         for mode in ThemePreference::ALL {
             let mut prefs = AppPreferences {
                 theme_preference: mode,
                 ..Default::default()
             };
+            prefs.audio.connect_tone_enabled = true;
+            prefs.audio.end_tone_enabled = true;
             let json = serde_json::to_string(&prefs).expect("serialize theme pref");
             let parsed: AppPreferences = serde_json::from_str(&json).expect("roundtrip theme pref");
             assert_eq!(parsed.theme_preference, mode);
+            assert!(parsed.audio.connect_tone_enabled);
+            assert!(parsed.audio.end_tone_enabled);
             prefs.theme_preference = ThemePreference::Auto;
             assert_eq!(prefs.theme_preference.label(), "Auto");
         }
@@ -1087,5 +1130,61 @@ mod tests {
                 .as_deref(),
             Some("*98")
         );
+    }
+
+    #[test]
+    fn blf_contact_and_account_pickup_prefix_migrations_roundtrip() {
+        let legacy_contact_json = r#"{
+            "id": "c-1002",
+            "display_name": "Bob",
+            "target": "1002",
+            "group": null,
+            "preferred_account": null,
+            "notes": null,
+            "created_at_epoch_ms": 1700000000000
+        }"#;
+        let mut contact: ContactEntry =
+            serde_json::from_str(legacy_contact_json).expect("deserialize legacy contact");
+        assert!(!contact.blf_enabled);
+
+        contact.blf_enabled = true;
+        let roundtrip: ContactEntry =
+            serde_json::from_str(&serde_json::to_string(&contact).expect("serialize contact"))
+                .expect("roundtrip contact");
+        assert!(roundtrip.blf_enabled);
+
+        let legacy_account_json = r#"{
+            "id": "work",
+            "label": "Work",
+            "enabled": true,
+            "username": "1001",
+            "domain": "asterisk",
+            "registrar_host": "asterisk",
+            "registrar_port": 5060,
+            "display_name": null,
+            "transport": "udp",
+            "srtp_policy": "disabled",
+            "allow_lab_cleartext_sdes": false,
+            "tls_accept_invalid_certs": false,
+            "tls_server_name": null,
+            "tls_ca_cert_pem": null,
+            "expires_secs": 300,
+            "preferred_codecs": ["opus", "pcmu"]
+        }"#;
+        let mut acc: AccountProfile =
+            serde_json::from_str(legacy_account_json).expect("deserialize legacy account");
+        assert_eq!(acc.pickup_prefix, DEFAULT_PICKUP_PREFIX);
+        assert!(acc.validate().is_ok());
+
+        // Empty string explicitly selects pure SIP INVITE with Replaces and must survive roundtrip.
+        acc.pickup_prefix.clear();
+        let acc_roundtrip: AccountProfile =
+            serde_json::from_str(&serde_json::to_string(&acc).expect("serialize account"))
+                .expect("roundtrip account");
+        assert_eq!(acc_roundtrip.pickup_prefix, "");
+        assert!(acc_roundtrip.validate().is_ok());
+
+        acc.pickup_prefix = "** 1".to_string();
+        assert!(acc.validate().is_err());
     }
 }

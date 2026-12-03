@@ -40,9 +40,10 @@ pub use bmphone_storage::{
     CallOutcomeRecord, CodecChoice, ContactEntry, ContactId, ContactSortOrder, DtmfMode,
     EchoCancellerBackend, RecentsFilter, SipTransportKind, SrtpPolicy, StorageError,
     StorageManager, ThemePreference, VisualizerConfig, VisualizerStyle, VoiceDspLevel,
-    VoicemailMwiPolicy, MAX_ACCOUNT_LABEL_CHARS, MAX_CONTACT_GROUP_CHARS, MAX_DISPLAY_NAME_CHARS,
-    MAX_HOST_DOMAIN_CHARS, MAX_RECENTS_ENTRIES, MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS,
-    MAX_SIP_TARGET_CHARS, MAX_SIP_USERNAME_CHARS, MAX_UI_SCALE, MIN_UI_SCALE, UI_SCALE_STEPS_PCT,
+    VoicemailMwiPolicy, DEFAULT_PICKUP_PREFIX, MAX_ACCOUNT_LABEL_CHARS, MAX_CONTACT_GROUP_CHARS,
+    MAX_DISPLAY_NAME_CHARS, MAX_HOST_DOMAIN_CHARS, MAX_PICKUP_PREFIX_CHARS, MAX_RECENTS_ENTRIES,
+    MAX_SIP_ACCOUNTS, MAX_SIP_PASSWORD_CHARS, MAX_SIP_TARGET_CHARS, MAX_SIP_USERNAME_CHARS,
+    MAX_UI_SCALE, MIN_UI_SCALE, UI_SCALE_STEPS_PCT,
 };
 pub use controller::{
     spawn_custom_ringtone_picker_and_decode, ControllerDeps, CustomRingtonePickerResult,
@@ -51,10 +52,12 @@ pub use controller::{
 pub use error::CoreError;
 pub use state::{
     AccountRegistrationStatus, AccountRuntimeSummary, AccountVoicemailSummary, ActiveCallLine,
-    AppStateSnapshot, CallLinePhase, CallTransferProgress, LastCallOutcome, TerminalCallState,
-    TransferProgressState, UiCommand,
+    AppStateSnapshot, CallLinePhase, CallTransferProgress, ContactBlfStatus, ContactBlfSummary,
+    LastCallOutcome, TerminalCallState, TransferProgressState, UiCommand,
 };
-pub use uri_util::{extract_peer_identity, resolve_dial_target_uri};
+pub use uri_util::{
+    canonical_blf_key, extract_peer_identity, extract_target_user_part, resolve_dial_target_uri,
+};
 
 /// Returns the version string of the underlying `bmsip-core` SIP stack.
 pub fn bmsip_version() -> &'static str {

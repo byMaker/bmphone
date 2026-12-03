@@ -20,7 +20,7 @@ RUN apk add --no-cache asterisk asterisk-srtp asterisk-opus asterisk-sounds-en a
     && mkdir -p /var/spool/asterisk/voicemail \
     && chown -R asterisk:asterisk /var/spool/asterisk
 
-COPY modules.conf pjsip.conf extensions.conf voicemail.conf musiconhold.conf rtp.conf logger.conf /etc/asterisk/
+COPY modules.conf pjsip.conf extensions.conf voicemail.conf musiconhold.conf rtp.conf logger.conf cli.conf /etc/asterisk/
 
 EXPOSE 5060/udp 5060/tcp 5061/tcp 10000-10020/udp
 

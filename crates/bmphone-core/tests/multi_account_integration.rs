@@ -10,10 +10,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bmphone_core::{
     AccountId, AccountProfile, AccountRegistrationStatus, AppLogBuffer, CallLinePhase,
-    CallOutcomeRecord, CodecChoice, ControllerDeps, DtmfMode, InMemoryCredentialStore,
-    IncomingCallNotification, LogLevel, NoopNotificationBackend, NoopTrayBackend,
-    NotificationAction, NotificationBackend, PhoneController, RedactedSecret, SingleFocusAudioHub,
-    SipTransportKind, SrtpPolicy, StorageManager, TrayAction, TrayBackend, TrayState, UiCommand,
+    CallOutcomeRecord, CodecChoice, ContactBlfStatus, ContactEntry, ContactId, ControllerDeps,
+    DtmfMode, InMemoryCredentialStore, IncomingCallNotification, LogLevel, NoopNotificationBackend,
+    NoopTrayBackend, NotificationAction, NotificationBackend, PhoneController, RedactedSecret,
+    SingleFocusAudioHub, SipTransportKind, SrtpPolicy, StorageManager, TrayAction, TrayBackend,
+    TrayState, UiCommand,
 };
 use bmsip_core::dialog::UaConfig;
 use bmsip_core::sdp::RtpCodec;
@@ -1196,5 +1197,774 @@ fn asterisk_voicemail_unsolicited_and_solicited_mwi_and_retrieval_if_lab_availab
 
     assert_eq!(controller.snapshot().total_unread_voicemails, 0);
     controller.handle_command(UiCommand::Shutdown).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn boot_lab_controller(tag: &str) -> (PhoneController, PathBuf) {
+    let root = temp_test_root(tag);
+    let deps = ControllerDeps {
+        storage: StorageManager::single_root(&root),
+        credentials: Arc::new(InMemoryCredentialStore::new()),
+        logs: Arc::new(AppLogBuffer::new(1024)),
+        audio_hub: Arc::new(SingleFocusAudioHub::new()),
+        audio_runtime: None,
+        tray: Arc::new(NoopTrayBackend),
+        notifications: Arc::new(NoopNotificationBackend),
+        bind_ip: PhoneController::default_bind_ip(),
+    };
+    let controller = PhoneController::boot(deps).expect("boot lab controller");
+    (controller, root)
+}
+
+fn wait_until_all<F>(
+    controllers: &mut [&mut PhoneController],
+    timeout: Duration,
+    mut pred: F,
+) -> bool
+where
+    F: FnMut(&[&mut PhoneController]) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        for ctrl in controllers.iter_mut() {
+            ctrl.tick();
+        }
+        if pred(controllers) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    false
+}
+
+fn upsert_lab_account(
+    ctrl: &mut PhoneController,
+    id: &str,
+    label: &str,
+    ext: &str,
+    host: &str,
+    transport: SipTransportKind,
+) -> AccountId {
+    let acc_id = AccountId::new(id).expect("account id");
+    let mut profile = AccountProfile::new(acc_id.clone(), label, ext, host, host);
+    profile.transport = transport;
+    profile.registrar_port = 5060;
+    profile.srtp_policy = SrtpPolicy::Disabled;
+    ctrl.handle_command(UiCommand::UpsertAccount {
+        profile,
+        password: Some(RedactedSecret::new(format!("secret{ext}"))),
+    })
+    .expect("upsert lab account");
+    acc_id
+}
+
+fn upsert_blf_contact(
+    ctrl: &mut PhoneController,
+    id: &str,
+    name: &str,
+    target: &str,
+    account_id: &AccountId,
+) -> ContactId {
+    let contact_id = ContactId::new(id).expect("contact id");
+    let contact = ContactEntry {
+        id: contact_id.clone(),
+        display_name: name.to_string(),
+        target: target.to_string(),
+        group: None,
+        preferred_account: Some(account_id.clone()),
+        notes: None,
+        blf_enabled: true,
+        created_at_epoch_ms: 1_700_000_000_000,
+    };
+    ctrl.handle_command(UiCommand::UpsertContact { contact })
+        .expect("upsert blf contact");
+    contact_id
+}
+
+fn blf_status(ctrl: &PhoneController, contact_id: &ContactId) -> Option<ContactBlfStatus> {
+    ctrl.snapshot()
+        .contact_blf
+        .get(contact_id)
+        .map(|s| s.status)
+}
+
+#[test]
+fn live_all_three_pbx_blf_dialog_presence_and_pickup() {
+    if ("asterisk", 5060).to_socket_addrs().is_err()
+        || ("freeswitch", 5060).to_socket_addrs().is_err()
+        || ("kamailio", 5060).to_socket_addrs().is_err()
+    {
+        return;
+    }
+    let _lab_guard = LAB_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (mut watcher, root_watch) = boot_lab_controller("blf-watch");
+    let (mut callee, root_callee) = boot_lab_controller("blf-callee");
+    let (mut caller, root_caller) = boot_lab_controller("blf-caller");
+
+    // Watcher accounts (`1001`) across all three PBXs.
+    let w_ast = upsert_lab_account(
+        &mut watcher,
+        "w-ast",
+        "Ast Watch",
+        "1001",
+        "asterisk",
+        SipTransportKind::Udp,
+    );
+    let w_fs = upsert_lab_account(
+        &mut watcher,
+        "w-fs",
+        "FS Watch",
+        "1001",
+        "freeswitch",
+        SipTransportKind::Udp,
+    );
+    let w_kam = upsert_lab_account(
+        &mut watcher,
+        "w-kam",
+        "Kam Watch",
+        "1001",
+        "kamailio",
+        SipTransportKind::Udp,
+    );
+
+    // Callee (`1002`) and Caller (`1003`) across all three PBXs.
+    let e_ast = upsert_lab_account(
+        &mut callee,
+        "e-ast",
+        "Ast Callee",
+        "1002",
+        "asterisk",
+        SipTransportKind::Udp,
+    );
+    let e_fs = upsert_lab_account(
+        &mut callee,
+        "e-fs",
+        "FS Callee",
+        "1002",
+        "freeswitch",
+        SipTransportKind::Udp,
+    );
+    let e_kam = upsert_lab_account(
+        &mut callee,
+        "e-kam",
+        "Kam Callee",
+        "1002",
+        "kamailio",
+        SipTransportKind::Udp,
+    );
+
+    let c_ast = upsert_lab_account(
+        &mut caller,
+        "c-ast",
+        "Ast Caller",
+        "1003",
+        "asterisk",
+        SipTransportKind::Udp,
+    );
+    let c_fs = upsert_lab_account(
+        &mut caller,
+        "c-fs",
+        "FS Caller",
+        "1003",
+        "freeswitch",
+        SipTransportKind::Udp,
+    );
+    let c_kam = upsert_lab_account(
+        &mut caller,
+        "c-kam",
+        "Kam Caller",
+        "1003",
+        "kamailio",
+        SipTransportKind::Udp,
+    );
+
+    let cid_ast_1002 = upsert_blf_contact(&mut watcher, "ast-1002", "Ast 1002", "1002", &w_ast);
+    let cid_ast_610 = upsert_blf_contact(&mut watcher, "ast-610", "Ast BLF Sim", "610", &w_ast);
+    let cid_fs_1002 = upsert_blf_contact(&mut watcher, "fs-1002", "FS 1002", "1002", &w_fs);
+    let cid_fs_710 = upsert_blf_contact(&mut watcher, "fs-710", "FS BLF Sim", "710", &w_fs);
+    let cid_kam_1002 = upsert_blf_contact(&mut watcher, "kam-1002", "Kam 1002", "1002", &w_kam);
+
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(12),
+            |ctrls| {
+                ctrls.iter().all(|c| {
+                    c.snapshot().online_account_count == 3
+                        && c.snapshot().accounts.iter().all(|a| {
+                            matches!(a.status, AccountRegistrationStatus::Registered { .. })
+                        })
+                }) && blf_status(ctrls[0], &cid_ast_1002) == Some(ContactBlfStatus::Idle)
+                    && blf_status(ctrls[0], &cid_ast_610) == Some(ContactBlfStatus::Idle)
+                    && blf_status(ctrls[0], &cid_fs_1002) == Some(ContactBlfStatus::Idle)
+                    && blf_status(ctrls[0], &cid_fs_710) == Some(ContactBlfStatus::Idle)
+                    && blf_status(ctrls[0], &cid_kam_1002) == Some(ContactBlfStatus::Idle)
+            }
+        ),
+        "expected all 9 lab accounts registered and all 5 BLF targets Idle:\nwatch={:?}\nlogs:\n{}",
+        watcher.snapshot().contact_blf,
+        watcher.log_buffer().export_text(LogLevel::Info)
+    );
+
+    // -------------------------------------------------------------------------
+    // 1. Asterisk P2P BLF (1003 -> 1002): Idle -> Ringing -> Pickup (**1002) -> Active,
+    //    plus answered call Busy -> Hangup -> Idle.
+    // -------------------------------------------------------------------------
+    caller
+        .handle_command(UiCommand::Dial {
+            account_id: Some(c_ast.clone()),
+            target: "1002".to_string(),
+        })
+        .expect("ast caller dial 1002");
+
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(8),
+            |ctrls| {
+                blf_status(ctrls[0], &cid_ast_1002) == Some(ContactBlfStatus::Ringing)
+                    && ctrls[1]
+                        .snapshot()
+                        .active_calls
+                        .iter()
+                        .any(|l| l.account_id == e_ast && l.phase == CallLinePhase::Incoming)
+            }
+        ),
+        "expected Asterisk BLF 1002 Ringing, got {:?}\nlogs:\n{}",
+        watcher.snapshot().contact_blf.get(&cid_ast_1002),
+        watcher.log_buffer().export_text(LogLevel::Info)
+    );
+
+    watcher
+        .handle_command(UiCommand::PickupBlfContact {
+            contact_id: cid_ast_1002.clone(),
+        })
+        .expect("ast pickup 1002");
+
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(8),
+            |ctrls| {
+                ctrls[0]
+                    .snapshot()
+                    .active_calls
+                    .iter()
+                    .any(|l| l.account_id == w_ast && l.phase == CallLinePhase::Active)
+                    && ctrls[2]
+                        .snapshot()
+                        .active_calls
+                        .iter()
+                        .any(|l| l.account_id == c_ast && l.phase == CallLinePhase::Active)
+            }
+        ),
+        "expected Asterisk **1002 pickup to connect watcher and caller; watch={:?} caller={:?}",
+        watcher.snapshot().active_calls,
+        caller.snapshot().active_calls
+    );
+
+    let ast_pick_call = watcher.snapshot().active_calls[0].call_id.clone();
+    watcher
+        .handle_command(UiCommand::Hangup {
+            account_id: w_ast.clone(),
+            call_id: ast_pick_call,
+        })
+        .expect("hangup ast pickup");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(6),
+            |ctrls| {
+                ctrls[0].snapshot().active_calls.is_empty()
+                    && ctrls[1].snapshot().active_calls.is_empty()
+                    && ctrls[2].snapshot().active_calls.is_empty()
+                    && blf_status(ctrls[0], &cid_ast_1002) == Some(ContactBlfStatus::Idle)
+            }
+        ),
+        "expected Asterisk hangup & Idle for 1002; watch={:?} callee={:?} caller={:?} blf={:?}",
+        watcher.snapshot().active_calls,
+        callee.snapshot().active_calls,
+        caller.snapshot().active_calls,
+        watcher.snapshot().contact_blf.get(&cid_ast_1002)
+    );
+
+    // Asterisk Busy check (`1003` -> `1002`, `1002` answers).
+    caller
+        .handle_command(UiCommand::Dial {
+            account_id: Some(c_ast.clone()),
+            target: "1002".to_string(),
+        })
+        .expect("ast busy dial");
+    assert!(wait_until_all(
+        &mut [&mut watcher, &mut callee, &mut caller],
+        Duration::from_secs(6),
+        |ctrls| {
+            ctrls[1]
+                .snapshot()
+                .active_calls
+                .iter()
+                .any(|l| l.account_id == e_ast && l.phase == CallLinePhase::Incoming)
+        }
+    ));
+    let e_ast_cid = callee
+        .snapshot()
+        .active_calls
+        .iter()
+        .find(|l| l.account_id == e_ast)
+        .unwrap()
+        .call_id
+        .clone();
+    callee
+        .handle_command(UiCommand::Answer {
+            account_id: e_ast.clone(),
+            call_id: e_ast_cid.clone(),
+        })
+        .expect("ast callee answer");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(6),
+            |ctrls| blf_status(ctrls[0], &cid_ast_1002) == Some(ContactBlfStatus::Busy)
+        ),
+        "expected Asterisk BLF 1002 Busy after Answer, got {:?}",
+        watcher.snapshot().contact_blf.get(&cid_ast_1002)
+    );
+    callee
+        .handle_command(UiCommand::Hangup {
+            account_id: e_ast.clone(),
+            call_id: e_ast_cid,
+        })
+        .expect("hangup ast busy");
+    assert!(wait_until_all(
+        &mut [&mut watcher, &mut callee, &mut caller],
+        Duration::from_secs(6),
+        |ctrls| {
+            ctrls[1].snapshot().active_calls.is_empty()
+                && ctrls[2].snapshot().active_calls.is_empty()
+                && blf_status(ctrls[0], &cid_ast_1002) == Some(ContactBlfStatus::Idle)
+        }
+    ));
+
+    // -------------------------------------------------------------------------
+    // 2. Asterisk Solo BLF Simulator (*610 -> 610 Ringing -> Pickup **610 -> Busy -> Hangup -> Idle).
+    // -------------------------------------------------------------------------
+    watcher
+        .handle_command(UiCommand::Dial {
+            account_id: Some(w_ast.clone()),
+            target: "*610".to_string(),
+        })
+        .expect("trigger *610");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(8),
+            |ctrls| blf_status(ctrls[0], &cid_ast_610) == Some(ContactBlfStatus::Ringing)
+                && ctrls[0].snapshot().active_calls.is_empty()
+        ),
+        "expected Asterisk BLF 610 Ringing after *610, got {:?}",
+        watcher.snapshot().contact_blf.get(&cid_ast_610)
+    );
+    watcher
+        .handle_command(UiCommand::PickupBlfContact {
+            contact_id: cid_ast_610.clone(),
+        })
+        .expect("pickup **610");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(8),
+            |ctrls| {
+                ctrls[0]
+                    .snapshot()
+                    .active_calls
+                    .iter()
+                    .any(|l| l.account_id == w_ast && l.phase == CallLinePhase::Active)
+                    && blf_status(ctrls[0], &cid_ast_610) == Some(ContactBlfStatus::Busy)
+            }
+        ),
+        "expected Asterisk **610 active & BLF Busy; calls={:?} blf={:?}",
+        watcher.snapshot().active_calls,
+        watcher.snapshot().contact_blf.get(&cid_ast_610)
+    );
+    let sim610_cid = watcher.snapshot().active_calls[0].call_id.clone();
+    watcher
+        .handle_command(UiCommand::Hangup {
+            account_id: w_ast.clone(),
+            call_id: sim610_cid,
+        })
+        .expect("hangup **610");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(6),
+            |ctrls| {
+                ctrls[0].snapshot().active_calls.is_empty()
+                    && blf_status(ctrls[0], &cid_ast_610) == Some(ContactBlfStatus::Idle)
+            }
+        ),
+        "expected Asterisk BLF 610 to return to Idle, got {:?}",
+        watcher.snapshot().contact_blf.get(&cid_ast_610)
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. FreeSWITCH P2P BLF (1003 -> 1002): Idle -> Ringing -> Pickup (**1002) -> Active,
+    //    plus answered call Busy -> Hangup -> Idle.
+    // -------------------------------------------------------------------------
+    caller
+        .handle_command(UiCommand::Dial {
+            account_id: Some(c_fs.clone()),
+            target: "1002".to_string(),
+        })
+        .expect("fs caller dial 1002");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(8),
+            |ctrls| {
+                blf_status(ctrls[0], &cid_fs_1002) == Some(ContactBlfStatus::Ringing)
+                    && ctrls[1]
+                        .snapshot()
+                        .active_calls
+                        .iter()
+                        .any(|l| l.account_id == e_fs && l.phase == CallLinePhase::Incoming)
+            }
+        ),
+        "expected FreeSWITCH BLF 1002 Ringing, got {:?}\nlogs:\n{}",
+        watcher.snapshot().contact_blf.get(&cid_fs_1002),
+        watcher.log_buffer().export_text(LogLevel::Info)
+    );
+    watcher
+        .handle_command(UiCommand::PickupBlfContact {
+            contact_id: cid_fs_1002.clone(),
+        })
+        .expect("fs pickup 1002");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(8),
+            |ctrls| {
+                ctrls[0]
+                    .snapshot()
+                    .active_calls
+                    .iter()
+                    .any(|l| l.account_id == w_fs && l.phase == CallLinePhase::Active)
+                    && ctrls[2]
+                        .snapshot()
+                        .active_calls
+                        .iter()
+                        .any(|l| l.account_id == c_fs && l.phase == CallLinePhase::Active)
+            }
+        ),
+        "expected FreeSWITCH **1002 pickup to connect; watch={:?} caller={:?}",
+        watcher.snapshot().active_calls,
+        caller.snapshot().active_calls
+    );
+    let fs_pick_call = watcher.snapshot().active_calls[0].call_id.clone();
+    watcher
+        .handle_command(UiCommand::Hangup {
+            account_id: w_fs.clone(),
+            call_id: fs_pick_call,
+        })
+        .expect("hangup fs pickup");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(6),
+            |ctrls| {
+                ctrls[0].snapshot().active_calls.is_empty()
+                    && ctrls[1].snapshot().active_calls.is_empty()
+                    && ctrls[2].snapshot().active_calls.is_empty()
+                    && blf_status(ctrls[0], &cid_fs_1002) == Some(ContactBlfStatus::Idle)
+            }
+        ),
+        "expected FreeSWITCH hangup & Idle for 1002; watch={:?} callee={:?} caller={:?} blf={:?}\nlogs:\n{}",
+        watcher.snapshot().active_calls,
+        callee.snapshot().active_calls,
+        caller.snapshot().active_calls,
+        watcher.snapshot().contact_blf.get(&cid_fs_1002),
+        watcher.log_buffer().export_text(LogLevel::Info)
+    );
+
+    // FreeSWITCH Busy check (`1003` -> `1002`, `1002` answers).
+    caller
+        .handle_command(UiCommand::Dial {
+            account_id: Some(c_fs.clone()),
+            target: "1002".to_string(),
+        })
+        .expect("fs busy dial");
+    assert!(wait_until_all(
+        &mut [&mut watcher, &mut callee, &mut caller],
+        Duration::from_secs(6),
+        |ctrls| {
+            ctrls[1]
+                .snapshot()
+                .active_calls
+                .iter()
+                .any(|l| l.account_id == e_fs && l.phase == CallLinePhase::Incoming)
+        }
+    ));
+    let e_fs_cid = callee
+        .snapshot()
+        .active_calls
+        .iter()
+        .find(|l| l.account_id == e_fs)
+        .unwrap()
+        .call_id
+        .clone();
+    callee
+        .handle_command(UiCommand::Answer {
+            account_id: e_fs.clone(),
+            call_id: e_fs_cid.clone(),
+        })
+        .expect("fs callee answer");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(6),
+            |ctrls| blf_status(ctrls[0], &cid_fs_1002) == Some(ContactBlfStatus::Busy)
+        ),
+        "expected FreeSWITCH BLF 1002 Busy after Answer, got {:?}",
+        watcher.snapshot().contact_blf.get(&cid_fs_1002)
+    );
+    callee
+        .handle_command(UiCommand::Hangup {
+            account_id: e_fs.clone(),
+            call_id: e_fs_cid,
+        })
+        .expect("hangup fs busy");
+    assert!(wait_until_all(
+        &mut [&mut watcher, &mut callee, &mut caller],
+        Duration::from_secs(6),
+        |ctrls| {
+            ctrls[1].snapshot().active_calls.is_empty()
+                && ctrls[2].snapshot().active_calls.is_empty()
+                && blf_status(ctrls[0], &cid_fs_1002) == Some(ContactBlfStatus::Idle)
+        }
+    ));
+
+    // -------------------------------------------------------------------------
+    // 4. FreeSWITCH Solo BLF Simulator (*710 -> 710 Ringing -> Pickup **710 -> Busy -> Hangup -> Idle).
+    // -------------------------------------------------------------------------
+    watcher
+        .handle_command(UiCommand::Dial {
+            account_id: Some(w_fs.clone()),
+            target: "*710".to_string(),
+        })
+        .expect("trigger *710");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(8),
+            |ctrls| blf_status(ctrls[0], &cid_fs_710) == Some(ContactBlfStatus::Ringing)
+                && ctrls[0].snapshot().active_calls.is_empty()
+        ),
+        "expected FreeSWITCH BLF 710 Ringing after *710, got {:?}\nlogs:\n{}",
+        watcher.snapshot().contact_blf.get(&cid_fs_710),
+        watcher.log_buffer().export_text(LogLevel::Info)
+    );
+    watcher
+        .handle_command(UiCommand::PickupBlfContact {
+            contact_id: cid_fs_710.clone(),
+        })
+        .expect("pickup **710");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(8),
+            |ctrls| {
+                ctrls[0]
+                    .snapshot()
+                    .active_calls
+                    .iter()
+                    .any(|l| l.account_id == w_fs && l.phase == CallLinePhase::Active)
+                    && blf_status(ctrls[0], &cid_fs_710) == Some(ContactBlfStatus::Busy)
+            }
+        ),
+        "expected FreeSWITCH **710 active & BLF Busy; calls={:?} blf={:?}",
+        watcher.snapshot().active_calls,
+        watcher.snapshot().contact_blf.get(&cid_fs_710)
+    );
+    let sim710_cid = watcher.snapshot().active_calls[0].call_id.clone();
+    watcher
+        .handle_command(UiCommand::Hangup {
+            account_id: w_fs.clone(),
+            call_id: sim710_cid,
+        })
+        .expect("hangup **710");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(6),
+            |ctrls| {
+                ctrls[0].snapshot().active_calls.is_empty()
+                    && blf_status(ctrls[0], &cid_fs_710) == Some(ContactBlfStatus::Idle)
+            }
+        ),
+        "expected FreeSWITCH BLF 710 to return to Idle, got {:?}",
+        watcher.snapshot().contact_blf.get(&cid_fs_710)
+    );
+
+    // -------------------------------------------------------------------------
+    // 5. Kamailio P2P BLF (1003 -> 1002): Idle -> Ringing -> Answer -> Busy -> Hangup -> Idle.
+    // -------------------------------------------------------------------------
+    caller
+        .handle_command(UiCommand::Dial {
+            account_id: Some(c_kam.clone()),
+            target: "1002".to_string(),
+        })
+        .expect("kam caller dial 1002");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(8),
+            |ctrls| {
+                blf_status(ctrls[0], &cid_kam_1002) == Some(ContactBlfStatus::Ringing)
+                    && ctrls[1]
+                        .snapshot()
+                        .active_calls
+                        .iter()
+                        .any(|l| l.account_id == e_kam && l.phase == CallLinePhase::Incoming)
+            }
+        ),
+        "expected Kamailio BLF 1002 Ringing, got {:?}\nlogs:\n{}",
+        watcher.snapshot().contact_blf.get(&cid_kam_1002),
+        watcher.log_buffer().export_text(LogLevel::Info)
+    );
+    let e_kam_cid = callee
+        .snapshot()
+        .active_calls
+        .iter()
+        .find(|l| l.account_id == e_kam)
+        .unwrap()
+        .call_id
+        .clone();
+    callee
+        .handle_command(UiCommand::Answer {
+            account_id: e_kam.clone(),
+            call_id: e_kam_cid.clone(),
+        })
+        .expect("kam callee answer");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(6),
+            |ctrls| blf_status(ctrls[0], &cid_kam_1002) == Some(ContactBlfStatus::Busy)
+        ),
+        "expected Kamailio BLF 1002 Busy after Answer, got {:?}",
+        watcher.snapshot().contact_blf.get(&cid_kam_1002)
+    );
+    callee
+        .handle_command(UiCommand::Hangup {
+            account_id: e_kam.clone(),
+            call_id: e_kam_cid,
+        })
+        .expect("hangup kam busy");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(6),
+            |ctrls| {
+                ctrls[1].snapshot().active_calls.is_empty()
+                    && ctrls[2].snapshot().active_calls.is_empty()
+                    && blf_status(ctrls[0], &cid_kam_1002) == Some(ContactBlfStatus::Idle)
+            }
+        ),
+        "expected Kamailio BLF 1002 to return to Idle, got {:?}",
+        watcher.snapshot().contact_blf.get(&cid_kam_1002)
+    );
+
+    watcher.handle_command(UiCommand::Shutdown).unwrap();
+    callee.handle_command(UiCommand::Shutdown).unwrap();
+    caller.handle_command(UiCommand::Shutdown).unwrap();
+    let _ = std::fs::remove_dir_all(&root_watch);
+    let _ = std::fs::remove_dir_all(&root_callee);
+    let _ = std::fs::remove_dir_all(&root_caller);
+}
+
+#[test]
+fn live_freeswitch_udp_ip_blf_710() {
+    let Ok(mut addrs) = ("freeswitch", 5060).to_socket_addrs() else {
+        return;
+    };
+    let Some(fs_addr) = addrs.next() else {
+        return;
+    };
+    let _lab_guard = LAB_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let fs_ip = fs_addr.ip().to_string();
+
+    let (mut ctrl, root) = boot_lab_controller("fs-udp-ip-blf");
+    let acc_id = AccountId::new("fs-ip-udp").unwrap();
+    let mut profile =
+        AccountProfile::new(acc_id.clone(), "FreeSWITCH IP UDP", "1003", &fs_ip, &fs_ip);
+    profile.transport = SipTransportKind::Udp;
+    profile.registrar_port = 5060;
+    profile.srtp_policy = SrtpPolicy::Disabled;
+    ctrl.handle_command(UiCommand::UpsertAccount {
+        profile,
+        password: Some(RedactedSecret::new("secret1003")),
+    })
+    .unwrap();
+
+    let cid_710 = upsert_blf_contact(&mut ctrl, "fs-ip-710", "FS Sim 710", "710", &acc_id);
+
+    assert!(
+        wait_until(&mut ctrl, Duration::from_secs(10), |c| {
+            c.snapshot().online_account_count == 1
+                && blf_status(c, &cid_710) == Some(ContactBlfStatus::Idle)
+        }),
+        "expected FreeSWITCH IP+UDP BLF 710 to become Idle; blf={:?}\nlogs:\n{}",
+        ctrl.snapshot().contact_blf.get(&cid_710),
+        ctrl.log_buffer().export_text(LogLevel::Info)
+    );
+
+    ctrl.handle_command(UiCommand::Dial {
+        account_id: Some(acc_id.clone()),
+        target: "*710".to_string(),
+    })
+    .unwrap();
+    assert!(
+        wait_until(&mut ctrl, Duration::from_secs(8), |c| {
+            blf_status(c, &cid_710) == Some(ContactBlfStatus::Ringing)
+                && c.snapshot().active_calls.is_empty()
+        }),
+        "expected FreeSWITCH IP+UDP BLF 710 Ringing after *710; blf={:?}\nlogs:\n{}",
+        ctrl.snapshot().contact_blf.get(&cid_710),
+        ctrl.log_buffer().export_text(LogLevel::Info)
+    );
+
+    ctrl.handle_command(UiCommand::PickupBlfContact {
+        contact_id: cid_710.clone(),
+    })
+    .unwrap();
+    assert!(
+        wait_until(&mut ctrl, Duration::from_secs(8), |c| {
+            c.snapshot()
+                .active_calls
+                .iter()
+                .any(|l| l.account_id == acc_id && l.phase == CallLinePhase::Active)
+                && blf_status(c, &cid_710) == Some(ContactBlfStatus::Busy)
+        }),
+        "expected FreeSWITCH IP+UDP **710 Active & Busy; calls={:?} blf={:?}",
+        ctrl.snapshot().active_calls,
+        ctrl.snapshot().contact_blf.get(&cid_710)
+    );
+
+    let call_id = ctrl.snapshot().active_calls[0].call_id.clone();
+    ctrl.handle_command(UiCommand::Hangup {
+        account_id: acc_id,
+        call_id,
+    })
+    .unwrap();
+    assert!(
+        wait_until(&mut ctrl, Duration::from_secs(6), |c| {
+            c.snapshot().active_calls.is_empty()
+                && blf_status(c, &cid_710) == Some(ContactBlfStatus::Idle)
+        }),
+        "expected FreeSWITCH IP+UDP BLF 710 back to Idle; blf={:?}",
+        ctrl.snapshot().contact_blf.get(&cid_710)
+    );
+
+    ctrl.handle_command(UiCommand::Shutdown).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }

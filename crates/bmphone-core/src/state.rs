@@ -2,6 +2,7 @@
 //! INVARIANTS: Zero GUI crate (`egui`/`eframe`) imports; `UiCommand::UpsertAccount` carries `Option<RedactedSecret>` so secrets never appear in debug logs or persisted JSON.
 //! SAFETY_AND_RT: Cheaply cloneable state snapshots allowing immediate-mode UI rendering without holding controller or engine locks.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -190,6 +191,23 @@ pub struct LastCallOutcome {
     pub ended_at_epoch_ms: u64,
 }
 
+/// High-level Busy Lamp Field (RFC 4235) presence status for a monitored directory contact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactBlfStatus {
+    Idle,
+    Ringing,
+    Busy,
+    Offline,
+}
+
+/// Snapshot of live RFC 4235 BLF dialog state for a contact with `blf_enabled == true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactBlfSummary {
+    pub status: ContactBlfStatus,
+    pub account_id: AccountId,
+    pub remote_party: Option<String>,
+}
+
 /// Complete immutable snapshot rendered by `bmphone-app`.
 #[derive(Debug, Clone)]
 pub struct AppStateSnapshot {
@@ -199,6 +217,7 @@ pub struct AppStateSnapshot {
     pub total_unread_voicemails: u32,
     pub has_urgent_voicemail: bool,
     pub contacts: Arc<[ContactEntry]>,
+    pub contact_blf: HashMap<ContactId, ContactBlfSummary>,
     pub recents: Arc<[CallHistoryEntry]>,
     pub active_calls: Vec<ActiveCallLine>,
     pub focused_call: Option<(AccountId, String)>,
@@ -212,6 +231,7 @@ pub struct AppStateSnapshot {
     pub mic_vu_level: f32,
     pub mic_test_phase: MicTestPhase,
     pub tone_playing: bool,
+    pub ringtone_preview_playing: bool,
     pub aec_delay_ms: u16,
     pub aec_erle_db: f32,
     pub aec_dump: AecDumpStatus,
@@ -251,6 +271,9 @@ pub enum UiCommand {
     Dial {
         account_id: Option<AccountId>,
         target: String,
+    },
+    PickupBlfContact {
+        contact_id: ContactId,
     },
     DialVoicemail {
         account_id: Option<AccountId>,
@@ -360,6 +383,9 @@ pub enum UiCommand {
     },
     PlayDtmfFeedback {
         digit: char,
+    },
+    PlayCallCuePreview {
+        connect: bool,
     },
     SetAecDumpAuto {
         enabled: bool,

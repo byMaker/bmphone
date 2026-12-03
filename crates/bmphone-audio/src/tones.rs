@@ -116,6 +116,8 @@ pub enum ToneCommand {
     StartOutboundRingback,
     StartSpeakerTest,
     StartDtmf(char),
+    StartCallConnectCue,
+    StartCallEndCue,
     StopCallAlert,
     StopAll,
 }
@@ -180,6 +182,8 @@ pub enum ActiveToneKind {
     OutboundRingback,
     SpeakerTestChime,
     DtmfSidetone,
+    CallConnectCue,
+    CallEndCue,
 }
 
 /// Stateful allocation-free `48 kHz` procedural tone generator synthesizing directly into output buffers.
@@ -272,6 +276,12 @@ impl TonePlayer {
             ToneCommand::StartDtmf(digit) => {
                 self.start_dtmf_tone(digit);
             }
+            ToneCommand::StartCallConnectCue => {
+                self.begin_tone(ActiveToneKind::CallConnectCue, None);
+            }
+            ToneCommand::StartCallEndCue => {
+                self.begin_tone(ActiveToneKind::CallEndCue, None);
+            }
             ToneCommand::StopCallAlert => {
                 if matches!(
                     self.kind,
@@ -313,6 +323,16 @@ impl TonePlayer {
             self.dtmf_high_hz = high_hz;
             self.begin_tone(ActiveToneKind::DtmfSidetone, None);
         }
+    }
+
+    /// Triggers a subtle `96 ms` ascending fifth bell cue played locally when a call connects.
+    pub fn start_call_connect_cue(&mut self) {
+        self.apply_command(ToneCommand::StartCallConnectCue);
+    }
+
+    /// Triggers a soft `124 ms` descending fourth bell cue played locally when a call ends.
+    pub fn start_call_end_cue(&mut self) {
+        self.apply_command(ToneCommand::StartCallEndCue);
     }
 
     pub fn stop(&mut self) {
@@ -434,6 +454,88 @@ impl TonePlayer {
                                 self.stop();
                             }
                             (self.phase_a.sin() + self.phase_b.sin()) * 0.045 * env
+                        }
+                    }
+                    ActiveToneKind::CallConnectCue => {
+                        // Soft 96 ms ascending perfect fifth cue: A4 (440.0 Hz, 42 ms) -> E5 (659.25 Hz, 54 ms).
+                        const NOTE1_LEN: u64 = 2_016;
+                        const TOTAL_LEN: u64 = 4_608;
+                        if self.sample_cursor >= TOTAL_LEN {
+                            self.stop();
+                            0.0
+                        } else {
+                            let pos = self.sample_cursor;
+                            let (freq, local_pos, seg_len, release_samples, decay_rate, gain) =
+                                if pos < NOTE1_LEN {
+                                    (440.0_f32, pos, NOTE1_LEN, 192u64, 16.0_f32, 0.068_f32)
+                                } else {
+                                    (
+                                        659.25_f32,
+                                        pos - NOTE1_LEN,
+                                        TOTAL_LEN - NOTE1_LEN,
+                                        384u64,
+                                        20.0_f32,
+                                        0.074_f32,
+                                    )
+                                };
+                            let v = synth_call_cue_sample(
+                                freq,
+                                local_pos,
+                                seg_len,
+                                release_samples,
+                                decay_rate,
+                                0.12,
+                                gain,
+                                sr,
+                                &mut self.phase_a,
+                                &mut self.phase_b,
+                            );
+                            self.sample_cursor += 1;
+                            if self.sample_cursor >= TOTAL_LEN {
+                                self.stop();
+                            }
+                            v
+                        }
+                    }
+                    ActiveToneKind::CallEndCue => {
+                        // Soft 124 ms descending fourth cue: E5 (659.25 Hz, 52 ms) -> B4 (493.88 Hz, 72 ms).
+                        const NOTE1_LEN: u64 = 2_496;
+                        const TOTAL_LEN: u64 = 5_952;
+                        if self.sample_cursor >= TOTAL_LEN {
+                            self.stop();
+                            0.0
+                        } else {
+                            let pos = self.sample_cursor;
+                            let (freq, local_pos, seg_len, release_samples, decay_rate, gain) =
+                                if pos < NOTE1_LEN {
+                                    (659.25_f32, pos, NOTE1_LEN, 192u64, 16.0_f32, 0.068_f32)
+                                } else {
+                                    (
+                                        493.88_f32,
+                                        pos - NOTE1_LEN,
+                                        TOTAL_LEN - NOTE1_LEN,
+                                        480u64,
+                                        18.0_f32,
+                                        0.068_f32,
+                                    )
+                                };
+                            let v = synth_call_cue_sample(
+                                freq,
+                                local_pos,
+                                seg_len,
+                                release_samples,
+                                decay_rate,
+                                0.10,
+                                gain,
+                                sr,
+                                &mut self.phase_a,
+                                &mut self.phase_b,
+                            );
+                            self.sample_cursor += 1;
+                            if self.sample_cursor >= TOTAL_LEN {
+                                self.stop();
+                            }
+                            v
                         }
                     }
                     ActiveToneKind::IncomingRingtone | ActiveToneKind::RingtonePreview => {
@@ -696,6 +798,32 @@ pub(crate) fn raised_cosine_edge(pos: u64, len: u64, attack: u64, release: u64) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn synth_call_cue_sample(
+    freq_hz: f32,
+    local_pos: u64,
+    seg_len: u64,
+    release_samples: u64,
+    decay_rate: f32,
+    harmonic2_mix: f32,
+    gain: f32,
+    sr: f32,
+    phase_a: &mut f32,
+    phase_b: &mut f32,
+) -> f32 {
+    if local_pos == 0 {
+        *phase_a = 0.0;
+        *phase_b = 0.0;
+    }
+    let edge = raised_cosine_edge(local_pos, seg_len, 192, release_samples);
+    let t_secs = (local_pos as f32) / sr;
+    let env = edge * (-t_secs * decay_rate).exp();
+    *phase_a = (*phase_a + TAU * freq_hz / sr) % TAU;
+    *phase_b = (*phase_b + TAU * (freq_hz * 2.0) / sr) % TAU;
+    let body = phase_a.sin() * (1.0 - harmonic2_mix) + phase_b.sin() * harmonic2_mix;
+    body * gain * env
+}
+
 fn smooth_note_env(pos: u64, len: u64) -> f32 {
     let attack = 720u64.min(len / 3).max(1);
     if pos < attack {
@@ -870,6 +998,60 @@ mod tests {
         rp.apply_command(ToneCommand::StartPreview(RingtonePresetId::MinimalDroplet));
         rp.fill_samples_48k(&mut retrigger_preview[12_000..], 1.0);
         scan_continuity(&retrigger_preview, 6_500, 900);
+    }
+
+    #[test]
+    fn call_connect_and_end_cues_are_soft_click_free_and_survive_stop_call_alert() {
+        let mut connect_buf = [0i16; 5_200];
+        let mut player = TonePlayer::new();
+        player.start_call_connect_cue();
+        assert_eq!(player.active_kind(), ActiveToneKind::CallConnectCue);
+        // Transitioning CallAlert -> None on answer must NOT cancel the CallConnectCue chime.
+        player.apply_command(ToneCommand::StopCallAlert);
+        assert_eq!(player.active_kind(), ActiveToneKind::CallConnectCue);
+        assert!(player.fill_samples_48k(&mut connect_buf, 1.0));
+        assert!(!player.is_active());
+        assert!(connect_buf[0].abs() <= 64);
+        assert!(connect_buf[4_607].abs() <= 64);
+
+        let mut peak_connect = 0i32;
+        let mut prev = 0i32;
+        for (idx, &s) in connect_buf.iter().enumerate() {
+            let v = s as i32;
+            peak_connect = peak_connect.max(v.abs());
+            let step = (v - prev).abs();
+            assert!(
+                step <= 450,
+                "connect cue discontinuity {step} at sample {idx}"
+            );
+            prev = v;
+        }
+        assert!(
+            (1_000..=3_200).contains(&peak_connect),
+            "connect cue peak={peak_connect} out of gentle range"
+        );
+
+        let mut end_buf = [0i16; 6_800];
+        player.start_call_end_cue();
+        assert_eq!(player.active_kind(), ActiveToneKind::CallEndCue);
+        assert!(player.fill_samples_48k(&mut end_buf, 1.0));
+        assert!(!player.is_active());
+        assert!(end_buf[0].abs() <= 64);
+        assert!(end_buf[5_951].abs() <= 64);
+
+        let mut peak_end = 0i32;
+        let mut prev_end = 0i32;
+        for (idx, &s) in end_buf.iter().enumerate() {
+            let v = s as i32;
+            peak_end = peak_end.max(v.abs());
+            let step = (v - prev_end).abs();
+            assert!(step <= 450, "end cue discontinuity {step} at sample {idx}");
+            prev_end = v;
+        }
+        assert!(
+            (1_000..=3_200).contains(&peak_end),
+            "end cue peak={peak_end} out of gentle range"
+        );
     }
 
     #[test]

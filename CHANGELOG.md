@@ -5,6 +5,23 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-03
+
+### Added
+- **Busy Lamp Field (BLF, RFC 4235) & Directed Call Pickup (`bmsip v0.18.0`, `bmphone-storage`, `bmphone-core`, `bmphone-app`):**
+  - Upgraded `bmsip` (`bmsip-core`, `bmsip-media`, `bmsip-engine`) to `v0.18.0` (`749fe69`) for RFC 4235 `Event: dialog` `SUBSCRIBE`/`NOTIFY` parsing and RFC 3891 `Replaces` pickup support.
+  - `bmphone-storage`: added `ContactEntry::blf_enabled` and `AccountProfile::pickup_prefix` (`DEFAULT_PICKUP_PREFIX = "**"`) with backwards-compatible JSON migrations and validation.
+  - `bmphone-core`: added `ContactBlfStatus` (`Idle | Ringing | Busy | Offline`), `ContactBlfSummary`, `UiCommand::PickupBlfContact`, concrete SIP line auto-pinning for BLF contacts, automatic `SetBlfTargets` synchronization, and local-extension fallback matching when a PBX emits an internal SIP domain (e.g., `@freeswitch`) in `<dialog-info entity="...">` while the account is configured by IP.
+  - `bmphone-app`: added an automatic virtual `BLF` group tab in `Contacts`, real-time status pills (`Idle`, `Ringing`, `Busy`, `Offline`), contextual `Pickup` button replacing `Call` while ringing, concrete-line-only `SIP Line` selector when BLF is enabled (hiding `Default Outbound Line`), compact `(?)` help popovers (`268 px`) for BLF and Audio controls, and `Pickup Prefix` configuration in `Settings -> Accounts`.
+- **Call Connect & End Tones (`bmphone-audio`, `bmphone-storage`, `bmphone-core`, `bmphone-app`):**
+  - Added soft, click-free `Connect Tone` and `End Tone` audio cues with persisted toggles under `Settings -> Audio -> Call Tones`, and isolated `ringtone_preview_playing` state so speaker tests or call tones no longer flip the Ringtone `Preview` button to `Stop`.
+- **Multi-PBX Docker BLF & Pickup Testbed (`.devcontainer/{asterisk,freeswitch,kamailio}`, `bmphone-core`):**
+  - Enabled RFC 4235 `Event: dialog` presence, Directed Call Pickup (`**1001..**1004`), and single-window solo BLF simulators across all three lab PBXs: Asterisk (`hints`, `notify_early_inuse_ringing`, `610`/`*610`/`**610` via `Custom:blf610`), FreeSWITCH (Sofia SQLite presence, `multiple-registrations=false`, `710`/`*710`/`**710`), and Kamailio (`dialog`, `presence`, `presence_dialoginfo`, `pua_dialoginfo` with in-memory `publ_cache=2`, `489 Bad Event` filtering, and proxy forwarding for `610`/`710`).
+  - Added live integration tests `live_all_three_pbx_blf_dialog_presence_and_pickup` and `live_freeswitch_udp_ip_blf_710`.
+
+### Fixed
+- `bmphone-app` & `bmphone-platform`: enforced opaque `CentralPanel` fill under Wayland, raised minimum window height to `384x600` to prevent overlapping transfer/DTMF controls, and hardened notification dismissal when answering or cancelling calls.
+
 ## [0.9.0] - 2026-11-29
 
 ### Added

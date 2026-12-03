@@ -43,6 +43,14 @@ pub struct SingleInstanceHandle {
 }
 
 impl SingleInstanceHandle {
+    /// Creates an inert in-memory handle for headless unit tests without a D-Bus session.
+    pub fn noop() -> Self {
+        Self {
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     pub fn poll_event(&self) -> Option<InstanceWakeEvent> {
         self.events
             .lock()

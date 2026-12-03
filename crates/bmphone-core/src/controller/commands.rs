@@ -15,7 +15,7 @@ use bmsip_media::DtmfDigit;
 
 use crate::error::CoreError;
 use crate::state::{CallLinePhase, CallTransferProgress, TransferProgressState, UiCommand};
-use crate::uri_util::resolve_dial_target_uri;
+use crate::uri_util::{canonical_blf_key, extract_target_user_part, resolve_dial_target_uri};
 
 use super::events::{append_dtmf_char, now_epoch_ms};
 use super::{PendingOutboundMeta, PhoneController};
@@ -70,10 +70,12 @@ impl PhoneController {
                 self.failed_accounts.remove(&profile.id);
                 if !profile.enabled || profile.voicemail_mwi == VoicemailMwiPolicy::Disabled {
                     self.voicemail_states.remove(&profile.id);
+                    self.notifications.dismiss_voicemail(profile.id.as_str());
                 }
                 if profile.enabled {
                     self.start_account_engine(&profile);
                 }
+                self.sync_blf_subscriptions();
                 self.sync_tray_state();
                 Ok(None)
             }
@@ -113,7 +115,9 @@ impl PhoneController {
                     self.stop_account_engine(&account_id);
                     self.failed_accounts.remove(&account_id);
                     self.voicemail_states.remove(&account_id);
+                    self.notifications.dismiss_voicemail(account_id.as_str());
                 }
+                self.sync_blf_subscriptions();
                 self.sync_tray_state();
                 Ok(None)
             }
@@ -123,6 +127,7 @@ impl PhoneController {
                 self.failed_accounts.remove(&account_id);
                 self.accounts_with_password.remove(&account_id);
                 self.voicemail_states.remove(&account_id);
+                self.notifications.dismiss_voicemail(account_id.as_str());
                 let _ = self.credentials.delete_sip_password(account_id.as_str());
                 self.accounts = self.storage.remove_account(&account_id)?;
                 if self.preferences.default_outbound_account.as_ref() == Some(&account_id) {
@@ -133,6 +138,7 @@ impl PhoneController {
                         .map(|a| a.id.clone());
                     self.save_preferences_now()?;
                 }
+                self.sync_blf_subscriptions();
                 self.sync_tray_state();
                 Ok(None)
             }
@@ -144,17 +150,28 @@ impl PhoneController {
                 }
                 Arc::make_mut(&mut self.preferences).default_outbound_account = account_id;
                 self.save_preferences_now()?;
+                self.sync_blf_subscriptions();
                 self.sync_tray_state();
                 Ok(None)
             }
-            UiCommand::UpsertContact { contact } => {
+            UiCommand::UpsertContact { mut contact } => {
+                if contact.blf_enabled
+                    && contact
+                        .preferred_account
+                        .as_ref()
+                        .is_none_or(|id| !self.accounts.iter().any(|a| &a.id == id))
+                {
+                    contact.preferred_account = self.default_concrete_account_id();
+                }
                 let updated = self.storage.upsert_contact(contact)?;
                 self.set_sorted_contacts(updated);
+                self.sync_blf_subscriptions();
                 Ok(None)
             }
             UiCommand::DeleteContact { contact_id } => {
                 let updated = self.storage.delete_contact(&contact_id)?;
                 self.set_sorted_contacts(updated);
+                self.sync_blf_subscriptions();
                 Ok(None)
             }
             UiCommand::SaveRecentToContacts {
@@ -179,10 +196,12 @@ impl PhoneController {
                 self.storage.clear_recents()?;
                 self.recents = Arc::from([]);
                 self.unread_missed_calls = 0;
+                self.notifications.dismiss_missed_calls();
                 Ok(None)
             }
             UiCommand::ClearUnreadMissedCalls => {
                 self.unread_missed_calls = 0;
+                self.notifications.dismiss_missed_calls();
                 Ok(None)
             }
             UiCommand::Dial { account_id, target } => {
@@ -254,11 +273,106 @@ impl PhoneController {
                     is_voicemail_call,
                 });
                 self.last_call_outcome = None;
+                if is_voicemail_call {
+                    self.notifications.dismiss_voicemail(chosen_id.as_str());
+                }
 
                 self.logs.push(
                     LogLevel::Info,
                     "SIP",
                     format!("Dialing {canonical_target} via '{}'", profile.label),
+                );
+                Ok(None)
+            }
+            UiCommand::PickupBlfContact { contact_id } => {
+                if self.calls.len() >= 2 {
+                    return Err(CoreError::Validation(
+                        "Maximum of 2 concurrent call lines reached".to_string(),
+                    ));
+                }
+                let contact = self
+                    .contacts
+                    .iter()
+                    .find(|c| c.id == contact_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "contact '{}' not found",
+                            contact_id.as_str()
+                        ))
+                    })?;
+
+                let chosen_id = self.resolve_contact_account_id(&contact).ok_or_else(|| {
+                    CoreError::Validation("no enabled SIP account available".to_string())
+                })?;
+                let profile = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == chosen_id)
+                    .cloned()
+                    .ok_or_else(|| CoreError::AccountNotFound(chosen_id.0.clone()))?;
+
+                let stored = canonical_blf_key(&contact.target, &profile)
+                    .and_then(|key| self.blf_states.get(&(chosen_id.clone(), key)).cloned());
+                let ext_user = extract_target_user_part(&contact.target);
+                let prefix = profile.pickup_prefix.trim().to_string();
+
+                let (cmd, canonical_target) = if !prefix.is_empty() {
+                    let user = ext_user.ok_or_else(|| {
+                        CoreError::InvalidTarget(format!(
+                            "cannot extract extension for pickup from '{}'",
+                            contact.target
+                        ))
+                    })?;
+                    let pickup_raw = format!("{prefix}{user}");
+                    let (target_uri, canonical) = resolve_dial_target_uri(&pickup_raw, &profile)?;
+                    (EngineCommand::Dial { target_uri }, canonical)
+                } else if let Some(replaces) =
+                    stored.as_ref().and_then(|s| s.pickup_replaces.clone())
+                {
+                    let raw_target = stored
+                        .as_ref()
+                        .map(|s| s.target_uri.as_str())
+                        .unwrap_or(&contact.target);
+                    let (target_uri, canonical) = resolve_dial_target_uri(raw_target, &profile)?;
+                    (
+                        EngineCommand::DialWithReplaces {
+                            target_uri,
+                            replaces,
+                        },
+                        canonical,
+                    )
+                } else {
+                    let user = ext_user.ok_or_else(|| {
+                        CoreError::InvalidTarget(format!(
+                            "cannot extract extension for pickup from '{}'",
+                            contact.target
+                        ))
+                    })?;
+                    let fallback_raw = format!("{}{user}", bmphone_storage::DEFAULT_PICKUP_PREFIX);
+                    let (target_uri, canonical) = resolve_dial_target_uri(&fallback_raw, &profile)?;
+                    (EngineCommand::Dial { target_uri }, canonical)
+                };
+
+                self.hold_all_except(None);
+                let running = self
+                    .engines
+                    .get_mut(&chosen_id)
+                    .ok_or_else(|| CoreError::AccountNotFound(chosen_id.0.clone()))?;
+                running.engine.send_command(cmd)?;
+                running.pending_outbound.push_back(PendingOutboundMeta {
+                    peer_display: Some(format!("Pickup {}", contact.display_name)),
+                    peer_target: canonical_target.clone(),
+                    is_voicemail_call: false,
+                });
+                self.last_call_outcome = None;
+                self.logs.push(
+                    LogLevel::Info,
+                    "BLF",
+                    format!(
+                        "Directed pickup for '{}' ({canonical_target}) via '{}'",
+                        contact.display_name, profile.label
+                    ),
                 );
                 Ok(None)
             }
@@ -346,6 +460,7 @@ impl PhoneController {
                     is_voicemail_call: true,
                 });
                 self.last_call_outcome = None;
+                self.notifications.dismiss_voicemail(chosen_id.as_str());
 
                 self.logs.push(
                     LogLevel::Info,
@@ -700,10 +815,11 @@ impl PhoneController {
                     let sort_changed =
                         self.preferences.contact_sort_order != preferences.contact_sort_order;
                     let audio_changed = self.preferences.audio != preferences.audio;
+                    let default_acc_changed = self.preferences.default_outbound_account
+                        != preferences.default_outbound_account;
                     let tray_changed = self.preferences.do_not_disturb
                         != preferences.do_not_disturb
-                        || self.preferences.default_outbound_account
-                            != preferences.default_outbound_account;
+                        || default_acc_changed;
                     self.preferences = Arc::new(preferences);
                     self.dirty_prefs_since = Some(Instant::now());
                     if sort_changed {
@@ -712,6 +828,9 @@ impl PhoneController {
                     }
                     if audio_changed {
                         self.sync_audio_preferences();
+                    }
+                    if default_acc_changed {
+                        self.sync_blf_subscriptions();
                     }
                     if tray_changed {
                         self.sync_tray_state();
@@ -957,6 +1076,16 @@ impl PhoneController {
             UiCommand::PlayDtmfFeedback { digit } => {
                 if let Some(rt) = &self.audio_runtime {
                     rt.play_dtmf_tone(digit);
+                }
+                Ok(None)
+            }
+            UiCommand::PlayCallCuePreview { connect } => {
+                if let Some(rt) = &self.audio_runtime {
+                    if connect {
+                        rt.play_call_connect_tone();
+                    } else {
+                        rt.play_call_end_tone();
+                    }
                 }
                 Ok(None)
             }

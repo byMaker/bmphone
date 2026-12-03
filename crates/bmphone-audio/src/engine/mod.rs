@@ -129,6 +129,8 @@ pub(super) enum RuntimeCommand {
     PreviewRingtone(String),
     StopPreviewTone,
     PlayDtmfTone(char),
+    PlayCallConnectTone,
+    PlayCallEndTone,
     SetAecDumpAuto(bool),
     StartAecDump,
     StopAndSaveAecDump,
@@ -140,6 +142,7 @@ pub(super) struct SharedAudioState {
     pub(super) mic_test_phase_tag: AtomicU8,
     pub(super) mic_test_remaining_ms: AtomicU16,
     pub(super) tone_playing: AtomicBool,
+    pub(super) ringtone_preview_playing: AtomicBool,
     pub(super) aec_delay_ms: AtomicU16,
     pub(super) aec_erle_db_x10: AtomicU16,
     pub(super) aec_drift_adjustments: AtomicU32,
@@ -156,6 +159,7 @@ impl Default for SharedAudioState {
             mic_test_phase_tag: AtomicU8::new(0),
             mic_test_remaining_ms: AtomicU16::new(0),
             tone_playing: AtomicBool::new(false),
+            ringtone_preview_playing: AtomicBool::new(false),
             aec_delay_ms: AtomicU16::new(0),
             aec_erle_db_x10: AtomicU16::new(0),
             aec_drift_adjustments: AtomicU32::new(0),
@@ -312,8 +316,20 @@ impl AudioRuntime {
         self.shared.tone_playing.load(Ordering::Relaxed)
     }
 
+    pub fn is_ringtone_preview_playing(&self) -> bool {
+        self.shared.ringtone_preview_playing.load(Ordering::Relaxed)
+    }
+
     pub fn play_dtmf_tone(&self, digit: char) {
         let _ = self.cmd_tx.send(RuntimeCommand::PlayDtmfTone(digit));
+    }
+
+    pub fn play_call_connect_tone(&self) {
+        let _ = self.cmd_tx.send(RuntimeCommand::PlayCallConnectTone);
+    }
+
+    pub fn play_call_end_tone(&self) {
+        let _ = self.cmd_tx.send(RuntimeCommand::PlayCallEndTone);
     }
 
     pub fn set_aec_dump_auto(&self, enabled: bool) {

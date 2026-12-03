@@ -74,6 +74,7 @@ pub(super) fn run_dsp_worker(
     let mut active_call_alert = AlertToneMode::None;
     let mut pending_tone_cmd: Option<ToneCommand> = None;
     let mut tone_hold_ticks = 0u16;
+    let mut preview_hold_ticks = 0u16;
 
     // Pre-allocated worker buffers (zero allocation inside steady-state 10 ms ticks).
     let mut capture_stage = vec![0i16; CAPTURE_STAGE_MAX_SAMPLES + 2_048];
@@ -153,6 +154,11 @@ pub(super) fn run_dsp_worker(
                         active_call_alert = call_state.alert_tone;
                         match call_state.alert_tone {
                             AlertToneMode::IncomingRingtone => {
+                                clear_preview_flag(
+                                    &mut preview_hold_ticks,
+                                    &active_output,
+                                    &shared,
+                                );
                                 dispatch_tone_cmd(
                                     ToneCommand::StartIncoming(RingtonePresetId::from_str_id(
                                         &settings.ringtone_id,
@@ -163,6 +169,11 @@ pub(super) fn run_dsp_worker(
                                 );
                             }
                             AlertToneMode::OutboundRingback => {
+                                clear_preview_flag(
+                                    &mut preview_hold_ticks,
+                                    &active_output,
+                                    &shared,
+                                );
                                 dispatch_tone_cmd(
                                     ToneCommand::StartOutboundRingback,
                                     &mut active_output,
@@ -198,6 +209,7 @@ pub(super) fn run_dsp_worker(
                     });
                 }
                 RuntimeCommand::PlaySpeakerTest => {
+                    clear_preview_flag(&mut preview_hold_ticks, &active_output, &shared);
                     dispatch_tone_cmd(
                         ToneCommand::StartSpeakerTest,
                         &mut active_output,
@@ -206,6 +218,10 @@ pub(super) fn run_dsp_worker(
                     );
                 }
                 RuntimeCommand::PreviewRingtone(id) => {
+                    preview_hold_ticks = TONE_HOLD_GUARD_TICKS;
+                    shared
+                        .ringtone_preview_playing
+                        .store(true, Ordering::Relaxed);
                     dispatch_tone_cmd(
                         ToneCommand::StartPreview(RingtonePresetId::from_str_id(&id)),
                         &mut active_output,
@@ -214,6 +230,7 @@ pub(super) fn run_dsp_worker(
                     );
                 }
                 RuntimeCommand::StopPreviewTone => {
+                    clear_preview_flag(&mut preview_hold_ticks, &active_output, &shared);
                     dispatch_tone_cmd(
                         ToneCommand::StopAll,
                         &mut active_output,
@@ -223,8 +240,27 @@ pub(super) fn run_dsp_worker(
                     shared.tone_playing.store(false, Ordering::Relaxed);
                 }
                 RuntimeCommand::PlayDtmfTone(digit) => {
+                    clear_preview_flag(&mut preview_hold_ticks, &active_output, &shared);
                     dispatch_tone_cmd(
                         ToneCommand::StartDtmf(digit),
+                        &mut active_output,
+                        &mut pending_tone_cmd,
+                        &mut tone_hold_ticks,
+                    );
+                }
+                RuntimeCommand::PlayCallConnectTone => {
+                    clear_preview_flag(&mut preview_hold_ticks, &active_output, &shared);
+                    dispatch_tone_cmd(
+                        ToneCommand::StartCallConnectCue,
+                        &mut active_output,
+                        &mut pending_tone_cmd,
+                        &mut tone_hold_ticks,
+                    );
+                }
+                RuntimeCommand::PlayCallEndTone => {
+                    clear_preview_flag(&mut preview_hold_ticks, &active_output, &shared);
+                    dispatch_tone_cmd(
+                        ToneCommand::StartCallEndCue,
                         &mut active_output,
                         &mut pending_tone_cmd,
                         &mut tone_hold_ticks,
@@ -334,6 +370,16 @@ pub(super) fn run_dsp_worker(
                 .is_some_and(|o| o.tone_playing.load(Ordering::Relaxed));
         shared.tone_playing.store(tone_wanted, Ordering::Relaxed);
         tone_hold_ticks = tone_hold_ticks.saturating_sub(1);
+
+        let preview_wanted = matches!(pending_tone_cmd, Some(ToneCommand::StartPreview(_)))
+            || preview_hold_ticks > 0
+            || active_output
+                .as_ref()
+                .is_some_and(|o| o.preview_playing.load(Ordering::Relaxed));
+        shared
+            .ringtone_preview_playing
+            .store(preview_wanted, Ordering::Relaxed);
+        preview_hold_ticks = preview_hold_ticks.saturating_sub(1);
 
         let want_input = call_state.voice_active
             || monitor_active
@@ -780,6 +826,20 @@ fn is_far_echo_dominated(
     (raw_db - post_db) >= 4.0 || post_db < -36.0
 }
 
+fn clear_preview_flag(
+    preview_hold_ticks: &mut u16,
+    active_output: &Option<ActiveOutputStream>,
+    shared: &SharedAudioState,
+) {
+    *preview_hold_ticks = 0;
+    if let Some(out) = active_output.as_ref() {
+        out.preview_playing.store(false, Ordering::Relaxed);
+    }
+    shared
+        .ringtone_preview_playing
+        .store(false, Ordering::Relaxed);
+}
+
 fn dispatch_tone_cmd(
     cmd: ToneCommand,
     active_output: &mut Option<ActiveOutputStream>,
@@ -796,7 +856,13 @@ fn dispatch_tone_cmd(
         }
     } else if holds_playback {
         *pending_tone_cmd = Some(cmd);
-    } else {
+    } else if matches!(cmd, ToneCommand::StopAll)
+        || matches!(
+            pending_tone_cmd,
+            Some(ToneCommand::StartIncoming(_) | ToneCommand::StartOutboundRingback)
+        )
+    {
+        // Only cancel a queued call alert; never discard a cold-queued connect/end/DTMF cue.
         *pending_tone_cmd = None;
     }
 }

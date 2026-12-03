@@ -456,6 +456,8 @@ impl BmphoneApp {
         } else {
             format!("{}  End Call", ph::PHONE_DISCONNECT)
         };
+        #[cfg(test)]
+        let top_section_bottom_y = ui.cursor().top() - ui.spacing().item_spacing.y;
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             if solid_button(ui, &end_btn_label, pal.red_danger, TOKENS.cta_height).clicked() {
                 self.dispatch(UiCommand::Hangup {
@@ -538,6 +540,10 @@ impl BmphoneApp {
             }
             if self.incall.show_transfer {
                 self.render_incall_transfer_drawer(ui, &pal, snap, selected, full_w);
+            }
+            #[cfg(test)]
+            {
+                self.last_call_layout_gap_px = Some(ui.min_rect().top() - top_section_bottom_y);
             }
         });
     }

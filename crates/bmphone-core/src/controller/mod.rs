@@ -23,17 +23,20 @@ use bmphone_platform::{
 };
 use bmphone_storage::{
     sort_contacts, AccountId, AccountProfile, AppPreferences, CallDirectionRecord,
-    CallHistoryEntry, ContactEntry, SipTransportKind, SrtpPolicy, StorageManager,
+    CallHistoryEntry, ContactEntry, ContactId, SipTransportKind, SrtpPolicy, StorageManager,
     VoicemailMwiPolicy,
 };
-use bmsip_engine::{EngineEvent, SipEngine};
+use bmsip_core::dialog::MAX_BLF_TARGETS;
+use bmsip_core::sip::{ReplacesHeader, SipUri};
+use bmsip_engine::{BlfStatus, EngineCommand, EngineEvent, SipEngine};
 
 use crate::error::CoreError;
 use crate::state::{
     to_aec_engine_kind, to_dsp_level, AccountRegistrationStatus, AccountRuntimeSummary,
     AccountVoicemailSummary, ActiveCallLine, AppStateSnapshot, CallLinePhase, CallTransferProgress,
-    LastCallOutcome, UiCommand,
+    ContactBlfStatus, ContactBlfSummary, LastCallOutcome, UiCommand,
 };
+use crate::uri_util::{canonical_blf_key, resolve_dial_target_uri};
 
 use events::{format_dtmf_history, now_epoch_ms};
 
@@ -128,12 +131,21 @@ impl AccountMwiState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct StoredBlfState {
+    pub(super) status: BlfStatus,
+    pub(super) remote_party: Option<String>,
+    pub(super) pickup_replaces: Option<ReplacesHeader>,
+    pub(super) target_uri: String,
+}
+
 pub(super) struct RunningAccount {
     pub(super) engine: SipEngine,
     pub(super) status: AccountRegistrationStatus,
     pub(super) local_sip_addr: SocketAddr,
     pub(super) registrar_addr: SocketAddr,
     pub(super) pending_outbound: VecDeque<PendingOutboundMeta>,
+    pub(super) subscribed_blf_targets: Vec<SipUri>,
 }
 
 pub(super) struct TrackedCall {
@@ -191,6 +203,7 @@ pub struct PhoneController {
     pub(super) failed_accounts: HashMap<AccountId, AccountRegistrationStatus>,
     pub(super) accounts_with_password: HashSet<AccountId>,
     pub(super) voicemail_states: HashMap<AccountId, AccountMwiState>,
+    pub(super) blf_states: HashMap<(AccountId, String), StoredBlfState>,
     pub(super) calls: Vec<TrackedCall>,
     pub(super) focused_call: Option<(AccountId, String)>,
     pub(super) last_call_outcome: Option<LastCallOutcome>,
@@ -214,8 +227,6 @@ impl PhoneController {
         let mut loaded_contacts = deps.storage.load_contacts()?;
         let recents: Arc<[CallHistoryEntry]> = deps.storage.load_recents()?.into();
         let mut preferences = deps.storage.load_preferences()?;
-        sort_contacts(&mut loaded_contacts, preferences.contact_sort_order);
-        let contacts: Arc<[ContactEntry]> = loaded_contacts.into();
 
         let default_is_enabled = preferences
             .default_outbound_account
@@ -225,6 +236,26 @@ impl PhoneController {
             preferences.default_outbound_account =
                 accounts.iter().find(|a| a.enabled).map(|a| a.id.clone());
         }
+
+        let blf_pin_fallback = preferences
+            .default_outbound_account
+            .clone()
+            .or_else(|| accounts.first().map(|a| a.id.clone()));
+        if let Some(ref pin_id) = blf_pin_fallback {
+            let mut migrated_blf_pins = false;
+            for c in &mut loaded_contacts {
+                if c.blf_enabled && c.preferred_account.is_none() {
+                    c.preferred_account = Some(pin_id.clone());
+                    migrated_blf_pins = true;
+                }
+            }
+            if migrated_blf_pins {
+                let _ = deps.storage.save_contacts(&loaded_contacts);
+            }
+        }
+
+        sort_contacts(&mut loaded_contacts, preferences.contact_sort_order);
+        let contacts: Arc<[ContactEntry]> = loaded_contacts.into();
 
         let custom_ringtone_pcm = preferences
             .audio
@@ -263,6 +294,7 @@ impl PhoneController {
             failed_accounts: HashMap::new(),
             accounts_with_password: HashSet::new(),
             voicemail_states: HashMap::new(),
+            blf_states: HashMap::new(),
             calls: Vec::new(),
             focused_call: None,
             last_call_outcome: None,
@@ -294,6 +326,7 @@ impl PhoneController {
                 controller.start_account_engine(profile);
             }
         }
+        controller.sync_blf_subscriptions();
         controller.sync_tray_state();
         controller.sync_audio_call_state();
         Ok(controller)
@@ -345,6 +378,7 @@ impl PhoneController {
                 TrayAction::ShowMissedCalls => {
                     self.window_raise_requested = true;
                     self.open_missed_history_requested = true;
+                    self.notifications.dismiss_missed_calls();
                     if self.unread_missed_calls > 0 {
                         self.unread_missed_calls = 0;
                         self.sync_tray_state();
@@ -438,6 +472,15 @@ impl PhoneController {
                         });
                     }
                 }
+                NotificationAction::ShowMissedCalls => {
+                    self.window_raise_requested = true;
+                    self.open_missed_history_requested = true;
+                    self.notifications.dismiss_missed_calls();
+                    if self.unread_missed_calls > 0 {
+                        self.unread_missed_calls = 0;
+                        self.sync_tray_state();
+                    }
+                }
                 NotificationAction::DialVoicemail { account_id } => {
                     self.window_raise_requested = true;
                     if let Ok(acc_id) = AccountId::new(account_id) {
@@ -522,6 +565,117 @@ impl PhoneController {
     pub(super) fn set_sorted_contacts(&mut self, mut list: Vec<ContactEntry>) {
         sort_contacts(&mut list, self.preferences.contact_sort_order);
         self.contacts = list.into();
+    }
+
+    pub(super) fn default_concrete_account_id(&self) -> Option<AccountId> {
+        self.preferences
+            .default_outbound_account
+            .as_ref()
+            .filter(|id| self.accounts.iter().any(|a| &a.id == *id && a.enabled))
+            .cloned()
+            .or_else(|| {
+                self.accounts
+                    .iter()
+                    .find(|a| {
+                        a.enabled
+                            && self
+                                .engines
+                                .get(&a.id)
+                                .is_some_and(|running| running.status.is_online())
+                    })
+                    .map(|a| a.id.clone())
+            })
+            .or_else(|| {
+                self.accounts
+                    .iter()
+                    .find(|a| a.enabled)
+                    .map(|a| a.id.clone())
+            })
+            .or_else(|| self.accounts.first().map(|a| a.id.clone()))
+    }
+
+    /// Resolves `(account_id, is_enabled)` for a BLF-monitored contact.
+    /// When `preferred_account` points to an existing account, BLF stays strictly pinned to that
+    /// account (never leaking subscriptions onto another PBX when the pinned account is disabled).
+    pub(super) fn resolve_blf_account(&self, contact: &ContactEntry) -> Option<(AccountId, bool)> {
+        if let Some(ref pref_id) = contact.preferred_account {
+            if let Some(acc) = self.accounts.iter().find(|a| &a.id == pref_id) {
+                return Some((acc.id.clone(), acc.enabled));
+            }
+        }
+        let fallback_id = self.default_concrete_account_id()?;
+        let enabled = self
+            .accounts
+            .iter()
+            .find(|a| a.id == fallback_id)
+            .is_some_and(|a| a.enabled);
+        Some((fallback_id, enabled))
+    }
+
+    pub(super) fn resolve_contact_account_id(&self, contact: &ContactEntry) -> Option<AccountId> {
+        if contact.blf_enabled {
+            return match self.resolve_blf_account(contact) {
+                Some((id, true)) => Some(id),
+                _ => None,
+            };
+        }
+        contact
+            .preferred_account
+            .as_ref()
+            .filter(|id| self.accounts.iter().any(|a| &a.id == *id && a.enabled))
+            .cloned()
+            .or_else(|| {
+                self.default_concrete_account_id()
+                    .filter(|id| self.accounts.iter().any(|a| &a.id == id && a.enabled))
+            })
+    }
+
+    pub(super) fn sync_blf_subscriptions(&mut self) {
+        let mut desired_uris: HashMap<AccountId, Vec<SipUri>> = HashMap::new();
+        let mut desired_keys: HashMap<AccountId, HashSet<String>> = HashMap::new();
+
+        for contact in self.contacts.iter().filter(|c| c.blf_enabled) {
+            let Some((acc_id, true)) = self.resolve_blf_account(contact) else {
+                continue;
+            };
+            let Some(profile) = self.accounts.iter().find(|a| a.id == acc_id) else {
+                continue;
+            };
+            let Some(key) = canonical_blf_key(&contact.target, profile) else {
+                continue;
+            };
+            let Ok((uri, _)) = resolve_dial_target_uri(&contact.target, profile) else {
+                continue;
+            };
+
+            let key_set = desired_keys.entry(acc_id.clone()).or_default();
+            if key_set.contains(&key) {
+                continue;
+            }
+            let list = desired_uris.entry(acc_id).or_default();
+            if list.len() >= MAX_BLF_TARGETS {
+                continue;
+            }
+            key_set.insert(key);
+            list.push(uri);
+        }
+
+        self.blf_states.retain(|(acc_id, key), _| {
+            self.engines.contains_key(acc_id)
+                && desired_keys
+                    .get(acc_id)
+                    .is_some_and(|keys| keys.contains(key))
+        });
+
+        for (acc_id, running) in &mut self.engines {
+            let desired = desired_uris.remove(acc_id).unwrap_or_default();
+            if running.subscribed_blf_targets != desired {
+                let _ = running.engine.send_command(EngineCommand::SetBlfTargets {
+                    targets: desired.clone(),
+                });
+                running.subscribed_blf_targets = desired;
+            }
+        }
     }
 
     /// Produces an immutable [`AppStateSnapshot`] for UI rendering or test inspection.
@@ -633,6 +787,7 @@ impl PhoneController {
             mic_vu_level,
             mic_test_phase,
             tone_playing,
+            ringtone_preview_playing,
             aec_delay_ms,
             aec_erle_db,
             aec_dump,
@@ -643,6 +798,7 @@ impl PhoneController {
                 rt.mic_vu_level(),
                 rt.mic_test_phase(),
                 rt.is_tone_playing(),
+                rt.is_ringtone_preview_playing(),
                 metrics.delay_ms,
                 (metrics.erle_db_x10 as f32) / 10.0,
                 rt.aec_dump_status(),
@@ -652,6 +808,7 @@ impl PhoneController {
                 Arc::new(AudioDeviceList::default()),
                 0.0,
                 MicTestPhase::Idle,
+                false,
                 false,
                 0,
                 0.0,
@@ -669,6 +826,46 @@ impl PhoneController {
             })
             .or_else(|| self.black_box_order.back().cloned());
 
+        let mut contact_blf: HashMap<ContactId, ContactBlfSummary> = HashMap::new();
+        for contact in self.contacts.iter().filter(|c| c.blf_enabled) {
+            if let Some((acc_id, is_enabled)) = self.resolve_blf_account(contact) {
+                let is_registered = is_enabled
+                    && self
+                        .engines
+                        .get(&acc_id)
+                        .is_some_and(|running| running.status.is_online());
+                let (status, remote_party) = if !is_registered {
+                    (ContactBlfStatus::Offline, None)
+                } else if let Some(profile) = self.accounts.iter().find(|a| a.id == acc_id) {
+                    if let Some(key) = canonical_blf_key(&contact.target, profile) {
+                        if let Some(st) = self.blf_states.get(&(acc_id.clone(), key)) {
+                            let mapped = match st.status {
+                                BlfStatus::Idle => ContactBlfStatus::Idle,
+                                BlfStatus::Ringing => ContactBlfStatus::Ringing,
+                                BlfStatus::Busy => ContactBlfStatus::Busy,
+                                BlfStatus::Offline => ContactBlfStatus::Offline,
+                            };
+                            (mapped, st.remote_party.clone())
+                        } else {
+                            (ContactBlfStatus::Offline, None)
+                        }
+                    } else {
+                        (ContactBlfStatus::Offline, None)
+                    }
+                } else {
+                    (ContactBlfStatus::Offline, None)
+                };
+                contact_blf.insert(
+                    contact.id.clone(),
+                    ContactBlfSummary {
+                        status,
+                        account_id: acc_id,
+                        remote_party,
+                    },
+                );
+            }
+        }
+
         AppStateSnapshot {
             accounts: account_summaries,
             default_outbound_account: self.preferences.default_outbound_account.clone(),
@@ -676,6 +873,7 @@ impl PhoneController {
             total_unread_voicemails,
             has_urgent_voicemail,
             contacts: Arc::clone(&self.contacts),
+            contact_blf,
             recents: Arc::clone(&self.recents),
             active_calls,
             focused_call: self.focused_call.clone(),
@@ -689,6 +887,7 @@ impl PhoneController {
             mic_vu_level,
             mic_test_phase,
             tone_playing,
+            ringtone_preview_playing,
             aec_delay_ms,
             aec_erle_db,
             aec_dump,
@@ -918,6 +1117,7 @@ impl PhoneController {
     }
 
     pub(super) fn shutdown_all_engines(&mut self) {
+        self.notifications.dismiss_all();
         let _ = self.flush_dirty_preferences();
         let ids: Vec<AccountId> = self.engines.keys().cloned().collect();
         for id in ids {
@@ -1025,6 +1225,7 @@ mod tests {
             do_not_disturb: false,
             voicemail_mwi: VoicemailMwiPolicy::Auto,
             voicemail_target: None,
+            pickup_prefix: bmphone_storage::DEFAULT_PICKUP_PREFIX.to_string(),
         };
         ctrl.handle_command(UiCommand::UpsertAccount {
             profile,
@@ -1398,6 +1599,335 @@ mod tests {
         let (st, vis) = visual_of(&tray);
         assert_eq!(st.unread_missed_calls, 0);
         assert_eq!(vis.badge_dot, None);
+
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notification_lifecycle_dismisses_missed_calls_voicemails_and_shutdown() {
+        use bmphone_platform::IncomingCallNotification;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct SpyNotifications {
+            actions: Mutex<VecDeque<NotificationAction>>,
+            missed_shown: Mutex<Vec<(String, String)>>,
+            missed_dismissed: Mutex<usize>,
+            vm_shown: Mutex<Vec<(String, u32)>>,
+            vm_dismissed: Mutex<Vec<String>>,
+            all_dismissed: Mutex<usize>,
+        }
+
+        impl NotificationBackend for SpyNotifications {
+            fn show_incoming_call(&self, _call: &IncomingCallNotification) {}
+            fn dismiss_incoming_call(&self, _account_id: &str, _call_id: &str) {}
+            fn notify_missed_call(&self, caller_display: &str, account_label: &str) {
+                self.missed_shown
+                    .lock()
+                    .unwrap()
+                    .push((caller_display.to_string(), account_label.to_string()));
+            }
+            fn dismiss_missed_calls(&self) {
+                *self.missed_dismissed.lock().unwrap() += 1;
+            }
+            fn notify_voicemail(
+                &self,
+                account_id: &str,
+                _account_label: &str,
+                new_count: u32,
+                _urgent_count: u32,
+            ) {
+                self.vm_shown
+                    .lock()
+                    .unwrap()
+                    .push((account_id.to_string(), new_count));
+            }
+            fn dismiss_voicemail(&self, account_id: &str) {
+                self.vm_dismissed
+                    .lock()
+                    .unwrap()
+                    .push(account_id.to_string());
+            }
+            fn dismiss_all(&self) {
+                *self.all_dismissed.lock().unwrap() += 1;
+            }
+            fn poll_action(&self) -> Option<NotificationAction> {
+                self.actions.lock().unwrap().pop_front()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bmphone-notify-lifecycle-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let storage = StorageManager::new(dir.join("cfg"), dir.join("data"));
+        let notify = Arc::new(SpyNotifications::default());
+        let deps = ControllerDeps {
+            storage,
+            credentials: Arc::new(bmphone_platform::InMemoryCredentialStore::default()),
+            logs: Arc::new(AppLogBuffer::default()),
+            audio_hub: Arc::new(SingleFocusAudioHub::new()),
+            audio_runtime: None,
+            tray: Arc::new(bmphone_platform::NoopTrayBackend),
+            notifications: Arc::clone(&notify) as Arc<dyn NotificationBackend>,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let mut ctrl = PhoneController::boot(deps).expect("boot");
+
+        let acc_id = AccountId::new("acc-1").expect("acc");
+        let mut acc = AccountProfile::new(acc_id.clone(), "Work", "1001", "127.0.0.1", "127.0.0.1");
+        acc.voicemail_target = Some("*97".to_string());
+        ctrl.handle_command(UiCommand::UpsertAccount {
+            profile: acc,
+            password: None,
+        })
+        .expect("upsert");
+
+        // 1. MWI unread > 0 notifies; subsequent MWI = 0 dismisses voicemail notification.
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::VoicemailUpdated {
+                messages_waiting: true,
+                new_messages: 2,
+                old_messages: 0,
+                urgent_new: 0,
+                urgent_old: 0,
+                message_account: None,
+            },
+        );
+        assert_eq!(*notify.vm_shown.lock().unwrap(), vec![("acc-1".into(), 2)]);
+
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::VoicemailUpdated {
+                messages_waiting: false,
+                new_messages: 0,
+                old_messages: 2,
+                urgent_new: 0,
+                urgent_old: 0,
+                message_account: None,
+            },
+        );
+        assert_eq!(
+            *notify.vm_dismissed.lock().unwrap(),
+            vec!["acc-1".to_string()]
+        );
+
+        // 2. NotificationAction::ShowMissedCalls raises window, opens missed view, and dismisses banners.
+        notify
+            .actions
+            .lock()
+            .unwrap()
+            .push_back(NotificationAction::ShowMissedCalls);
+        ctrl.tick();
+        assert!(ctrl.take_window_raise_request());
+        assert!(ctrl.take_open_missed_history_request());
+        assert_eq!(*notify.missed_dismissed.lock().unwrap(), 1);
+
+        // 3. ClearUnreadMissedCalls also invokes dismiss_missed_calls.
+        ctrl.handle_command(UiCommand::ClearUnreadMissedCalls)
+            .expect("clear unread missed");
+        assert_eq!(*notify.missed_dismissed.lock().unwrap(), 2);
+
+        // 4. Shutdown closes any remaining notifications cleanly.
+        ctrl.handle_command(UiCommand::Shutdown).expect("shutdown");
+        assert!(*notify.all_dismissed.lock().unwrap() >= 1);
+
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blf_subscription_state_mapping_and_directed_pickup_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "bmphone-blf-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let storage = StorageManager::new(dir.join("cfg"), dir.join("data"));
+        let deps = ControllerDeps {
+            storage,
+            credentials: Arc::new(bmphone_platform::InMemoryCredentialStore::default()),
+            logs: Arc::new(AppLogBuffer::default()),
+            audio_hub: Arc::new(SingleFocusAudioHub::new()),
+            audio_runtime: None,
+            tray: Arc::new(bmphone_platform::NoopTrayBackend),
+            notifications: Arc::new(bmphone_platform::NoopNotificationBackend),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let mut ctrl = PhoneController::boot(deps).expect("boot");
+
+        let acc_id = AccountId::new("work").expect("acc");
+        let acc = AccountProfile::new(acc_id.clone(), "Work", "1001", "asterisk", "127.0.0.1");
+        ctrl.handle_command(UiCommand::UpsertAccount {
+            profile: acc,
+            password: None,
+        })
+        .expect("upsert acc");
+
+        let cid = ContactId::new("c-bob").expect("cid");
+        let contact = ContactEntry {
+            id: cid.clone(),
+            display_name: "Bob".to_string(),
+            target: "1002".to_string(),
+            group: None,
+            preferred_account: None,
+            notes: None,
+            blf_enabled: true,
+            created_at_epoch_ms: 1_700_000_000_000,
+        };
+        ctrl.handle_command(UiCommand::UpsertContact { contact })
+            .expect("upsert contact");
+        assert_eq!(
+            ctrl.snapshot().contacts[0].preferred_account.as_ref(),
+            Some(&acc_id),
+            "BLF contact without explicit preferred_account must auto-pin to concrete line"
+        );
+
+        assert_eq!(
+            ctrl.engines
+                .get(&acc_id)
+                .expect("running")
+                .subscribed_blf_targets,
+            vec![SipUri::parse("sip:1002@asterisk").expect("uri")]
+        );
+        // Offline before REGISTER completes.
+        assert_eq!(
+            ctrl.snapshot().contact_blf.get(&cid).map(|b| b.status),
+            Some(ContactBlfStatus::Offline)
+        );
+
+        let now = Instant::now();
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::RegistrationChanged(bmsip_core::dialog::RegistrationState::Registered {
+                expires_secs: 300,
+                refresh_at: now + Duration::from_secs(240),
+                expires_at: now + Duration::from_secs(300),
+            }),
+        );
+
+        // NOTIFY with registrar IP:port and parameter suffix still maps to bare contact target `"1002"`.
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::BlfUpdated {
+                target_uri: "sip:1002@127.0.0.1:5060".to_string(),
+                status: BlfStatus::Idle,
+                remote_uri: None,
+                remote_display: None,
+                pickup_replaces: None,
+            },
+        );
+        assert_eq!(
+            ctrl.snapshot().contact_blf.get(&cid).map(|b| b.status),
+            Some(ContactBlfStatus::Idle)
+        );
+
+        let replaces = ReplacesHeader::new("cid-99", "to-tag", "from-tag").with_early_only(true);
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::BlfUpdated {
+                target_uri: "sip:1002@asterisk".to_string(),
+                status: BlfStatus::Ringing,
+                remote_uri: Some("sip:1003@asterisk".to_string()),
+                remote_display: Some("Alice".to_string()),
+                pickup_replaces: Some(replaces.clone()),
+            },
+        );
+        let snap = ctrl.snapshot();
+        let blf = snap.contact_blf.get(&cid).expect("ringing blf");
+        assert_eq!(blf.status, ContactBlfStatus::Ringing);
+        assert_eq!(blf.remote_party.as_deref(), Some("Alice (1003)"));
+
+        // Default prefix pickup (`**1002`).
+        ctrl.handle_command(UiCommand::PickupBlfContact {
+            contact_id: cid.clone(),
+        })
+        .expect("prefix pickup");
+        let meta = ctrl
+            .engines
+            .get(&acc_id)
+            .expect("running")
+            .pending_outbound
+            .back()
+            .expect("pending pickup meta");
+        assert_eq!(meta.peer_display.as_deref(), Some("Pickup Bob"));
+        assert_eq!(meta.peer_target, "**1002@asterisk");
+
+        // Switch account to empty pickup prefix (RFC 5359 INVITE + Replaces mode).
+        let mut acc_replaces =
+            AccountProfile::new(acc_id.clone(), "Work", "1001", "asterisk", "127.0.0.1");
+        acc_replaces.pickup_prefix.clear();
+        ctrl.handle_command(UiCommand::UpsertAccount {
+            profile: acc_replaces,
+            password: None,
+        })
+        .expect("update empty pickup prefix");
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::RegistrationChanged(bmsip_core::dialog::RegistrationState::Registered {
+                expires_secs: 300,
+                refresh_at: now + Duration::from_secs(240),
+                expires_at: now + Duration::from_secs(300),
+            }),
+        );
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::BlfUpdated {
+                target_uri: "sip:1002@asterisk".to_string(),
+                status: BlfStatus::Ringing,
+                remote_uri: Some("sip:1003@asterisk".to_string()),
+                remote_display: None,
+                pickup_replaces: Some(replaces),
+            },
+        );
+        ctrl.handle_command(UiCommand::PickupBlfContact {
+            contact_id: cid.clone(),
+        })
+        .expect("replaces pickup");
+        let meta_rep = ctrl
+            .engines
+            .get(&acc_id)
+            .expect("running")
+            .pending_outbound
+            .back()
+            .expect("pending replaces pickup meta");
+        assert_eq!(meta_rep.peer_display.as_deref(), Some("Pickup Bob"));
+        assert_eq!(meta_rep.peer_target, "1002@asterisk");
+
+        // Adding a second enabled PBX account and disabling "work" must keep BLF pinned to
+        // "work" (Offline) with zero subscription leakage onto the second PBX.
+        let other_id = AccountId::new("other-pbx").expect("other acc");
+        let other_acc = AccountProfile::new(
+            other_id.clone(),
+            "Other",
+            "2001",
+            "other.local",
+            "127.0.0.1",
+        );
+        ctrl.handle_command(UiCommand::UpsertAccount {
+            profile: other_acc,
+            password: None,
+        })
+        .expect("upsert other pbx");
+        ctrl.handle_command(UiCommand::SetAccountEnabled {
+            account_id: acc_id.clone(),
+            enabled: false,
+        })
+        .expect("disable pinned pbx");
+        assert!(
+            ctrl.engines
+                .get(&other_id)
+                .expect("other running")
+                .subscribed_blf_targets
+                .is_empty(),
+            "disabled pinned BLF contact must not subscribe on another PBX"
+        );
+        let pinned_off = ctrl.snapshot().contact_blf.get(&cid).cloned().expect("blf");
+        assert_eq!(pinned_off.account_id, acc_id);
+        assert_eq!(pinned_off.status, ContactBlfStatus::Offline);
 
         drop(ctrl);
         let _ = std::fs::remove_dir_all(&dir);

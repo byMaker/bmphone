@@ -3,10 +3,10 @@
   <h1>bmphone</h1>
   <p>
     <strong>Minimalist Linux desktop SIP &amp; SRTP softphone written in safe Rust</strong><br />
-    Built on <a href="https://github.com/byMaker/bmsip"><code>bmsip</code></a> (<code>v0.17.1</code>) · Ubuntu GNOME (Libadwaita + Yaru) UI · Multi-Account SIP &amp; Voicemail MWI · <code>48 kHz</code> Pure-Rust AEC3 &amp; Voice DSP · OS Keyring Security
+    Built on <a href="https://github.com/byMaker/bmsip"><code>bmsip</code></a> (<code>v0.18.0</code>) · Ubuntu GNOME (Libadwaita + Yaru) UI · Multi-Account SIP, BLF &amp; Voicemail MWI · <code>48 kHz</code> Pure-Rust AEC3 &amp; Voice DSP · OS Keyring Security
   </p>
   <p>
-    <a href="https://github.com/byMaker/bmphone/releases"><strong>Releases (<code>v0.9.0</code>)</strong></a> ·
+    <a href="https://github.com/byMaker/bmphone/releases"><strong>Releases (<code>v0.10.0</code>)</strong></a> ·
     <a href="./CHANGELOG.md">Changelog</a> ·
     <a href="./ARCHITECTURE.md">Architecture</a> ·
     <a href="./docs/AUDIO_AND_AEC.md">Audio &amp; AEC3</a> ·
@@ -27,7 +27,7 @@
 
 - **48 kHz Live Headset/Speakerphone Audio, 3 AEC Engines & 4-Level Voice DSP:** On-demand PipeWire / PulseAudio / ALSA capture and playback (`cpal 0.18` + lock-free `rtrb` SPSC rings) with human-readable device enumeration, edge resampling, clock-drift compensation, three embedded pure-Rust acoustic echo cancellers selectable in `Settings -> Audio` or live mid-call via `[AEC ▾]` (`Built-in P-MDF` `0..480 ms` Dual-Filter + Sine-WOLA, `Sonora` WebRTC AEC3 `BSD-3-Clause`, and `AEC3` WebRTC Port `MIT OR BSD-3-Clause`), 4-level (`Off | Low | Med | High`) `Auto Mic Gain` (`AGC`), `Noise Filter` (`DNR`), and `Speaker Auto Level` (`ALC`) (`TxVoiceProcessor` + `RxVoiceNormalizer` with residual-echo guard) in `Settings -> Audio` with `(?)` help popovers and a dedicated in-call `[🎚 AGC · DNR · ALC ▾]` mixer, developer-mode 5-WAV + `meta.json` `"timeline"` call dump recorder (`BMPHONE_BUILD_MODE=dev` in `.env`), `0%..200%` gain sliders with `100%` unity detent, live VU meter, 3-second mic self-test, speaker chime test, procedural + embedded `48 kHz` 8-bit Opus ringtones, and custom user ringtone import (`MP3`, `WAV`, `OGG`, `Opus`, `FLAC`, `M4A`) with `20 s` previews.
 
-- **Full Multi-Line Telephony, Voicemail MWI & Live Security Indicators:** Hold/Resume across concurrent SIP lines, `DTMF` keypad & keyboard input (`RFC 4733`, `SIP INFO`, or `Dual`) with ITU-T Q.23 dual-band spectrum visualization, `183` Early Media, Blind (`REFER`) & Attended (`Replaces`) Transfer, per-account codec priority ordering (`Opus`, `G.722`, `PCMU`, `PCMA`), RFC 3842 / RFC 6665 Voicemail Message Waiting Indication (`Auto` hybrid Solicited `SUBSCRIBE` + Unsolicited `NOTIFY`, zero-clutter HeaderBar unread pill, 1-click mailbox dial, and auto-opening in-call `DTMF` keypad), live in-call codec + signaling (`TLS` / `UDP` / `TCP`) & media (`SRTP` / `RTP`) encryption status chips with downgrade warnings, TLS SNI / validation, custom `bmphone/<ver> (bmsip/<ver>)` SIP `User-Agent`, automatic `25 s` RFC 5626 UDP CRLF NAT keep-alives, and automatic + manual `NetworkChanged` route recovery.
+- **Full Multi-Line Telephony, BLF, Voicemail MWI & Live Security Indicators:** Hold/Resume across concurrent SIP lines, `DTMF` keypad & keyboard input (`RFC 4733`, `SIP INFO`, or `Dual`) with ITU-T Q.23 dual-band spectrum visualization, `183` Early Media, Blind (`REFER`) & Attended (`Replaces`) Transfer, per-account codec priority ordering (`Opus`, `G.722`, `PCMU`, `PCMA`), RFC 4235 Busy Lamp Field (`Event: dialog` live `Idle` / `Ringing` / `Busy` / `Offline` badges, automatic `BLF` group tab, concrete-line binding, and 1-click Directed Call Pickup via per-account `Pickup Prefix` or RFC 3891 `Replaces`), optional soft `Connect Tone` / `End Tone` call cues, RFC 3842 / RFC 6665 Voicemail Message Waiting Indication (`Auto` hybrid Solicited `SUBSCRIBE` + Unsolicited `NOTIFY`, zero-clutter HeaderBar unread pill, 1-click mailbox dial, and auto-opening in-call `DTMF` keypad), live in-call codec + signaling (`TLS` / `UDP` / `TCP`) & media (`SRTP` / `RTP`) encryption status chips with downgrade warnings, TLS SNI / validation, custom `bmphone/<ver> (bmsip/<ver>)` SIP `User-Agent`, automatic `25 s` RFC 5626 UDP CRLF NAT keep-alives, and automatic + manual `NetworkChanged` route recovery.
 
 - **Contacts-First Minimalist UI (Ubuntu GNOME Aesthetic):** Frameless resizable rounded single-window Libadwaita + Yaru layout (`420x640` up to `840x1280 px`, `90%..180%` UI scale selector or `Ctrl` + `+/-`/`0`/Wheel, zero secondary OS sub-windows for seamless floating DE and tiling WM compatibility) with selectable Auto (XDG Portal) / Light / Dark appearance, system Ubuntu Sans typography + MIT-licensed Phosphor icons, persisted contact groups (`<Groups A–Z> | Other`), global search & global sort order (`Name` or `Extension`), always-visible `SIP Line` bindings (accented when custom, subtle muted when default), OS Keyring password status indicator & per-transport port/security preservation in `Settings -> Accounts`, `History` call log with SIP termination reasons, `Settings -> About` license/credits view, and an on-demand `#` dialpad.
 - **Linux System Tray, Notifications & Desktop Integration:** `StatusNotifierItem` + `dbusmenu` tray badge (`ksni`) for Ubuntu AppIndicator, KDE, XFCE, and Waybar with Variant A status handset, contextual active call / hold / mute / line switcher & `Call Voicemail (N)` menu actions; actionable `org.freedesktop.Notifications` (`Answer` / `Decline` on incoming calls, `Call Voicemail` on new voicemail) with automatic dismissal on answer/`CANCEL`; clean Wayland/X11 `[×]` hide-to-background lifecycle, automatic user `.desktop` / `hicolor` SVG icon + `sip:` URI handler registration, and D-Bus single-instance wakeup (`com.bymaker.bmphone.SingleInstance`).
@@ -70,27 +70,27 @@ Prebuilt `x86_64` beta packages are attached to [GitHub Releases](https://github
 - **Ubuntu / Debian / Linux Mint / Pop!_OS (`.deb`):**
 
   ```bash
-  sudo apt install ./bmphone_0.9.0_amd64.deb
+  sudo apt install ./bmphone_0.10.0_amd64.deb
   ```
 
 - **Fedora / openSUSE / RHEL 10+ (`.rpm`):**
 
   ```bash
-  sudo dnf install ./bmphone-0.9.0-1.x86_64.rpm
-  # or on openSUSE: sudo zypper install ./bmphone-0.9.0-1.x86_64.rpm
+  sudo dnf install ./bmphone-0.10.0-1.x86_64.rpm
+  # or on openSUSE: sudo zypper install ./bmphone-0.10.0-1.x86_64.rpm
   ```
 
 - **Arch / Manjaro / EndeavourOS (`.pkg.tar.zst`):**
 
   ```bash
-  sudo pacman -U ./bmphone-0.9.0-1-x86_64.pkg.tar.zst
+  sudo pacman -U ./bmphone-0.10.0-1-x86_64.pkg.tar.zst
   ```
 
 - **Portable Universal Binary (`.tar.gz`, no root required):**
 
   ```bash
-  tar -xzf bmphone-v0.9.0-linux-x86_64.tar.gz
-  ./bmphone-v0.9.0-linux-x86_64/bmphone
+  tar -xzf bmphone-v0.10.0-linux-x86_64.tar.gz
+  ./bmphone-v0.10.0-linux-x86_64/bmphone
   ```
 
 System packages install `/usr/bin/bmphone`, the scalable Yaru `hicolor` SVG icon, and `/usr/share/applications/bmphone.desktop` (`sip:` / `sips:` / `tel:` URI handler). The portable archive automatically installs a user-local `.desktop` entry and SVG icon under `~/.local/share/` on first launch when no system package is present.

@@ -8,6 +8,8 @@ mod audio;
 mod general;
 mod logs;
 
+use std::time::Instant;
+
 use bmphone_core::{AppStateSnapshot, UiCommand};
 use egui::{Context, RichText, Ui};
 
@@ -45,7 +47,7 @@ impl BmphoneApp {
                 self.active_popover = None;
             }
             self.last_settings_section = self.settings_section;
-            self.settings_fade_start = Some(ctx.input(|i| i.time));
+            self.settings_fade_start = Some(Instant::now());
         }
         let sec_alpha = compute_section_fade(ctx, &mut self.settings_fade_start);
         ui.scope(|ui| {

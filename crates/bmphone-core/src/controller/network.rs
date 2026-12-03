@@ -193,8 +193,10 @@ impl PhoneController {
                         local_sip_addr: local_addr,
                         registrar_addr,
                         pending_outbound: VecDeque::new(),
+                        subscribed_blf_targets: Vec::new(),
                     },
                 );
+                self.sync_blf_subscriptions();
             }
             Err(err) => {
                 let reason = err.to_string();
@@ -216,6 +218,7 @@ impl PhoneController {
 
     pub(super) fn stop_account_engine(&mut self, account_id: &AccountId) {
         self.pending_dns.remove(account_id);
+        self.blf_states.retain(|(acc, _), _| acc != account_id);
         if let Some(running) = self.engines.remove(account_id) {
             let _ = running.engine.send_command(EngineCommand::Unregister);
             let _ = running.engine.shutdown();

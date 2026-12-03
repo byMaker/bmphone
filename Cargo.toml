@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 authors = ["Sergei Z. (byMaker) <git@bymaker.com>"]
@@ -17,9 +17,9 @@ homepage = "https://bymaker.com"
 repository = "https://github.com/byMaker/bmphone"
 
 [workspace.dependencies]
-bmsip-core = { git = "https://github.com/byMaker/bmsip.git", rev = "019072d1500e354d14471332e4c1dc6b08139335" }
-bmsip-media = { git = "https://github.com/byMaker/bmsip.git", rev = "019072d1500e354d14471332e4c1dc6b08139335" }
-bmsip-engine = { git = "https://github.com/byMaker/bmsip.git", rev = "019072d1500e354d14471332e4c1dc6b08139335" }
+bmsip-core = { git = "https://github.com/byMaker/bmsip.git", rev = "749fe69ce5eb156aa28078bef15543e618180da8" }
+bmsip-media = { git = "https://github.com/byMaker/bmsip.git", rev = "749fe69ce5eb156aa28078bef15543e618180da8" }
+bmsip-engine = { git = "https://github.com/byMaker/bmsip.git", rev = "749fe69ce5eb156aa28078bef15543e618180da8" }
 
 bmphone-storage = { path = "crates/bmphone-storage" }
 bmphone-platform = { path = "crates/bmphone-platform" }

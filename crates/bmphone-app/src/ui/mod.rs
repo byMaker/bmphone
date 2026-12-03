@@ -26,7 +26,10 @@ use egui_phosphor::regular as ph;
 use crate::components::{
     bottom_nav_bar, confirm_modal, floating_toast_overlay, ConfirmModalOutcome, ToastKind,
 };
-use crate::theme::{apply_gnome_yaru_theme, GnomeYaruPalette, TOKENS};
+use crate::theme::{
+    apply_gnome_yaru_theme, GnomeYaruPalette, DEFAULT_WINDOW_SIZE, MAX_WINDOW_SIZE,
+    MIN_WINDOW_SIZE, TOKENS,
+};
 use crate::ui::call::compute_post_call_duration_secs;
 pub(super) use crate::ui::window_chrome::{
     compute_section_fade, install_window_resize_grips, now_ms,
@@ -64,6 +67,7 @@ pub(super) enum ActivePopover {
     InCallAec(Rect),
     InCallVoice(Rect),
     AudioHelp(AudioHelpTopic, Rect),
+    ContactBlfHelp(Rect),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -77,22 +81,27 @@ pub(super) struct InCallUiState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ContactGroupTab {
+    Blf,
     Group(String),
     Other,
 }
 
 impl ContactGroupTab {
+    pub(super) const BLF_PREF_KEY: &'static str = "__blf__";
     pub(super) const OTHER_PREF_KEY: &'static str = "__other__";
 
     pub(super) fn to_pref_key(&self) -> String {
         match self {
+            Self::Blf => Self::BLF_PREF_KEY.to_string(),
             Self::Group(g) => g.clone(),
             Self::Other => Self::OTHER_PREF_KEY.to_string(),
         }
     }
 
     pub(super) fn from_pref_key(raw: &str) -> Self {
-        if raw == Self::OTHER_PREF_KEY {
+        if raw == Self::BLF_PREF_KEY {
+            Self::Blf
+        } else if raw == Self::OTHER_PREF_KEY {
             Self::Other
         } else {
             Self::Group(raw.to_string())
@@ -107,6 +116,7 @@ pub(super) struct ContactDraft {
     pub(super) target: String,
     pub(super) group: String,
     pub(super) preferred_account: Option<AccountId>,
+    pub(super) blf_enabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +148,7 @@ pub(super) struct AccountDraft {
     pub(super) dtmf_mode: DtmfMode,
     pub(super) voicemail_mwi: VoicemailMwiPolicy,
     pub(super) voicemail_target: String,
+    pub(super) pickup_prefix: String,
     pub(super) preferred_codecs: Vec<CodecChoice>,
     pub(super) enabled: bool,
     pub(super) do_not_disturb: bool,
@@ -166,6 +177,7 @@ impl Default for AccountDraft {
             dtmf_mode: DtmfMode::Rfc4733,
             voicemail_mwi: VoicemailMwiPolicy::Auto,
             voicemail_target: String::new(),
+            pickup_prefix: bmphone_core::DEFAULT_PICKUP_PREFIX.to_string(),
             preferred_codecs: CodecChoice::default_priority(),
             enabled: true,
             do_not_disturb: false,
@@ -284,13 +296,14 @@ pub struct BmphoneApp {
     call_vis_motion: VisualizerMotionState,
     pub(super) confirm_modal: Option<PendingConfirm>,
     post_call_seen_seq: u64,
-    post_call_shown_at: f64,
+    post_call_shown_at: Option<Instant>,
     transfer_seen_seq: u64,
     aec_dump_seen_seq: u32,
     last_primary_view_key: u8,
-    primary_fade_start: Option<f64>,
+    primary_fade_start: Option<Instant>,
     pub(super) last_settings_section: SettingsSection,
-    pub(super) settings_fade_start: Option<f64>,
+    pub(super) settings_fade_start: Option<Instant>,
+    skip_next_section_fade: bool,
     applied_ui_scale: f32,
     pending_viewport_rescale: Option<Vec2>,
     pub(super) active_toast: Option<ActiveToast>,
@@ -304,6 +317,8 @@ pub struct BmphoneApp {
     last_logical_size: Vec2,
     rounded_window_corners: bool,
     pub(super) about_logo_tex: Option<egui::TextureHandle>,
+    #[cfg(test)]
+    pub(super) last_call_layout_gap_px: Option<f32>,
 }
 
 pub(super) fn resolve_effective_theme(pref: ThemePreference, detected: ThemeMode) -> ThemeMode {
@@ -363,13 +378,14 @@ impl BmphoneApp {
             call_vis_motion: VisualizerMotionState::default(),
             confirm_modal: None,
             post_call_seen_seq: 0,
-            post_call_shown_at: 0.0,
+            post_call_shown_at: None,
             transfer_seen_seq: 0,
             aec_dump_seen_seq: 0,
             last_primary_view_key: 0,
             primary_fade_start: None,
             last_settings_section: SettingsSection::Accounts,
             settings_fade_start: None,
+            skip_next_section_fade: true,
             applied_ui_scale: initial_scale,
             pending_viewport_rescale: None,
             active_toast: None,
@@ -379,9 +395,11 @@ impl BmphoneApp {
             allow_close_now: false,
             reopen_immediately: false,
             pending_raise_while_occluded: false,
-            last_logical_size: Vec2::new(420.0, 640.0),
+            last_logical_size: Vec2::from(DEFAULT_WINDOW_SIZE),
             rounded_window_corners: true,
             about_logo_tex: None,
+            #[cfg(test)]
+            last_call_layout_gap_px: None,
         }
     }
 
@@ -393,6 +411,9 @@ impl BmphoneApp {
         self.about_logo_tex = None;
         self.last_frame_tick_at = Instant::now();
         self.applied_theme = None;
+        self.primary_fade_start = None;
+        self.settings_fade_start = None;
+        self.skip_next_section_fade = true;
         let scale = self
             .controller
             .snapshot()
@@ -496,6 +517,9 @@ impl BmphoneApp {
         if snap.last_call_outcome.is_some() {
             self.dispatch(UiCommand::DismissLastCallOutcome);
         }
+        if snap.unread_missed_calls > 0 {
+            self.dispatch(UiCommand::ClearUnreadMissedCalls);
+        }
         if !snap.active_calls.is_empty() {
             self.dismiss_call_overlay = true;
         }
@@ -560,13 +584,15 @@ impl BmphoneApp {
     fn apply_or_sync_ui_scale(&mut self, ctx: &egui::Context, snap: &AppStateSnapshot) {
         if let Some(logical_sz) = self.pending_viewport_rescale.take() {
             if (ctx.zoom_factor() - self.applied_ui_scale).abs() < 0.02 {
-                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(384.0, 560.0)));
-                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(Vec2::new(
-                    840.0, 1280.0,
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(
+                    MIN_WINDOW_SIZE,
+                )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(Vec2::from(
+                    MAX_WINDOW_SIZE,
                 )));
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                    logical_sz.x.clamp(384.0, 840.0),
-                    logical_sz.y.clamp(560.0, 1280.0),
+                    logical_sz.x.clamp(MIN_WINDOW_SIZE[0], MAX_WINDOW_SIZE[0]),
+                    logical_sz.y.clamp(MIN_WINDOW_SIZE[1], MAX_WINDOW_SIZE[1]),
                 )));
             } else {
                 self.pending_viewport_rescale = Some(logical_sz);
@@ -836,6 +862,10 @@ impl eframe::App for BmphoneApp {
             self.raise_and_focus_window(ctx);
         }
 
+        if self.reopen_immediately {
+            return;
+        }
+
         if self.controller.should_quit() {
             self.allow_close_now = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -855,8 +885,10 @@ impl eframe::App for BmphoneApp {
         self.apply_or_sync_ui_scale(ctx, &snap);
         let cur_sz = ctx.screen_rect().size();
         if cur_sz.x >= 320.0 && cur_sz.y >= 480.0 {
-            self.last_logical_size =
-                Vec2::new(cur_sz.x.clamp(384.0, 840.0), cur_sz.y.clamp(560.0, 1280.0));
+            self.last_logical_size = Vec2::new(
+                cur_sz.x.clamp(MIN_WINDOW_SIZE[0], MAX_WINDOW_SIZE[0]),
+                cur_sz.y.clamp(MIN_WINDOW_SIZE[1], MAX_WINDOW_SIZE[1]),
+            );
         }
         if snap.active_calls.is_empty() {
             self.dismiss_call_overlay = false;
@@ -897,14 +929,16 @@ impl eframe::App for BmphoneApp {
             .cloned()
         {
             if snap.active_calls.is_empty() {
-                let now_t = ctx.input(|i| i.time);
-                if outcome.seq != self.post_call_seen_seq {
+                if outcome.seq != self.post_call_seen_seq || self.post_call_shown_at.is_none() {
                     self.post_call_seen_seq = outcome.seq;
-                    self.post_call_shown_at = now_t;
+                    self.post_call_shown_at = Some(Instant::now());
                 }
-                let elapsed = (now_t - self.post_call_shown_at).max(0.0) as f32;
+                let elapsed = self
+                    .post_call_shown_at
+                    .map_or(0.0, |t| t.elapsed().as_secs_f32());
                 let hold_secs = compute_post_call_duration_secs(outcome.state);
                 if elapsed >= hold_secs {
+                    self.post_call_shown_at = None;
                     self.dispatch(UiCommand::DismissLastCallOutcome);
                 } else {
                     post_call_timing = Some((outcome, hold_secs, elapsed));
@@ -1084,60 +1118,7 @@ impl eframe::App for BmphoneApp {
                 }
             });
 
-        egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(pal.bg_window)
-                    .inner_margin(TOKENS.panel_margin),
-            )
-            .show(ctx, |ui| {
-                let in_call_screen = !snap.active_calls.is_empty() && !self.dismiss_call_overlay;
-                if in_call_screen && snap.preferences.audio.visualizer.enabled {
-                    let bg_rect = ui.clip_rect();
-                    let t = ctx.input(|i| i.time);
-                    paint_background_visualizer(
-                        &ui.painter_at(bg_rect),
-                        bg_rect,
-                        t,
-                        &snap.voice_vis,
-                        &snap.preferences.audio.visualizer,
-                        &mut self.call_vis_motion,
-                        &pal,
-                    );
-                }
-
-                let view_key: u8 = if in_call_screen {
-                    4
-                } else if showing_post_call {
-                    5
-                } else {
-                    match self.tab {
-                        PrimaryTab::Contacts => 0,
-                        PrimaryTab::Dialpad => 1,
-                        PrimaryTab::Recents => 2,
-                        PrimaryTab::Settings => 3,
-                    }
-                };
-                if view_key != self.last_primary_view_key {
-                    self.last_primary_view_key = view_key;
-                    self.primary_fade_start = Some(ctx.input(|i| i.time));
-                }
-                let view_alpha = compute_section_fade(ctx, &mut self.primary_fade_start);
-                ui.set_opacity(view_alpha);
-
-                if in_call_screen {
-                    self.render_call_view(ui, ctx, &snap);
-                } else if let Some((outcome, hold_secs, elapsed)) = post_call_timing {
-                    self.render_post_call_activity(ui, &outcome, hold_secs, elapsed);
-                } else {
-                    match self.tab {
-                        PrimaryTab::Contacts => self.render_contacts_tab(ui, &snap),
-                        PrimaryTab::Dialpad => self.render_dialpad_tab(ui, &snap),
-                        PrimaryTab::Recents => self.render_recents_tab(ui, &snap),
-                        PrimaryTab::Settings => self.render_settings_tab(ui, ctx, &snap),
-                    }
-                }
-            });
+        self.render_central_panel(ctx, &snap, post_call_timing);
 
         // Floating web-app style mini toast overlay at the top of the window
         if let Some(toast) = self.active_toast.clone() {
@@ -1184,6 +1165,79 @@ impl eframe::App for BmphoneApp {
     }
 }
 
+impl BmphoneApp {
+    fn render_central_panel(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &AppStateSnapshot,
+        post_call_timing: Option<(LastCallOutcome, f32, f32)>,
+    ) {
+        let pal = self.palette;
+        let showing_post_call = post_call_timing.is_some();
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(pal.bg_window)
+                    .inner_margin(TOKENS.panel_margin),
+            )
+            .show(ctx, |ui| {
+                let in_call_screen = !snap.active_calls.is_empty() && !self.dismiss_call_overlay;
+                let view_key: u8 = if in_call_screen {
+                    4
+                } else if showing_post_call {
+                    5
+                } else {
+                    match self.tab {
+                        PrimaryTab::Contacts => 0,
+                        PrimaryTab::Dialpad => 1,
+                        PrimaryTab::Recents => 2,
+                        PrimaryTab::Settings => 3,
+                    }
+                };
+                if view_key != self.last_primary_view_key {
+                    self.last_primary_view_key = view_key;
+                    if !self.skip_next_section_fade {
+                        self.primary_fade_start = Some(Instant::now());
+                    }
+                }
+                self.skip_next_section_fade = false;
+                let view_alpha = compute_section_fade(ctx, &mut self.primary_fade_start);
+
+                // Keep CentralPanel's own Ui at opacity 1.0 so Frame::end paints an opaque
+                // `pal.bg_window` backdrop on transparent CSD Wayland viewports while fading content.
+                ui.scope(|ui| {
+                    ui.set_opacity(view_alpha);
+                    if in_call_screen && snap.preferences.audio.visualizer.enabled {
+                        let bg_rect = ui.clip_rect();
+                        let t = ctx.input(|i| i.time);
+                        paint_background_visualizer(
+                            &ui.painter_at(bg_rect),
+                            bg_rect,
+                            t,
+                            &snap.voice_vis,
+                            &snap.preferences.audio.visualizer,
+                            &mut self.call_vis_motion,
+                            &pal,
+                        );
+                    }
+
+                    if in_call_screen {
+                        self.render_call_view(ui, ctx, snap);
+                    } else if let Some((outcome, hold_secs, elapsed)) = post_call_timing {
+                        self.render_post_call_activity(ui, &outcome, hold_secs, elapsed);
+                    } else {
+                        match self.tab {
+                            PrimaryTab::Contacts => self.render_contacts_tab(ui, ctx, snap),
+                            PrimaryTab::Dialpad => self.render_dialpad_tab(ui, snap),
+                            PrimaryTab::Recents => self.render_recents_tab(ui, snap),
+                            PrimaryTab::Settings => self.render_settings_tab(ui, ctx, snap),
+                        }
+                    }
+                });
+            });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1222,6 +1276,11 @@ mod tests {
 
     #[test]
     fn contact_group_tab_pref_key_roundtrip() {
+        assert_eq!(ContactGroupTab::Blf.to_pref_key(), "__blf__");
+        assert_eq!(
+            ContactGroupTab::from_pref_key("__blf__"),
+            ContactGroupTab::Blf
+        );
         assert_eq!(ContactGroupTab::Other.to_pref_key(), "__other__");
         assert_eq!(
             ContactGroupTab::from_pref_key("__other__"),
@@ -1251,5 +1310,374 @@ mod tests {
             resolve_effective_theme(ThemePreference::Dark, ThemeMode::Light),
             ThemeMode::Dark
         );
+    }
+
+    #[test]
+    fn min_window_height_fits_transfer_keypad_and_two_line_dtmf_without_overlap() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use bmphone_core::{
+            AccountId, ActiveCallLine, AppLogBuffer, CallDirectionRecord, CallLinePhase,
+            ControllerDeps, InMemoryCredentialStore, NoopFileDialogBackend,
+            NoopNotificationBackend, NoopTrayBackend, SingleFocusAudioHub, StaticThemeDetector,
+            StorageManager,
+        };
+        use egui::Pos2;
+
+        static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
+        let dir_id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let root_dir = std::env::temp_dir().join(format!(
+            "bmphone-ui-min-height-{}-{dir_id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        let controller = PhoneController::boot(ControllerDeps {
+            storage: StorageManager::new(root_dir.join("config"), root_dir.join("data")),
+            credentials: Arc::new(InMemoryCredentialStore::default()),
+            logs: Arc::new(AppLogBuffer::new(32)),
+            audio_hub: Arc::new(SingleFocusAudioHub::new()),
+            audio_runtime: None,
+            tray: Arc::new(NoopTrayBackend),
+            notifications: Arc::new(NoopNotificationBackend),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        })
+        .expect("boot headless controller");
+
+        let mut app = BmphoneApp::new(
+            controller,
+            Arc::new(StaticThemeDetector {
+                mode: ThemeMode::Light,
+            }),
+            Arc::new(NoopFileDialogBackend),
+            SingleInstanceHandle::noop(),
+        );
+        let base_snap = app.controller.snapshot();
+
+        let make_line =
+            |call_id: &str, peer_name: &str, phase: CallLinePhase, focus: bool| ActiveCallLine {
+                account_id: AccountId("acc-1".to_string()),
+                account_label: "Asterisk".to_string(),
+                call_id: call_id.to_string(),
+                direction: CallDirectionRecord::Outbound,
+                peer_display: Some(peer_name.to_string()),
+                peer_target: "601@172.21.0.4".to_string(),
+                phase,
+                started_at_epoch_ms: 1_000,
+                connected_at_epoch_ms: Some(2_000),
+                negotiated_codec: Some("OPUS".to_string()),
+                signaling_transport: SipTransportKind::Tls,
+                configured_srtp: SrtpPolicy::SdesRequired,
+                srtp_active: true,
+                has_audio_focus: focus,
+                is_voicemail_call: false,
+                dtmf_history: "123#".to_string(),
+                last_transfer_status: None,
+            };
+
+        let measure_gap = |app: &mut BmphoneApp, size: Vec2, snap: &AppStateSnapshot| -> f32 {
+            let ctx = egui::Context::default();
+            app.palette = apply_gnome_yaru_theme(&ctx, ThemeMode::Light);
+            app.applied_theme = Some(ThemeMode::Light);
+            let shell_radius = app.shell_window_radius();
+            let mut measured = f32::NEG_INFINITY;
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    let pal = app.palette;
+                    egui::TopBottomPanel::top("test-header-bar")
+                        .show_separator_line(true)
+                        .frame(
+                            Frame::new()
+                                .fill(pal.bg_card)
+                                .inner_margin(Margin::symmetric(14, 12)),
+                        )
+                        .show(ctx, |ui| {
+                            app.render_header_bar(ui, ctx, snap);
+                        });
+                    egui::TopBottomPanel::bottom("test-bottom-nav")
+                        .show_separator_line(false)
+                        .frame(Frame::new().fill(pal.bg_card).inner_margin(Margin::ZERO))
+                        .show(ctx, |ui| {
+                            let _ = bottom_nav_bar(
+                                ui,
+                                &pal,
+                                &[
+                                    (PrimaryTab::Contacts, "Call"),
+                                    (PrimaryTab::Recents, "History"),
+                                    (PrimaryTab::Settings, "Settings"),
+                                ],
+                                PrimaryTab::Contacts,
+                                shell_radius,
+                            );
+                        });
+                    egui::CentralPanel::default()
+                        .frame(
+                            Frame::new()
+                                .fill(pal.bg_window)
+                                .inner_margin(TOKENS.panel_margin),
+                        )
+                        .show(ctx, |ui| {
+                            app.render_call_view(ui, ctx, snap);
+                        });
+                });
+                measured = app.last_call_layout_gap_px.expect("call layout measured");
+            }
+            measured
+        };
+
+        // 1. 1-line active call + Transfer + Transfer Keypad open
+        let mut xfer_snap = base_snap.clone();
+        xfer_snap.active_calls = vec![make_line("c1", "Echo Test", CallLinePhase::Active, true)];
+        app.incall.show_transfer = true;
+        app.incall.show_transfer_keypad = true;
+        app.incall.show_dtmf = false;
+
+        let legacy_gap = measure_gap(&mut app, Vec2::new(384.0, 560.0), &xfer_snap);
+        assert!(
+            legacy_gap < 0.0,
+            "expected overlap at legacy 384x560 height, got gap {legacy_gap} px"
+        );
+
+        let min_xfer_gap = measure_gap(&mut app, Vec2::from(MIN_WINDOW_SIZE), &xfer_snap);
+        assert!(
+            min_xfer_gap >= 20.0,
+            "expected >= 20 px clearance for 1-line Xfer+Keypad at {:?}, got {min_xfer_gap} px",
+            MIN_WINDOW_SIZE
+        );
+
+        // 2. 2 concurrent lines + DTMF keypad + digit echo
+        let mut two_line_snap = base_snap;
+        two_line_snap.active_calls = vec![
+            make_line(
+                "c1",
+                "Line One",
+                CallLinePhase::OnHold {
+                    local_hold: true,
+                    remote_hold: false,
+                },
+                false,
+            ),
+            make_line("c2", "Echo Test", CallLinePhase::Active, true),
+        ];
+        app.incall.show_transfer = false;
+        app.incall.show_transfer_keypad = false;
+        app.incall.show_dtmf = true;
+
+        let min_dtmf_gap = measure_gap(&mut app, Vec2::from(MIN_WINDOW_SIZE), &two_line_snap);
+        assert!(
+            min_dtmf_gap >= 12.0,
+            "expected >= 12 px clearance for 2-line DTMF+digits at {:?}, got {min_dtmf_gap} px",
+            MIN_WINDOW_SIZE
+        );
+        println!(
+            "MEASURED_GAP legacy_560={legacy_gap:.1}px min600_xfer={min_xfer_gap:.1}px min600_2line_dtmf={min_dtmf_gap:.1}px"
+        );
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn tray_missed_calls_window_reopen_never_freezes_fade_opacity() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use bmphone_core::{
+            AppLogBuffer, ControllerDeps, InMemoryCredentialStore, NoopFileDialogBackend,
+            NoopNotificationBackend, NoopTrayBackend, SingleFocusAudioHub, StaticThemeDetector,
+            StorageManager,
+        };
+
+        static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(100);
+        let dir_id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let root_dir = std::env::temp_dir().join(format!(
+            "bmphone-ui-fade-reopen-{}-{dir_id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        let controller = PhoneController::boot(ControllerDeps {
+            storage: StorageManager::new(root_dir.join("config"), root_dir.join("data")),
+            credentials: Arc::new(InMemoryCredentialStore::default()),
+            logs: Arc::new(AppLogBuffer::new(32)),
+            audio_hub: Arc::new(SingleFocusAudioHub::new()),
+            audio_runtime: None,
+            tray: Arc::new(NoopTrayBackend),
+            notifications: Arc::new(NoopNotificationBackend),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        })
+        .expect("boot headless controller");
+
+        let mut app = BmphoneApp::new(
+            controller,
+            Arc::new(StaticThemeDetector {
+                mode: ThemeMode::Light,
+            }),
+            Arc::new(NoopFileDialogBackend),
+            SingleInstanceHandle::noop(),
+        );
+
+        // Simulate a fade started in an older viewport, evaluated on a fresh Context (`i.time == 0.0`).
+        let fresh_ctx = egui::Context::default();
+        let mut fade_start = Some(Instant::now() - Duration::from_millis(200));
+        assert_eq!(compute_section_fade(&fresh_ctx, &mut fade_start), 1.0);
+        assert!(fade_start.is_none());
+
+        // Simulate stale fade timestamps left over before Wayland window destroy + recreate.
+        app.primary_fade_start = Some(Instant::now());
+        app.settings_fade_start = Some(Instant::now());
+        app.apply_open_missed_history_navigation();
+        assert_eq!(app.tab, PrimaryTab::Recents);
+        assert_eq!(app.recents_filter, RecentsFilter::Missed);
+
+        app.prepare_for_window(&fresh_ctx, true);
+        assert!(app.primary_fade_start.is_none());
+        assert!(app.settings_fade_start.is_none());
+        assert!(app.skip_next_section_fade);
+        assert_eq!(
+            compute_section_fade(&fresh_ctx, &mut app.primary_fade_start),
+            1.0
+        );
+
+        // Verify CentralPanel's background remains 100% opaque even while an incoming-call section
+        // fade is at low alpha (~0.18), preventing Wayland transparent viewport bleed-through.
+        use bmphone_core::{AccountId, ActiveCallLine, CallDirectionRecord, CallLinePhase};
+        app.palette = apply_gnome_yaru_theme(&fresh_ctx, ThemeMode::Light);
+        app.applied_theme = Some(ThemeMode::Light);
+        app.last_primary_view_key = 0;
+        app.skip_next_section_fade = false;
+        let mut incoming_snap = app.controller.snapshot();
+        incoming_snap.active_calls = vec![ActiveCallLine {
+            account_id: AccountId("acc-1".to_string()),
+            account_label: "Nova".to_string(),
+            call_id: "inc-1".to_string(),
+            direction: CallDirectionRecord::Inbound,
+            peer_display: Some("Egor".to_string()),
+            peer_target: "4444@193.106.171.221".to_string(),
+            phase: CallLinePhase::Incoming,
+            started_at_epoch_ms: 1_000,
+            connected_at_epoch_ms: None,
+            negotiated_codec: None,
+            signaling_transport: SipTransportKind::Udp,
+            configured_srtp: SrtpPolicy::Disabled,
+            srtp_active: false,
+            has_audio_focus: false,
+            is_voicemail_call: false,
+            dtmf_history: String::new(),
+            last_transfer_status: None,
+        }];
+        let out = fresh_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::from(MIN_WINDOW_SIZE),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                app.render_central_panel(ctx, &incoming_snap, None);
+            },
+        );
+        assert!(
+            app.primary_fade_start.is_some(),
+            "expected incoming call view switch to start section fade"
+        );
+        let expected_bg = app.palette.bg_window;
+        let has_opaque_central_bg = out.shapes.iter().any(|cs| {
+            fn contains_bg(shape: &egui::epaint::Shape, bg: egui::Color32) -> bool {
+                match shape {
+                    egui::epaint::Shape::Rect(r) => r.fill == bg && r.fill.a() == 255,
+                    egui::epaint::Shape::Vec(v) => v.iter().any(|s| contains_bg(s, bg)),
+                    _ => false,
+                }
+            }
+            contains_bg(&cs.shape, expected_bg)
+        });
+        assert!(
+            has_opaque_central_bg,
+            "CentralPanel background shape must stay alpha=255 during section cross-fade"
+        );
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn help_popovers_wrap_cleanly_within_compact_width_at_min_window() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use bmphone_core::{
+            AppLogBuffer, ControllerDeps, InMemoryCredentialStore, NoopFileDialogBackend,
+            NoopNotificationBackend, NoopTrayBackend, SingleFocusAudioHub, StaticThemeDetector,
+            StorageManager,
+        };
+
+        static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(300);
+        let dir_id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let root_dir = std::env::temp_dir().join(format!(
+            "bmphone-ui-help-popover-{}-{dir_id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        let controller = PhoneController::boot(ControllerDeps {
+            storage: StorageManager::new(root_dir.join("config"), root_dir.join("data")),
+            credentials: Arc::new(InMemoryCredentialStore::default()),
+            logs: Arc::new(AppLogBuffer::new(32)),
+            audio_hub: Arc::new(SingleFocusAudioHub::new()),
+            audio_runtime: None,
+            tray: Arc::new(NoopTrayBackend),
+            notifications: Arc::new(NoopNotificationBackend),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        })
+        .expect("boot headless controller");
+
+        let mut app = BmphoneApp::new(
+            controller,
+            Arc::new(StaticThemeDetector {
+                mode: ThemeMode::Dark,
+            }),
+            Arc::new(NoopFileDialogBackend),
+            SingleInstanceHandle::noop(),
+        );
+        let ctx = egui::Context::default();
+        app.palette = apply_gnome_yaru_theme(&ctx, ThemeMode::Dark);
+        let anchor = Rect::from_min_size(egui::pos2(92.0, 440.0), Vec2::splat(18.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::from(MIN_WINDOW_SIZE));
+
+        for pass in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.render_blf_help_popover(ctx, anchor);
+                    app.render_audio_help_popover(ctx, AudioHelpTopic::MicAutoGain, anchor);
+                },
+            );
+            if pass == 1 {
+                for id in [
+                    Id::new("contact-blf-help-popover"),
+                    Id::new(("audio-help-popover", AudioHelpTopic::MicAutoGain as u8)),
+                ] {
+                    let rect = ctx
+                        .memory(|m| m.area_rect(id))
+                        .expect("expected rendered help popover area rect");
+                    assert!(
+                        rect.width() <= 270.0,
+                        "expected help popover width <= 270px, got {}",
+                        rect.width()
+                    );
+                    assert!(
+                        screen.contains_rect(rect),
+                        "expected help popover {rect:?} inside min window {screen:?}"
+                    );
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

@@ -11,6 +11,9 @@
         <load module="mod_dptools"/>
         <load module="mod_dialplan_xml"/>
         <load module="mod_sofia"/>
+        <load module="mod_db"/>
+        <load module="mod_hash"/>
+        <load module="mod_loopback"/>
         <load module="mod_event_socket"/>
         <load module="mod_sndfile"/>
         <load module="mod_tone_stream"/>
@@ -84,10 +87,19 @@
             <param name="rfc2833-pt" value="101"/>
             <param name="auth-calls" value="false"/>
             <param name="accept-blind-reg" value="false"/>
-            <param name="apply-nat-acl" value="false"/>
+            <param name="apply-nat-acl" value="rfc1918.auto"/>
+            <param name="aggressive-nat-detection" value="true"/>
+            <param name="NDLB-force-rport" value="true"/>
+            <param name="NDLB-received-in-nat-reg-contact" value="true"/>
+            <param name="reuse-connections" value="true"/>
             <param name="force-register-domain" value="$${domain}"/>
             <param name="force-register-db-domain" value="$${domain}"/>
             <param name="force-subscription-domain" value="$${domain}"/>
+            <param name="dbname" value="/dev/shm/sofia_reg_internal"/>
+            <param name="manage-presence" value="true"/>
+            <param name="multiple-registrations" value="false"/>
+            <param name="send-presence-on-register" value="true"/>
+            <param name="pres-hosts" value="$${domain},$${local_ip_v4}"/>
             <param name="nonce-ttl" value="60"/>
             <param name="NDLB-allow-crypto-in-avp" value="true"/>
             <param name="tls" value="true"/>
@@ -118,6 +130,7 @@
               <variables>
                 <variable name="user_context" value="default"/>
                 <variable name="effective_caller_id_number" value="1001"/>
+                <variable name="presence_id" value="1001@$${domain}"/>
               </variables>
             </user>
             <user id="1002">
@@ -127,6 +140,7 @@
               <variables>
                 <variable name="user_context" value="default"/>
                 <variable name="effective_caller_id_number" value="1002"/>
+                <variable name="presence_id" value="1002@$${domain}"/>
               </variables>
             </user>
             <user id="1003">
@@ -136,6 +150,7 @@
               <variables>
                 <variable name="user_context" value="default"/>
                 <variable name="effective_caller_id_number" value="1003"/>
+                <variable name="presence_id" value="1003@$${domain}"/>
               </variables>
             </user>
             <user id="1004">
@@ -145,6 +160,17 @@
               <variables>
                 <variable name="user_context" value="default"/>
                 <variable name="effective_caller_id_number" value="1004"/>
+                <variable name="presence_id" value="1004@$${domain}"/>
+              </variables>
+            </user>
+            <user id="710">
+              <params>
+                <param name="password" value="secret710"/>
+              </params>
+              <variables>
+                <variable name="user_context" value="default"/>
+                <variable name="effective_caller_id_number" value="710"/>
+                <variable name="presence_id" value="710@$${domain}"/>
               </variables>
             </user>
           </users>
@@ -235,12 +261,46 @@
           <action application="playback" data="tone_stream://%(800,150,261);%(800,150,330);%(800,150,392);%(800,150,523);%(800,150,659);%(800,150,784);%(800,150,1000);%(800,150,1500);%(800,150,2200);%(800,150,3200);loops=4"/>
         </condition>
       </extension>
+      <!-- **1001..**1004 & **710: Directed Call Pickup -->
+      <extension name="directed_pickup">
+        <condition field="destination_number" expression="^\*\*(100[1-4]|710)$">
+          <action application="set" data="rtp_secure_media=optional"/>
+          <action application="set" data="hangup_after_bridge=true"/>
+          <action application="intercept" data="${hash(select/${domain_name}-pickup/$1)}"/>
+          <action application="hangup"/>
+        </condition>
+      </extension>
+      <!-- *710: Solo BLF Simulator trigger (rings 710 for 15s; click Pickup / dial **710 to intercept) -->
+      <extension name="blf_sim_trigger_710">
+        <condition field="destination_number" expression="^\*710$">
+          <action application="set" data="rtp_secure_media=optional"/>
+          <action application="answer"/>
+          <action application="playback" data="tone_stream://%(180,40,880)"/>
+          <action application="set" data="sim_res=${bgapi(originate {origination_caller_id_number=1099,origination_caller_id_name='Demo Caller'}loopback/710_ring_leg/default &amp;playback(tone_stream://%(500,50,523,659);%(500,50,659,784);loops=-1))}"/>
+          <action application="hangup"/>
+        </condition>
+      </extension>
+      <!-- Internal ringing leg for 710 Solo BLF Simulator -->
+      <extension name="blf_sim_ring_710">
+        <condition field="destination_number" expression="^710_ring_leg$">
+          <action application="set" data="rtp_secure_media=optional"/>
+          <action application="set" data="presence_id=710@$${domain}"/>
+          <action application="hash" data="insert/${domain_name}-pickup/710/${uuid}"/>
+          <action application="ring_ready"/>
+          <action application="presence" data="in|710@$${domain}|early|Demo Caller"/>
+          <action application="sleep" data="15000"/>
+          <action application="presence" data="in|710@$${domain}|terminated|"/>
+          <action application="hangup"/>
+        </condition>
+      </extension>
       <extension name="local_users">
         <condition field="destination_number" expression="^(100[1-4])$">
           <action application="set" data="rtp_secure_media=optional"/>
           <action application="set" data="hangup_after_bridge=true"/>
+          <action application="hash" data="insert/${domain_name}-pickup/$1/${uuid}"/>
           <action application="export" data="nolocal:absolute_codec_string=OPUS,G722,PCMU,PCMA"/>
           <action application="bridge" data="user/$1@$${domain}"/>
+          <action application="hangup"/>
         </condition>
       </extension>
     </context>

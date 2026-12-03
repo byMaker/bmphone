@@ -2,7 +2,7 @@
 //! INVARIANTS: `#![forbid(unsafe_code)]`; resize grips sit on `Order::Tooltip` after panel rendering so bottom/corner borders capture pointer resize cleanly on Wayland and X11.
 //! SAFETY_AND_RT: Pure immediate-mode geometry and viewport commands; zero blocking operations.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{Context, CursorIcon, Id, Order, Pos2, Rect, ResizeDirection, Sense, Vec2};
 
@@ -13,12 +13,12 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn compute_section_fade(ctx: &Context, fade_start: &mut Option<f64>) -> f32 {
+pub(crate) fn compute_section_fade(ctx: &Context, fade_start: &mut Option<Instant>) -> f32 {
     let Some(start) = *fade_start else {
         return 1.0;
     };
     let duration = 0.17_f64;
-    let t = ((ctx.input(|i| i.time) - start) / duration).clamp(0.0, 1.0);
+    let t = (start.elapsed().as_secs_f64() / duration).clamp(0.0, 1.0);
     if t >= 1.0 {
         *fade_start = None;
         return 1.0;

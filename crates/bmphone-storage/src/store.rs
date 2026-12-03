@@ -630,6 +630,7 @@ mod tests {
                     group: grp.map(str::to_owned),
                     preferred_account: None,
                     notes: None,
+                    blf_enabled: false,
                     created_at_epoch_ms: 1_795_000_000_000 + idx as u64,
                 })
                 .unwrap();

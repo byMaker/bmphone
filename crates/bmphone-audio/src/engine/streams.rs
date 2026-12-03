@@ -13,7 +13,7 @@ use cpal::{
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::resample::LinearResampler;
-use crate::tones::{ToneCommand, TonePlayer};
+use crate::tones::{ActiveToneKind, ToneCommand, TonePlayer};
 use crate::{AEC3_SUBBLOCK_SAMPLES_10MS, CANONICAL_SAMPLE_RATE_HZ};
 
 use super::devices::{find_input_device, find_output_device};
@@ -42,6 +42,7 @@ pub(super) struct ActiveOutputStream {
     pub(super) custom_pcm_tx: Producer<Option<Arc<[i16]>>>,
     pub(super) retired_pcm_rx: Consumer<Arc<[i16]>>,
     pub(super) tone_playing: Arc<AtomicBool>,
+    pub(super) preview_playing: Arc<AtomicBool>,
     pub(super) alert_gain_q1000: Arc<AtomicU16>,
 }
 
@@ -59,6 +60,7 @@ pub(super) struct OutputMixerState {
     retired_pcm_tx: Producer<Arc<[i16]>>,
     tone_player: TonePlayer,
     pub(super) tone_playing: Arc<AtomicBool>,
+    pub(super) preview_playing: Arc<AtomicBool>,
     pub(super) alert_gain_q1000: Arc<AtomicU16>,
     resampler: LinearResampler,
     stage_48k: [i16; 1_024],
@@ -78,6 +80,7 @@ impl OutputMixerState {
         custom_pcm_rx: Consumer<Option<Arc<[i16]>>>,
         retired_pcm_tx: Producer<Arc<[i16]>>,
         tone_playing: Arc<AtomicBool>,
+        preview_playing: Arc<AtomicBool>,
         alert_gain_q1000: Arc<AtomicU16>,
         warmup_samples: u32,
         initial_custom_pcm: Option<Arc<[i16]>>,
@@ -99,6 +102,7 @@ impl OutputMixerState {
                 initial_custom_pcm,
             ),
             tone_playing,
+            preview_playing,
             alert_gain_q1000,
             resampler: LinearResampler::new(CANONICAL_SAMPLE_RATE_HZ, out_rate_hz),
             stage_48k: [0i16; 1_024],
@@ -187,6 +191,10 @@ impl OutputMixerState {
             }
             self.tone_playing
                 .store(self.tone_player.is_active(), Ordering::Relaxed);
+            self.preview_playing.store(
+                self.tone_player.active_kind() == ActiveToneKind::RingtonePreview,
+                Ordering::Relaxed,
+            );
             return;
         }
 
@@ -223,6 +231,10 @@ impl OutputMixerState {
         }
         self.tone_playing
             .store(self.tone_player.is_active(), Ordering::Relaxed);
+        self.preview_playing.store(
+            self.tone_player.active_kind() == ActiveToneKind::RingtonePreview,
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -484,6 +496,7 @@ pub(super) fn open_output_stream(
         let (custom_pcm_tx, custom_pcm_rx) = RingBuffer::new(8);
         let (retired_pcm_tx, retired_pcm_rx) = RingBuffer::new(8);
         let tone_playing = Arc::new(AtomicBool::new(false));
+        let preview_playing = Arc::new(AtomicBool::new(false));
         let alert_gain_q1000 = Arc::new(AtomicU16::new(initial_alert_gain_q1000));
 
         let broken = Arc::new(AtomicBool::new(false));
@@ -502,6 +515,7 @@ pub(super) fn open_output_stream(
             custom_pcm_rx,
             retired_pcm_tx,
             Arc::clone(&tone_playing),
+            Arc::clone(&preview_playing),
             Arc::clone(&alert_gain_q1000),
             OUTPUT_STREAM_WARMUP_SAMPLES,
             initial_custom_pcm.clone(),
@@ -549,6 +563,7 @@ pub(super) fn open_output_stream(
                     custom_pcm_tx,
                     retired_pcm_rx,
                     tone_playing,
+                    preview_playing,
                     alert_gain_q1000,
                 });
             }
@@ -825,6 +840,7 @@ mod tests {
             let (_custom_tx, custom_rx) = RingBuffer::new(8);
             let (retired_tx, _retired_rx) = RingBuffer::new(8);
             let tone_playing = Arc::new(AtomicBool::new(false));
+            let preview_playing = Arc::new(AtomicBool::new(false));
             let alert_gain_q1000 = Arc::new(AtomicU16::new(1_000));
 
             let mut mixer = OutputMixerState::new(
@@ -837,6 +853,7 @@ mod tests {
                 custom_rx,
                 retired_tx,
                 Arc::clone(&tone_playing),
+                Arc::clone(&preview_playing),
                 Arc::clone(&alert_gain_q1000),
                 OUTPUT_STREAM_WARMUP_SAMPLES,
                 None,
@@ -858,6 +875,8 @@ mod tests {
                 }
                 mono_stream.extend(stereo_buf.iter().step_by(2).copied());
             }
+            assert!(tone_playing.load(Ordering::Relaxed));
+            assert!(preview_playing.load(Ordering::Relaxed));
 
             // Check continuity and bounds across full stream (including stereo f32 callback output).
             let mut prev = 0.0_f32;
@@ -916,6 +935,13 @@ mod tests {
                     tone_cmd_tx.push(ToneCommand::StartDtmf('5')).unwrap();
                 }
                 fill_output_slice_f32(&mut stereo_buf, 2, &mut mixer);
+                if cb == 0 || cb == 6 {
+                    assert!(tone_playing.load(Ordering::Relaxed));
+                    assert!(
+                        !preview_playing.load(Ordering::Relaxed),
+                        "speaker test / DTMF must clear preview_playing while keeping tone_playing active"
+                    );
+                }
                 mixed_mono.extend(stereo_buf.iter().step_by(2).copied());
             }
             let mut prev_m = 0.0_f32;
@@ -942,6 +968,7 @@ mod tests {
             let (_custom_tx, custom_rx) = RingBuffer::new(8);
             let (retired_tx, _retired_rx) = RingBuffer::new(8);
             let tone_playing = Arc::new(AtomicBool::new(false));
+            let preview_playing = Arc::new(AtomicBool::new(false));
             let alert_gain_q1000 = Arc::new(AtomicU16::new(1_000));
 
             let mut mixer = OutputMixerState::new(
@@ -954,6 +981,7 @@ mod tests {
                 custom_rx,
                 retired_tx,
                 tone_playing,
+                preview_playing,
                 alert_gain_q1000,
                 OUTPUT_STREAM_WARMUP_SAMPLES,
                 None,

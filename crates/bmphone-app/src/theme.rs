@@ -79,6 +79,16 @@ pub struct UiTokens {
     pub font_micro: f32,
 }
 
+/// Minimum, default, and maximum logical window dimensions (`100%` UI scale).
+///
+/// `MIN_WINDOW_SIZE[1]` (`600.0 px`) is measured from the tallest in-call drawer states:
+/// - Outer chrome (`HeaderBar 59 + CentralPanel margins 24 + BottomNav 51 = 134 px`)
+/// - 1-line `CallHeader` (`100 px`) + `Xfer` drawer with `3x4` keypad (`334 px`) = `568 px` (`+32 px` breathing gap at `600 px`, or `0 px` overlap even with a `32 px` SRTP warning banner)
+/// - 2-line switcher (`79 px`) + `CallHeader` (`100 px`) + `DTMF` keypad with digit echo (`266 px`) = `579 px` (`+21 px` gap at `600 px`)
+pub const MIN_WINDOW_SIZE: [f32; 2] = [384.0, 600.0];
+pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [420.0, 640.0];
+pub const MAX_WINDOW_SIZE: [f32; 2] = [840.0, 1280.0];
+
 /// Global design token instance shared across all UI components and views.
 pub const TOKENS: UiTokens = UiTokens {
     radius_xs: 4,

@@ -1,7 +1,7 @@
 FROM alpine:3.20
 
 RUN apk add --no-cache freeswitch openssl \
-    && mkdir -p /etc/freeswitch /etc/freeswitch/tls /var/log/freeswitch /var/run/freeswitch \
+    && mkdir -p /etc/freeswitch /etc/freeswitch/tls /var/log/freeswitch /var/run/freeswitch /var/lib/freeswitch/db \
     && openssl req -x509 -newkey rsa:2048 -nodes \
        -keyout /tmp/fs.key \
        -out /tmp/fs.crt \
@@ -18,4 +18,4 @@ COPY freeswitch.xml /etc/freeswitch/freeswitch.xml
 
 EXPOSE 5060/udp 5060/tcp 5061/tcp 16384-16404/udp
 
-CMD ["freeswitch", "-nf", "-nonat", "-nosql"]
+CMD ["freeswitch", "-nf", "-nonat"]

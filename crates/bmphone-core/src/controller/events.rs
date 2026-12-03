@@ -13,12 +13,14 @@ use bmsip_core::dialog::RegistrationState;
 use bmsip_engine::{EngineCommand, EngineEvent};
 
 use crate::state::{AccountRegistrationStatus, CallLinePhase, LastCallOutcome, TerminalCallState};
-use crate::uri_util::{extract_peer_identity, resolve_dial_target_uri};
+use crate::uri_util::{
+    canonical_blf_key, extract_peer_identity, extract_target_user_part, resolve_dial_target_uri,
+};
 
 use super::classify::{
     classify_terminal_call_state, classify_transfer_progress, describe_call_end_reason,
 };
-use super::{AccountMwiState, PendingOutboundMeta, PhoneController, TrackedCall};
+use super::{AccountMwiState, PendingOutboundMeta, PhoneController, StoredBlfState, TrackedCall};
 
 impl PhoneController {
     /// Places every non-held active/early-media call except `keep` onto SIP `Hold`.
@@ -116,6 +118,7 @@ impl PhoneController {
                 if let Some(running) = self.engines.get_mut(account_id) {
                     running.status = mapped;
                 }
+                self.sync_blf_subscriptions();
             }
             EngineEvent::OutboundCallStarted { call_id } => {
                 let meta = self
@@ -311,6 +314,11 @@ impl PhoneController {
                 if claim_focus {
                     self.grant_audio_focus(account_id, &call_id);
                 }
+                if self.preferences.audio.connect_tone_enabled {
+                    if let Some(rt) = &self.audio_runtime {
+                        rt.play_call_connect_tone();
+                    }
+                }
                 self.logs.push(
                     LogLevel::Info,
                     "RTP",
@@ -376,6 +384,13 @@ impl PhoneController {
                     }
                     let now_ms = now_epoch_ms();
                     let was_connected = finished.connected_at_epoch_ms.is_some();
+                    if self.preferences.audio.end_tone_enabled
+                        && (was_connected || finished.direction == CallDirectionRecord::Outbound)
+                    {
+                        if let Some(rt) = &self.audio_runtime {
+                            rt.play_call_end_tone();
+                        }
+                    }
                     let duration_secs = finished
                         .connected_at_epoch_ms
                         .map(|conn| (now_ms.saturating_sub(conn) / 1_000) as u32)
@@ -650,7 +665,9 @@ impl PhoneController {
                         "'{account_label}' MWI: waiting={messages_waiting}, new={new_messages}, saved={old_messages}, urgent={urgent_new}"
                     ),
                 );
-                if next_unread > prev_unread
+                if next_unread == 0 {
+                    self.notifications.dismiss_voicemail(account_id.as_str());
+                } else if next_unread > prev_unread
                     && !self.preferences.do_not_disturb
                     && !profile.do_not_disturb
                 {
@@ -661,6 +678,66 @@ impl PhoneController {
                         urgent_new,
                     );
                 }
+            }
+            EngineEvent::BlfUpdated {
+                target_uri,
+                status,
+                remote_uri,
+                remote_display,
+                pickup_replaces,
+            } => {
+                let Some(profile) = self.accounts.iter().find(|a| &a.id == account_id) else {
+                    return;
+                };
+                if !profile.enabled {
+                    return;
+                }
+                let Some(raw_key) = canonical_blf_key(&target_uri, profile) else {
+                    return;
+                };
+                // Many PBXs (e.g. FreeSWITCH with `force-subscription-domain`) emit `<dialog-info entity="sip:710@pbx-domain">`
+                // even when the user configured the account by IP (`172.21.0.4`). When the NOTIFY resolves to `ext:<user>@<host>`
+                // and no contact explicitly targets that external key, map it to `local:<user>` if this account monitors `<user>`.
+                let key = if let Some(rest) = raw_key.strip_prefix("ext:") {
+                    if let Some((user, _host)) = rest.split_once('@') {
+                        let local_key = format!("local:{user}");
+                        let has_explicit_ext = self.contacts.iter().any(|c| {
+                            c.blf_enabled
+                                && self.resolve_contact_account_id(c).as_ref() == Some(account_id)
+                                && canonical_blf_key(&c.target, profile).as_deref()
+                                    == Some(raw_key.as_str())
+                        });
+                        let has_local_contact = self.contacts.iter().any(|c| {
+                            c.blf_enabled
+                                && self.resolve_contact_account_id(c).as_ref() == Some(account_id)
+                                && canonical_blf_key(&c.target, profile).as_deref()
+                                    == Some(local_key.as_str())
+                        });
+                        if !has_explicit_ext && has_local_contact {
+                            local_key
+                        } else {
+                            raw_key
+                        }
+                    } else {
+                        raw_key
+                    }
+                } else {
+                    raw_key
+                };
+                let remote_party = format_blf_remote_party(
+                    remote_display.as_deref(),
+                    remote_uri.as_deref(),
+                    &self.contacts,
+                );
+                self.blf_states.insert(
+                    (account_id.clone(), key),
+                    StoredBlfState {
+                        status,
+                        remote_party,
+                        pickup_replaces,
+                        target_uri,
+                    },
+                );
             }
             EngineEvent::Warning(msg) => {
                 self.logs
@@ -694,4 +771,33 @@ pub(super) fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn format_blf_remote_party(
+    remote_display: Option<&str>,
+    remote_uri: Option<&str>,
+    contacts: &[bmphone_storage::ContactEntry],
+) -> Option<String> {
+    let uri_user = remote_uri.and_then(extract_target_user_part);
+    if let Some(uri) = remote_uri {
+        let (matched_disp, _) = extract_peer_identity(uri, contacts);
+        if let Some(disp) = matched_disp {
+            return Some(match uri_user {
+                Some(ref u) if !u.eq_ignore_ascii_case(&disp) => format!("{disp} ({u})"),
+                _ => disp,
+            });
+        }
+    }
+    if let Some(disp) = remote_display.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(match uri_user {
+            Some(ref u) if !u.eq_ignore_ascii_case(disp) => format!("{disp} ({u})"),
+            _ => disp.to_string(),
+        });
+    }
+    uri_user.or_else(|| {
+        remote_uri
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
 }

@@ -325,8 +325,14 @@ fn main() -> ExitCode {
             .with_transparent(rounded_window)
             .with_resizable(true)
             .with_inner_size([logical_size.x * scale, logical_size.y * scale])
-            .with_min_inner_size([384.0 * scale, 560.0 * scale])
-            .with_max_inner_size([840.0 * scale, 1280.0 * scale])
+            .with_min_inner_size([
+                theme::MIN_WINDOW_SIZE[0] * scale,
+                theme::MIN_WINDOW_SIZE[1] * scale,
+            ])
+            .with_max_inner_size([
+                theme::MAX_WINDOW_SIZE[0] * scale,
+                theme::MAX_WINDOW_SIZE[1] * scale,
+            ])
             .with_icon(Arc::clone(&window_icon));
 
         let fonts_for_session = system_fonts.clone();
