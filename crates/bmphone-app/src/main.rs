@@ -18,7 +18,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 use bmphone_core::{
     acquire_or_forward_single_instance, bmsip_version, ensure_user_desktop_integration,
@@ -145,6 +147,7 @@ struct EframeWindowShell {
     app: Arc<Mutex<BmphoneApp>>,
     term_flag: Arc<AtomicBool>,
     transparent: bool,
+    last_paint_at: Option<Instant>,
 }
 
 impl eframe::App for EframeWindowShell {
@@ -157,6 +160,15 @@ impl eframe::App for EframeWindowShell {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if !self.term_flag.load(Ordering::Acquire) {
+            if let Some(prev) = self.last_paint_at {
+                let elapsed = prev.elapsed();
+                if elapsed < MIN_FRAME_INTERVAL {
+                    thread::sleep(MIN_FRAME_INTERVAL - elapsed);
+                }
+            }
+            self.last_paint_at = Some(Instant::now());
+        }
         if let Ok(mut app) = self.app.lock() {
             if self.term_flag.load(Ordering::Acquire) && !app.should_quit() {
                 app.request_graceful_quit();
@@ -373,7 +385,6 @@ fn main() -> ExitCode {
                 if let Ok(handle) = thread::Builder::new()
                     .name("bmphone-ui-heartbeat".to_string())
                     .spawn(move || {
-                        let mut tick = 0u8;
                         let mut stalled_quit_ticks = 0u8;
                         while !stop_hb_worker.load(Ordering::Acquire) {
                             for _ in 0..5 {
@@ -385,15 +396,17 @@ fn main() -> ExitCode {
                             if stop_hb_worker.load(Ordering::Acquire) {
                                 break;
                             }
-                            tick = tick.wrapping_add(1);
+                            let mut needs_repaint = false;
                             let mut stalled_wake = false;
                             let mut stalled_quit = false;
                             if let Ok(mut app) = app_for_hb.lock() {
-                                if app.last_frame_tick_elapsed() >= Duration::from_millis(140) {
+                                if app.last_frame_tick_elapsed() >= Duration::from_millis(80) {
                                     if term_for_hb.load(Ordering::Acquire) && !app.should_quit() {
                                         app.request_graceful_quit();
                                     }
-                                    let (wake, should_quit) = app.poll_while_occluded();
+                                    let (active, wake, should_quit) =
+                                        app.poll_background_heartbeat();
+                                    needs_repaint = active;
                                     stalled_wake = wake;
                                     stalled_quit = should_quit;
                                 } else {
@@ -416,8 +429,7 @@ fn main() -> ExitCode {
                                     ),
                                 );
                                 egui_ctx.request_repaint();
-                            } else if term_for_hb.load(Ordering::Acquire) || tick.is_multiple_of(3)
-                            {
+                            } else if term_for_hb.load(Ordering::Acquire) || needs_repaint {
                                 egui_ctx.request_repaint();
                             }
                         }
@@ -432,6 +444,7 @@ fn main() -> ExitCode {
                     app: app_for_session,
                     term_flag: term_for_shell,
                     transparent: rounded_window,
+                    last_paint_at: None,
                 }))
             }),
         );

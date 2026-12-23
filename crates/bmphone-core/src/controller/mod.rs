@@ -374,7 +374,15 @@ impl PhoneController {
 
     /// Non-blocking poll draining tray actions, notification actions, and all `SipEngine` event queues.
     pub fn tick(&mut self) {
+        let _ = self.tick_with_activity();
+    }
+
+    /// Same as [`Self::tick`], returning `true` when any SIP, BLF, MWI, DNS, route, tray,
+    /// notification, wakeup, or shutdown activity occurred during this poll cycle.
+    pub fn tick_with_activity(&mut self) -> bool {
+        let mut tray_acted = false;
         while let Some(action) = self.tray.poll_action() {
+            tray_acted = true;
             match action {
                 TrayAction::ShowWindow => {
                     self.window_raise_requested = true;
@@ -451,7 +459,9 @@ impl PhoneController {
             }
         }
 
+        let mut notif_acted = false;
         while let Some(n_act) = self.notifications.poll_action() {
+            notif_acted = true;
             match n_act {
                 NotificationAction::Answer {
                     account_id,
@@ -548,8 +558,16 @@ impl PhoneController {
         {
             let _ = self.flush_dirty_preferences();
         }
-        self.probe_outbound_route_change();
+        let route_changed = self.probe_outbound_route_change();
         self.sync_audio_call_state();
+        tray_acted
+            || notif_acted
+            || dns_changed
+            || had_events
+            || route_changed
+            || self.window_raise_requested
+            || self.open_missed_history_requested
+            || self.should_quit
     }
 
     /// Immediately writes any debounced preference changes to disk (`preferences.json`).
@@ -1187,7 +1205,7 @@ mod tests {
         .expect("update prefs");
         // In-memory snapshot reflects new gain immediately, while disk write is debounced until flush/drop.
         assert!((ctrl.snapshot().preferences.audio.mic_gain_db - 9.5).abs() < 1e-4);
-        assert!((storage.load_preferences().expect("load").audio.mic_gain_db - 6.0).abs() < 1e-4);
+        assert!((storage.load_preferences().expect("load").audio.mic_gain_db - 0.0).abs() < 1e-4);
 
         drop(ctrl);
         assert!((storage.load_preferences().expect("load").audio.mic_gain_db - 9.5).abs() < 1e-4);

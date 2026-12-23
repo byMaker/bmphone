@@ -5,6 +5,18 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.2] - 2026-12-23
+
+### Fixed
+- **Eliminated In-Call CPU/GPU Spin-Loop & Optimized Voice Visualizer (`bmphone-app`, `bmphone-core`):**
+  - Added `request_paced_repaint` compensating for `egui 0.31`'s internal `predicted_dt` (`16.67 ms`) subtraction so `<= 16 ms` repaint requests no longer collapse to `Duration::ZERO` under `vsync: false` (eliminating uncapped multi-thousand-FPS CPU/GPU spikes during calls even with the visualizer disabled).
+  - Added a `16 ms` (`<= 62.5 FPS`) frame ceiling in `EframeWindowShell`, adaptive repaint rates (`30 FPS` active speech visualizer, `~11 FPS` silent/hold breathing, `4 FPS` timer-only when visualizer is off or hidden), and activity-driven `PhoneController::tick_with_activity` heartbeat (`0 FPS` idle GPU when no SIP/BLF/MWI/tray events arrive).
+  - Replaced per-dot `painter.circle_filled` tessellation in `visualizer.rs` with a single batched `egui::Mesh` using a pre-baked `32×32` soft-dot texture and separable `O(cols + rows)` wave trigonometry.
+
+### Changed
+- **Fresh-Install Audio Defaults (`bmphone-storage`, `bmphone-audio`):**
+  - Updated new-install defaults to `Mic Gain: 100%` (`0.0 dB`), `Auto Gain: Off`, `Speaker Gain: 100%` (`0.0 dB`), `Auto Level: Off`, `Echo Cancel: Sonora (WebRTC AEC3)` enabled, and `Noise Filter: Med`, while preserving backwards-compatible `BuiltIn` fallback for legacy `preferences.json` files.
+
 ## [0.11.1] - 2026-12-23
 
 ### Fixed

@@ -101,12 +101,12 @@ impl Default for AudioEngineSettings {
             output_device: None,
             ringtone_id: RINGTONE_PRESETS[0].id.to_string(),
             custom_ringtone_pcm: None,
-            aec3_enabled: false,
-            aec_engine: AecEngineKind::BuiltIn,
-            mic_gain_db: 6.0,
+            aec3_enabled: true,
+            aec_engine: AecEngineKind::Sonora,
+            mic_gain_db: 0.0,
             speaker_gain_db: 0.0,
             mic_agc: DspLevel::Off,
-            mic_noise_suppression: DspLevel::Off,
+            mic_noise_suppression: DspLevel::Medium,
             speaker_agc: DspLevel::Off,
         }
     }

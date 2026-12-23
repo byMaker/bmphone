@@ -6,7 +6,7 @@
     Built on <a href="https://github.com/byMaker/bmsip"><code>bmsip</code></a> (<code>v0.20.1</code>) · Ubuntu GNOME (Libadwaita + Yaru) UI · Multi-Account SIP, BLF/PIDF &amp; Voicemail MWI · <code>48 kHz</code> Pure-Rust AEC3 &amp; Voice DSP · OS Keyring Security
   </p>
   <p>
-    <a href="https://github.com/byMaker/bmphone/releases"><strong>Releases (<code>v0.11.1</code>)</strong></a> ·
+    <a href="https://github.com/byMaker/bmphone/releases"><strong>Releases (<code>v0.11.2</code>)</strong></a> ·
     <a href="./CHANGELOG.md">Changelog</a> ·
     <a href="./ARCHITECTURE.md">Architecture</a> ·
     <a href="./docs/AUDIO_AND_AEC.md">Audio &amp; AEC3</a> ·
@@ -70,27 +70,27 @@ Prebuilt `x86_64` beta packages are attached to [GitHub Releases](https://github
 - **Ubuntu / Debian / Linux Mint / Pop!_OS (`.deb`):**
 
   ```bash
-  sudo apt install ./bmphone_0.11.1_amd64.deb
+  sudo apt install ./bmphone_0.11.2_amd64.deb
   ```
 
 - **Fedora / openSUSE / RHEL 10+ (`.rpm`):**
 
   ```bash
-  sudo dnf install ./bmphone-0.11.1-1.x86_64.rpm
-  # or on openSUSE: sudo zypper install ./bmphone-0.11.1-1.x86_64.rpm
+  sudo dnf install ./bmphone-0.11.2-1.x86_64.rpm
+  # or on openSUSE: sudo zypper install ./bmphone-0.11.2-1.x86_64.rpm
   ```
 
 - **Arch / Manjaro / EndeavourOS (`.pkg.tar.zst`):**
 
   ```bash
-  sudo pacman -U ./bmphone-0.11.1-1-x86_64.pkg.tar.zst
+  sudo pacman -U ./bmphone-0.11.2-1-x86_64.pkg.tar.zst
   ```
 
 - **Portable Universal Binary (`.tar.gz`, no root required):**
 
   ```bash
-  tar -xzf bmphone-v0.11.1-linux-x86_64.tar.gz
-  ./bmphone-v0.11.1-linux-x86_64/bmphone
+  tar -xzf bmphone-v0.11.2-linux-x86_64.tar.gz
+  ./bmphone-v0.11.2-linux-x86_64/bmphone
   ```
 
 System packages install `/usr/bin/bmphone`, the scalable Yaru `hicolor` SVG icon, and `/usr/share/applications/bmphone.desktop` (`sip:` / `sips:` / `tel:` URI handler). The portable archive automatically installs a user-local `.desktop` entry and SVG icon under `~/.local/share/` on first launch when no system package is present.

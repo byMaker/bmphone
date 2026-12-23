@@ -14,11 +14,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bmphone_core::{
-    truncate_with_dots, AccountId, AppStateSnapshot, CodecChoice, ContactId,
+    truncate_with_dots, AccountId, AppStateSnapshot, CallLinePhase, CodecChoice, ContactId,
     CustomRingtonePickerResult, DtmfMode, FileDialogBackend, InstanceWakeEvent, LastCallOutcome,
-    LogLevel, PhoneController, RecentsFilter, SingleInstanceHandle, SipTransportKind, SrtpPolicy,
-    TerminalCallState, ThemeDetector, ThemeMode, ThemePreference, TransferProgressState, UiCommand,
-    VoicemailMwiPolicy, MAX_UI_SCALE, MIN_UI_SCALE,
+    LogLevel, MicTestPhase, PhoneController, RecentsFilter, SingleInstanceHandle, SipTransportKind,
+    SrtpPolicy, TerminalCallState, ThemeDetector, ThemeMode, ThemePreference,
+    TransferProgressState, UiCommand, VoicemailMwiPolicy, MAX_UI_SCALE, MIN_UI_SCALE,
 };
 use egui::{CornerRadius, Frame, Id, LayerId, Margin, Order, Rect, Stroke, StrokeKind, Vec2};
 use egui_phosphor::regular as ph;
@@ -32,7 +32,7 @@ use crate::theme::{
 };
 use crate::ui::call::compute_post_call_duration_secs;
 pub(super) use crate::ui::window_chrome::{
-    compute_section_fade, install_window_resize_grips, now_ms,
+    compute_section_fade, install_window_resize_grips, now_ms, request_paced_repaint,
 };
 use crate::visualizer::{paint_background_visualizer, VisualizerMotionState};
 
@@ -309,7 +309,6 @@ pub struct BmphoneApp {
     pub(super) active_toast: Option<ActiveToast>,
     pub(super) pending_ringtone_picker:
         Option<std::sync::mpsc::Receiver<CustomRingtonePickerResult>>,
-    last_dispatch_ms: u64,
     last_frame_tick_at: Instant,
     pub(super) allow_close_now: bool,
     reopen_immediately: bool,
@@ -390,7 +389,6 @@ impl BmphoneApp {
             pending_viewport_rescale: None,
             active_toast: None,
             pending_ringtone_picker: None,
-            last_dispatch_ms: 0,
             last_frame_tick_at: Instant::now(),
             allow_close_now: false,
             reopen_immediately: false,
@@ -409,6 +407,7 @@ impl BmphoneApp {
         self.reopen_immediately = false;
         self.rounded_window_corners = rounded_window_corners;
         self.about_logo_tex = None;
+        self.call_vis_motion.reset_gpu_resources();
         self.last_frame_tick_at = Instant::now();
         self.applied_theme = None;
         self.primary_fade_start = None;
@@ -471,10 +470,12 @@ impl BmphoneApp {
     }
 
     /// Polls SIP engines, tray actions, and single-instance events while the open window is occluded or minimized.
-    /// Returns `(wake_window, should_quit)`.
-    pub fn poll_while_occluded(&mut self) -> (bool, bool) {
+    /// Returns `(needs_repaint, wake_window, should_quit)`.
+    pub fn poll_background_heartbeat(&mut self) -> (bool, bool, bool) {
+        let mut had_activity = false;
         let mut wake = false;
         while let Some(event) = self.single_instance.poll_event() {
+            had_activity = true;
             match event {
                 InstanceWakeEvent::ShowWindow => {
                     wake = true;
@@ -493,7 +494,7 @@ impl BmphoneApp {
             }
         }
 
-        self.controller.tick();
+        let ticked = self.controller.tick_with_activity();
         if self.controller.take_window_raise_request() {
             self.dismiss_call_overlay = false;
             wake = true;
@@ -505,7 +506,13 @@ impl BmphoneApp {
         if wake {
             self.pending_raise_while_occluded = true;
         }
-        (wake, self.controller.should_quit())
+        let picker_pending = self.pending_ringtone_picker.is_some();
+        let should_quit = self.controller.should_quit();
+        (
+            had_activity || ticked || picker_pending || wake || should_quit,
+            wake,
+            should_quit,
+        )
     }
 
     /// Consumes a tray/notification wakeup for opening `History -> Missed`.
@@ -640,7 +647,6 @@ impl BmphoneApp {
     }
 
     pub(super) fn dispatch(&mut self, cmd: UiCommand) {
-        self.last_dispatch_ms = now_ms();
         match self.controller.handle_command(cmd) {
             Ok(Some(saved_path)) => {
                 self.push_toast(
@@ -825,7 +831,6 @@ impl eframe::App for BmphoneApp {
                             pcm,
                         }) {
                         Ok(_) => {
-                            self.last_dispatch_ms = now_ms();
                             self.push_toast(
                                 ToastKind::Success,
                                 format!("Custom ringtone loaded: {display_name}"),
@@ -1030,16 +1035,41 @@ impl eframe::App for BmphoneApp {
             }
         }
 
-        let recent_dispatch = now_ms().saturating_sub(self.last_dispatch_ms) < 500;
-        if recent_dispatch {
-            ctx.request_repaint_after(Duration::from_millis(8));
-        } else if !snap.active_calls.is_empty()
-            || in_audio_settings
-            || showing_post_call
-            || self.active_toast.is_some()
-            || snap.aec_dump.is_recording
-        {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        let in_call_screen = !snap.active_calls.is_empty() && !self.dismiss_call_overlay;
+        let selected_incoming = snap
+            .active_calls
+            .iter()
+            .any(|c| c.phase == CallLinePhase::Incoming);
+        let showing_visualizer =
+            in_call_screen && !selected_incoming && snap.preferences.audio.visualizer.enabled;
+        let vis_has_energy = snap.voice_vis.tx_rms > 0.012
+            || snap.voice_vis.rx_rms > 0.012
+            || self.call_vis_motion.tx_env > 0.012
+            || self.call_vis_motion.rx_env > 0.012
+            || self.call_vis_motion.has_active_dtmf();
+        let audio_meter_active = in_audio_settings
+            && (snap.mic_test_phase != MicTestPhase::Idle
+                || snap.tone_playing
+                || snap.voice_vis.tx_rms > 0.010);
+
+        if showing_post_call || self.active_toast.is_some() {
+            request_paced_repaint(ctx, Duration::from_millis(33));
+        } else if showing_visualizer {
+            if vis_has_energy {
+                // 30 FPS smooth voice spectrum & ripple animation (audio telemetry arrives at 50 Hz / 20 ms).
+                request_paced_repaint(ctx, Duration::from_millis(33));
+            } else {
+                // Gentle low-power ~11 FPS ambient breathing during speech pauses / Hold.
+                request_paced_repaint(ctx, Duration::from_millis(90));
+            }
+        } else if audio_meter_active {
+            request_paced_repaint(ctx, Duration::from_millis(33));
+        } else if in_audio_settings {
+            request_paced_repaint(ctx, Duration::from_millis(150));
+        } else if !snap.active_calls.is_empty() || snap.aec_dump.is_recording {
+            // Visualizer disabled, Incoming card, or user browsing Contacts/History mid-call:
+            // only the MM:SS call timer ticks (1 Hz), so 4 Hz (250 ms) keeps seconds crisp at ~0% GPU.
+            request_paced_repaint(ctx, Duration::from_millis(250));
         }
 
         let pal = self.palette;
@@ -1211,6 +1241,7 @@ impl BmphoneApp {
                         let bg_rect = ui.clip_rect();
                         let t = ctx.input(|i| i.time);
                         paint_background_visualizer(
+                            ctx,
                             &ui.painter_at(bg_rect),
                             bg_rect,
                             t,
@@ -1679,5 +1710,59 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn request_paced_repaint_compensates_predicted_dt_preventing_zero_delay_spin() {
+        let ctx = egui::Context::default();
+        let delays = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let delays_cb = std::sync::Arc::clone(&delays);
+        ctx.set_request_repaint_callback(move |info| {
+            delays_cb.lock().unwrap().push(info.delay);
+        });
+
+        let mut input = egui::RawInput {
+            predicted_dt: 1.0 / 60.0,
+            time: Some(0.0),
+            ..Default::default()
+        };
+        // Warm-up passes so egui finishes its initial settle repaints before measuring steady-state calls.
+        let _ = ctx.run(input.clone(), |_ctx| {});
+        input.time = Some(0.05);
+        let _ = ctx.run(input.clone(), |_ctx| {});
+        delays.lock().unwrap().clear();
+
+        input.time = Some(0.10);
+        let _ = ctx.run(input.clone(), |ctx| {
+            request_paced_repaint(ctx, Duration::from_millis(16));
+        });
+        let first_min = delays
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .min()
+            .expect("delay recorded");
+        assert!(
+            first_min >= Duration::from_millis(15),
+            "expected >=15ms repaint delay after predicted_dt subtraction, got {first_min:?}"
+        );
+
+        delays.lock().unwrap().clear();
+        input.time = Some(0.20);
+        let _ = ctx.run(input, |ctx| {
+            request_paced_repaint(ctx, Duration::from_millis(250));
+        });
+        let second_min = delays
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .min()
+            .expect("delay recorded");
+        assert!(
+            second_min >= Duration::from_millis(249),
+            "expected >=249ms repaint delay after predicted_dt subtraction, got {second_min:?}"
+        );
     }
 }

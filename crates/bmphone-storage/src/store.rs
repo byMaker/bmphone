@@ -416,21 +416,30 @@ mod tests {
         let mut prefs = store.load_preferences().unwrap();
         assert!((prefs.ui_scale - 1.0).abs() < 1e-4);
         assert!(prefs.audio.visualizer.enabled);
+        assert!(prefs.audio.aec3_enabled);
         assert_eq!(
             prefs.audio.aec_backend,
-            crate::models::EchoCancellerBackend::BuiltIn
+            crate::models::EchoCancellerBackend::Sonora
+        );
+        assert!((prefs.audio.mic_gain_db - 0.0).abs() < 1e-4);
+        assert!((prefs.audio.speaker_gain_db - 0.0).abs() < 1e-4);
+        assert_eq!(prefs.audio.mic_agc, crate::models::VoiceDspLevel::Off);
+        assert_eq!(prefs.audio.speaker_agc, crate::models::VoiceDspLevel::Off);
+        assert_eq!(
+            prefs.audio.mic_noise_suppression,
+            crate::models::VoiceDspLevel::Medium
         );
         prefs.ui_scale = 1.25;
         prefs.audio.visualizer.enabled = false;
-        prefs.audio.aec3_enabled = true;
-        prefs.audio.aec_backend = crate::models::EchoCancellerBackend::Sonora;
+        prefs.audio.aec3_enabled = false;
+        prefs.audio.aec_backend = crate::models::EchoCancellerBackend::BuiltIn;
         store.save_preferences(&prefs).unwrap();
         let reloaded = store.load_preferences().unwrap();
         assert!(!reloaded.audio.visualizer.enabled);
-        assert!(reloaded.audio.aec3_enabled);
+        assert!(!reloaded.audio.aec3_enabled);
         assert_eq!(
             reloaded.audio.aec_backend,
-            crate::models::EchoCancellerBackend::Sonora
+            crate::models::EchoCancellerBackend::BuiltIn
         );
         assert_eq!(
             reloaded.audio.visualizer.style,

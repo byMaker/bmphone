@@ -1,5 +1,5 @@
 //! MODULE_CONTRACT: Full-canvas `egui::Painter` background voice visualizer rendering a dense edge-to-edge undulating dot fabric overlaid with gap-free opposing 16-band horizontal dot-matrix `SpectrumBars` (`100 Hz -> 14 kHz`), always-visible baseline edge markers, and exact ITU-T Q.23 dual-band DTMF keypress impulses (`697..941 Hz` + `1209..1633 Hz`).
-//! INVARIANTS: `#![forbid(unsafe_code)]`; renders strictly using crisp micro-dots (`painter.circle_filled`) without frame borders or text labels; every row across 100% of the grid height always renders at least a 1-dot minimum marker on both left (`TX`) and right (`RX`) edges with strictly contiguous inward bar fill (zero horizontal or vertical gaps).
+//! INVARIANTS: `#![forbid(unsafe_code)]`; renders strictly using a single textured `egui::Mesh` backed by a pre-baked `32x32` radial soft-dot texture (4 vertices / 2 triangles per dot, zero `epaint` CPU circle tessellation) and separable `O(cols + rows)` wave trigonometry; every row across 100% of the grid height always renders at least a 1-dot minimum marker on both left (`TX`) and right (`RX`) edges with strictly contiguous inward bar fill (zero horizontal or vertical gaps).
 //! SAFETY_AND_RT: Immediate-mode UI painter operating on pre-allocated `VisualizerMotionState` + lock-free `VoiceVisSnapshot`; zero heap allocations per rendered frame or dot.
 
 use std::f32::consts::PI;
@@ -18,6 +18,7 @@ const DTMF_BAND_SIGMA_V: f32 = 0.0175;
 const DOT_PITCH_PX: f32 = 10.5;
 /// Global 70% opacity (30% transparency) applied uniformly across the entire dot grid.
 const GRID_OPACITY: f32 = 0.70;
+const DOT_TEX_SIZE: usize = 32;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct DtmfImpulse {
@@ -35,9 +36,10 @@ pub fn freq_hz_to_vertical_pos(freq_hz: f32) -> f32 {
     ((clamped / 100.0).ln() / 140.0_f32.ln()).clamp(0.0, 1.0)
 }
 
-/// Persistent 60-FPS animation state for 16-band opposing spectrum bars, directional wave motion, and ITU-T Q.23 DTMF impulses.
-#[derive(Debug, Clone)]
+/// Persistent animation state for 16-band opposing spectrum bars, directional wave motion, and ITU-T Q.23 DTMF impulses.
+#[derive(Clone)]
 pub struct VisualizerMotionState {
+    dot_tex: Option<egui::TextureHandle>,
     last_time: Option<f64>,
     raw_tx_env: f32,
     raw_rx_env: f32,
@@ -64,6 +66,7 @@ pub struct VisualizerMotionState {
 impl Default for VisualizerMotionState {
     fn default() -> Self {
         Self {
+            dot_tex: None,
             last_time: None,
             raw_tx_env: 0.0,
             raw_rx_env: 0.0,
@@ -90,6 +93,45 @@ impl Default for VisualizerMotionState {
 }
 
 impl VisualizerMotionState {
+    /// Drops GPU-bound dot sprite handles so recreated OpenGL window sessions re-upload cleanly.
+    pub fn reset_gpu_resources(&mut self) {
+        self.dot_tex = None;
+    }
+
+    fn ensure_dot_texture(&mut self, ctx: &egui::Context) -> egui::TextureId {
+        if let Some(ref handle) = self.dot_tex {
+            return handle.id();
+        }
+        let mut rgba = vec![0u8; DOT_TEX_SIZE * DOT_TEX_SIZE * 4];
+        let center = (DOT_TEX_SIZE as f32 - 1.0) * 0.5;
+        let radius_px = 12.8_f32;
+        for y in 0..DOT_TEX_SIZE {
+            for x in 0..DOT_TEX_SIZE {
+                let dx = x as f32 - center;
+                let dy = y as f32 - center;
+                let dist = (dx * dx + dy * dy).sqrt() / radius_px;
+                let cov = if dist <= 0.72 {
+                    1.0
+                } else if dist >= 1.05 {
+                    0.0
+                } else {
+                    let u = (dist - 0.72) / (1.05 - 0.72);
+                    1.0 - u * u * (3.0 - 2.0 * u)
+                };
+                let idx = (y * DOT_TEX_SIZE + x) * 4;
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = (cov * 255.0).round() as u8;
+            }
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied([DOT_TEX_SIZE, DOT_TEX_SIZE], &rgba);
+        let handle = ctx.load_texture("bmphone-vis-dot", image, egui::TextureOptions::LINEAR);
+        let id = handle.id();
+        self.dot_tex = Some(handle);
+        id
+    }
+
     /// Returns `true` while any ITU-T Q.23 DTMF keypress animation is still decaying on the canvas.
     pub fn has_active_dtmf(&self) -> bool {
         self.dtmf_impulses.iter().any(|imp| imp.active)
@@ -363,7 +405,9 @@ fn bar_dot_fill(dist_cols: usize, val: f32, max_extra_dots: f32) -> f32 {
 
 /// Paints the full-canvas wave dot fabric, gap-free opposing horizontal 16-band `SpectrumBars` (`100 Hz -> 14 kHz`),
 /// and exact ITU-T Q.23 dual-band DTMF keypress impulses across 100% of the call background.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_background_visualizer(
+    ctx: &egui::Context,
     painter: &egui::Painter,
     rect: Rect,
     time_secs: f64,
@@ -381,6 +425,7 @@ pub fn paint_background_visualizer(
         return;
     }
 
+    let tex_id = motion.ensure_dot_texture(ctx);
     let area = rect.shrink(6.0);
     let cols = ((area.width() / DOT_PITCH_PX).round() as usize).clamp(28, MAX_GRID_COLS);
     let rows = ((area.height() / DOT_PITCH_PX).round() as usize).clamp(30, MAX_GRID_ROWS);
@@ -401,15 +446,33 @@ pub fn paint_background_visualizer(
 
     let mut pulse_tx_cols = [0.0_f32; MAX_GRID_COLS];
     let mut pulse_rx_cols = [0.0_f32; MAX_GRID_COLS];
+    let mut sin_a1_u = [0.0_f32; MAX_GRID_COLS];
+    let mut cos_a1_u = [0.0_f32; MAX_GRID_COLS];
+    let mut sin_a2_u = [0.0_f32; MAX_GRID_COLS];
+    let mut cos_a2_u = [0.0_f32; MAX_GRID_COLS];
+    let mut sin_tx_u = [0.0_f32; MAX_GRID_COLS];
+    let mut cos_tx_u = [0.0_f32; MAX_GRID_COLS];
     for ix in 0..cols {
         let u = (ix as f32) * step_u;
         pulse_tx_cols[ix] = motion.pulse_field_left_to_right(u);
         pulse_rx_cols[ix] = motion.pulse_field_right_to_left(u);
+        (sin_a1_u[ix], cos_a1_u[ix]) = (u * 5.4 - t * 1.15).sin_cos();
+        (sin_a2_u[ix], cos_a2_u[ix]) = (u * 2.1 + t * 0.82).sin_cos();
+        (sin_tx_u[ix], cos_tx_u[ix]) = (u * 16.0 - t * 4.8).sin_cos();
     }
+
+    let mut mesh = egui::Mesh::with_texture(tex_id);
+    mesh.vertices.reserve(rows * cols * 4);
+    mesh.indices.reserve(rows * cols * 6);
+    let uv_full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    let quad_scale = (DOT_TEX_SIZE as f32 * 0.5) / 12.8;
 
     for iy in 0..rows {
         let v_up = 1.0 - (iy as f32) * inv_all_rows;
         let py = area.top() + (iy as f32) * step_y;
+        let (sin_b1_v, cos_b1_v) = (v_up * 3.2).sin_cos();
+        let (sin_b2_v, cos_b2_v) = (v_up * 4.6).sin_cos();
+        let (sin_v2, cos_v2) = (v_up * 2.0).sin_cos();
         let voice_tx = sample_row_spectrum(&tx_coupled, v_up);
         let voice_rx = sample_row_spectrum(&rx_coupled, v_up);
         let (dtmf_tx, dtmf_rx) = if has_dtmf {
@@ -422,14 +485,14 @@ pub fn paint_background_visualizer(
 
         for ix in 0..cols {
             let u = (ix as f32) * step_u;
-            let from_right = 1.0 - u;
             let px = area.left() + (ix as f32) * step_x;
+            let mir = cols - 1 - ix;
 
-            // Continuous living wave cloth across 100% of the panel + directional voice & DTMF ripples.
-            let ambient = (u * 5.4 - t * 1.15 + v_up * 3.2).sin() * 0.55
-                + (v_up * 4.6 + t * 0.82 + u * 2.1).cos() * 0.45;
-            let tx_train = (u * 16.0 - t * 4.8 + v_up * 2.0).sin();
-            let rx_train = (from_right * 16.0 - t * 4.8 + v_up * 2.0).sin();
+            // Separable 1D trig identities keep full wave fabric quality with O(cols + rows) sin/cos.
+            let ambient = (sin_a1_u[ix] * cos_b1_v + cos_a1_u[ix] * sin_b1_v) * 0.55
+                + (cos_a2_u[ix] * cos_b2_v - sin_a2_u[ix] * sin_b2_v) * 0.45;
+            let tx_train = sin_tx_u[ix] * cos_v2 + cos_tx_u[ix] * sin_v2;
+            let rx_train = sin_tx_u[mir] * cos_v2 + cos_tx_u[mir] * sin_v2;
             let p_tx = pulse_tx_cols[ix];
             let p_rx = pulse_rx_cols[ix];
             let (dtmf_dx, dtmf_dy, dtmf_glow) = if has_dtmf {
@@ -453,8 +516,8 @@ pub fn paint_background_visualizer(
                 dtmf_tx,
                 dtmf_extra_dots,
             ));
-            let rx_fill = bar_dot_fill(cols - 1 - ix, voice_rx, max_extra_dots).max(bar_dot_fill(
-                cols - 1 - ix,
+            let rx_fill = bar_dot_fill(mir, voice_rx, max_extra_dots).max(bar_dot_fill(
+                mir,
                 dtmf_rx,
                 dtmf_extra_dots,
             ));
@@ -499,9 +562,21 @@ pub fn paint_background_visualizer(
                 (r, dot_col)
             };
 
-            painter.circle_filled(Pos2::new(px + dx, py + dy), radius, color);
+            let cx = px + dx;
+            let cy = py + dy;
+            let half = radius * quad_scale;
+            mesh.add_rect_with_uv(
+                Rect::from_min_max(
+                    Pos2::new(cx - half, cy - half),
+                    Pos2::new(cx + half, cy + half),
+                ),
+                uv_full,
+                color,
+            );
         }
     }
+
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn highlight_dtmf_color(base: Color32, pal: &GnomeYaruPalette, amount: f32) -> Color32 {
@@ -655,5 +730,51 @@ mod tests {
             motion.step(1.03 + (step as f64) * 0.05, &dtmf_snap, 1.0);
         }
         assert!(!motion.has_active_dtmf());
+    }
+
+    #[test]
+    fn paint_background_visualizer_emits_single_textured_mesh_shape() {
+        let ctx = egui::Context::default();
+        let mut motion = VisualizerMotionState::default();
+        let vis = VoiceVisSnapshot::default();
+        let cfg = VisualizerConfig::default();
+        let pal = GnomeYaruPalette::for_mode(bmphone_core::ThemeMode::Light);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(400.0, 500.0));
+
+        let input = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            paint_background_visualizer(ctx, &painter, rect, 1.0, &vis, &cfg, &mut motion, &pal);
+        });
+
+        let area = rect.shrink(6.0);
+        let cols = ((area.width() / DOT_PITCH_PX).round() as usize).clamp(28, MAX_GRID_COLS);
+        let rows = ((area.height() / DOT_PITCH_PX).round() as usize).clamp(30, MAX_GRID_ROWS);
+
+        let mesh_shapes: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Mesh(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        let circle_count = output
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::epaint::Shape::Circle(_)))
+            .count();
+
+        assert_eq!(circle_count, 0, "visualizer must not emit Circle shapes");
+        assert_eq!(
+            mesh_shapes.len(),
+            1,
+            "visualizer must emit a single batched Mesh shape"
+        );
+        assert_eq!(mesh_shapes[0].vertices.len(), rows * cols * 4);
+        assert_eq!(mesh_shapes[0].indices.len(), rows * cols * 6);
     }
 }

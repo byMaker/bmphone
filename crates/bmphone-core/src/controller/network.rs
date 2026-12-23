@@ -261,13 +261,13 @@ impl PhoneController {
         }
     }
 
-    pub(super) fn probe_outbound_route_change(&mut self) {
+    pub(super) fn probe_outbound_route_change(&mut self) -> bool {
         if self.bind_ip.is_loopback() {
-            return;
+            return false;
         }
         let now = Instant::now();
         if now.duration_since(self.last_route_probe_at) < Duration::from_secs(5) {
-            return;
+            return false;
         }
         self.last_route_probe_at = now;
 
@@ -298,7 +298,7 @@ impl PhoneController {
         }
 
         if changed_accounts.is_empty() {
-            return;
+            return false;
         }
 
         for (acc_id, old_ip, new_ip) in changed_accounts {
@@ -329,6 +329,7 @@ impl PhoneController {
             }
         }
         self.sync_tray_state();
+        true
     }
 
     pub(super) fn reconnect_single_account(

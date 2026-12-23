@@ -13,6 +13,15 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Schedules a delayed repaint compensating for `egui::Context::request_repaint_after`'s
+/// internal subtraction of `input.predicted_dt` (`16.67 ms`), preventing `<= 16 ms` delays
+/// from collapsing to `Duration::ZERO` (uncapped spin loop) when `vsync` is `false`.
+pub(crate) fn request_paced_repaint(ctx: &Context, interval: Duration) {
+    let predicted =
+        ctx.input(|i| Duration::try_from_secs_f32(i.predicted_dt.max(0.0)).unwrap_or_default());
+    ctx.request_repaint_after(interval.saturating_add(predicted));
+}
+
 pub(crate) fn compute_section_fade(ctx: &Context, fade_start: &mut Option<Instant>) -> f32 {
     let Some(start) = *fade_start else {
         return 1.0;
@@ -23,7 +32,7 @@ pub(crate) fn compute_section_fade(ctx: &Context, fade_start: &mut Option<Instan
         *fade_start = None;
         return 1.0;
     }
-    ctx.request_repaint_after(Duration::from_millis(16));
+    request_paced_repaint(ctx, Duration::from_millis(20));
     let eased = 1.0 - (1.0 - t).powi(3);
     (0.18 + 0.82 * eased) as f32
 }
