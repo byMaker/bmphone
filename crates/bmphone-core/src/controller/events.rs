@@ -355,6 +355,7 @@ impl PhoneController {
                 call_id,
                 status_code,
                 reason,
+                answered_elsewhere,
                 black_box_json,
             } => {
                 self.notifications
@@ -400,6 +401,7 @@ impl PhoneController {
                         was_connected,
                         finished.direction,
                         finished.locally_declined,
+                        answered_elsewhere,
                         finished.locally_cancelled,
                         status_code,
                         &reason,
@@ -460,6 +462,7 @@ impl PhoneController {
                         was_connected,
                         finished.direction,
                         finished.locally_declined,
+                        answered_elsewhere,
                         finished.locally_cancelled,
                         finished.locally_hung_up,
                         status_code,
@@ -471,6 +474,8 @@ impl PhoneController {
                     } else if finished.direction == CallDirectionRecord::Inbound {
                         if finished.locally_declined {
                             CallOutcomeRecord::Declined
+                        } else if answered_elsewhere {
+                            CallOutcomeRecord::AnsweredElsewhere
                         } else {
                             let caller = finished
                                 .peer_display
@@ -505,11 +510,16 @@ impl PhoneController {
                     if let Ok(updated) = self.storage.prepend_recent(&self.recents, entry) {
                         self.recents = updated.into();
                     }
+                    let log_reason = if answered_elsewhere && !was_connected {
+                        format!("{reason}, answered elsewhere")
+                    } else {
+                        reason.clone()
+                    };
                     self.logs.push(
                         LogLevel::Info,
                         "SIP",
                         format!(
-                            "Call with {} ended ({reason}, {duration_secs}s)",
+                            "Call with {} ended ({log_reason}, {duration_secs}s)",
                             finished.peer_target
                         ),
                     );
@@ -685,6 +695,7 @@ impl PhoneController {
                 remote_uri,
                 remote_display,
                 pickup_replaces,
+                note,
             } => {
                 let Some(profile) = self.accounts.iter().find(|a| &a.id == account_id) else {
                     return;
@@ -736,6 +747,7 @@ impl PhoneController {
                         remote_party,
                         pickup_replaces,
                         target_uri,
+                        note,
                     },
                 );
             }

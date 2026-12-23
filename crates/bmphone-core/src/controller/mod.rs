@@ -137,6 +137,7 @@ pub(super) struct StoredBlfState {
     pub(super) remote_party: Option<String>,
     pub(super) pickup_replaces: Option<ReplacesHeader>,
     pub(super) target_uri: String,
+    pub(super) note: Option<String>,
 }
 
 pub(super) struct RunningAccount {
@@ -834,8 +835,12 @@ impl PhoneController {
                         .engines
                         .get(&acc_id)
                         .is_some_and(|running| running.status.is_online());
-                let (status, remote_party) = if !is_registered {
-                    (ContactBlfStatus::Offline, None)
+                let (status, remote_party, note) = if !is_registered {
+                    (
+                        ContactBlfStatus::Offline,
+                        None,
+                        Some("Line offline".to_string()),
+                    )
                 } else if let Some(profile) = self.accounts.iter().find(|a| a.id == acc_id) {
                     if let Some(key) = canonical_blf_key(&contact.target, profile) {
                         if let Some(st) = self.blf_states.get(&(acc_id.clone(), key)) {
@@ -844,16 +849,17 @@ impl PhoneController {
                                 BlfStatus::Ringing => ContactBlfStatus::Ringing,
                                 BlfStatus::Busy => ContactBlfStatus::Busy,
                                 BlfStatus::Offline => ContactBlfStatus::Offline,
+                                BlfStatus::Unavailable => ContactBlfStatus::Unavailable,
                             };
-                            (mapped, st.remote_party.clone())
+                            (mapped, st.remote_party.clone(), st.note.clone())
                         } else {
-                            (ContactBlfStatus::Offline, None)
+                            (ContactBlfStatus::Offline, None, None)
                         }
                     } else {
-                        (ContactBlfStatus::Offline, None)
+                        (ContactBlfStatus::Offline, None, None)
                     }
                 } else {
-                    (ContactBlfStatus::Offline, None)
+                    (ContactBlfStatus::Offline, None, None)
                 };
                 contact_blf.insert(
                     contact.id.clone(),
@@ -861,6 +867,7 @@ impl PhoneController {
                         status,
                         account_id: acc_id,
                         remote_party,
+                        note,
                     },
                 );
             }
@@ -1532,6 +1539,7 @@ mod tests {
                 call_id: "c-out".to_string(),
                 status_code: Some(200),
                 reason: "BYE".to_string(),
+                answered_elsewhere: false,
                 black_box_json: String::new(),
             },
         );
@@ -1574,6 +1582,7 @@ mod tests {
                 call_id: "c-in".to_string(),
                 status_code: Some(487),
                 reason: "Request Terminated".to_string(),
+                answered_elsewhere: false,
                 black_box_json: String::new(),
             },
         );
@@ -1814,10 +1823,51 @@ mod tests {
             &acc_id,
             EngineEvent::BlfUpdated {
                 target_uri: "sip:1002@127.0.0.1:5060".to_string(),
+                status: BlfStatus::Offline,
+                remote_uri: None,
+                remote_display: None,
+                pickup_replaces: None,
+                note: Some("Extension unregistered".to_string()),
+            },
+        );
+        let offline_blf = ctrl
+            .snapshot()
+            .contact_blf
+            .get(&cid)
+            .cloned()
+            .expect("offline blf");
+        assert_eq!(offline_blf.status, ContactBlfStatus::Offline);
+        assert_eq!(offline_blf.note.as_deref(), Some("Extension unregistered"));
+
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::BlfUpdated {
+                target_uri: "sip:1002@127.0.0.1:5060".to_string(),
+                status: BlfStatus::Unavailable,
+                remote_uri: None,
+                remote_display: None,
+                pickup_replaces: None,
+                note: Some("403 Forbidden".to_string()),
+            },
+        );
+        let unavail_blf = ctrl
+            .snapshot()
+            .contact_blf
+            .get(&cid)
+            .cloned()
+            .expect("unavailable blf");
+        assert_eq!(unavail_blf.status, ContactBlfStatus::Unavailable);
+        assert_eq!(unavail_blf.note.as_deref(), Some("403 Forbidden"));
+
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::BlfUpdated {
+                target_uri: "sip:1002@127.0.0.1:5060".to_string(),
                 status: BlfStatus::Idle,
                 remote_uri: None,
                 remote_display: None,
                 pickup_replaces: None,
+                note: None,
             },
         );
         assert_eq!(
@@ -1834,6 +1884,7 @@ mod tests {
                 remote_uri: Some("sip:1003@asterisk".to_string()),
                 remote_display: Some("Alice".to_string()),
                 pickup_replaces: Some(replaces.clone()),
+                note: None,
             },
         );
         let snap = ctrl.snapshot();
@@ -1881,6 +1932,7 @@ mod tests {
                 remote_uri: Some("sip:1003@asterisk".to_string()),
                 remote_display: None,
                 pickup_replaces: Some(replaces),
+                note: None,
             },
         );
         ctrl.handle_command(UiCommand::PickupBlfContact {
@@ -1928,6 +1980,108 @@ mod tests {
         let pinned_off = ctrl.snapshot().contact_blf.get(&cid).cloned().expect("blf");
         assert_eq!(pinned_off.account_id, acc_id);
         assert_eq!(pinned_off.status, ContactBlfStatus::Offline);
+
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answered_elsewhere_cancels_ringing_call_without_missed_badge_or_notification() {
+        use bmphone_platform::IncomingCallNotification;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct AeSpyNotifications {
+            incoming_dismissed: Mutex<Vec<String>>,
+            missed_shown: Mutex<Vec<(String, String)>>,
+        }
+
+        impl NotificationBackend for AeSpyNotifications {
+            fn show_incoming_call(&self, _call: &IncomingCallNotification) {}
+            fn dismiss_incoming_call(&self, _account_id: &str, call_id: &str) {
+                self.incoming_dismissed
+                    .lock()
+                    .unwrap()
+                    .push(call_id.to_string());
+            }
+            fn notify_missed_call(&self, caller_display: &str, account_label: &str) {
+                self.missed_shown
+                    .lock()
+                    .unwrap()
+                    .push((caller_display.to_string(), account_label.to_string()));
+            }
+            fn dismiss_missed_calls(&self) {}
+            fn notify_voicemail(&self, _id: &str, _label: &str, _new: u32, _urgent: u32) {}
+            fn dismiss_voicemail(&self, _id: &str) {}
+            fn dismiss_all(&self) {}
+            fn poll_action(&self) -> Option<NotificationAction> {
+                None
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bmphone-ae-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let storage = StorageManager::new(dir.join("cfg"), dir.join("data"));
+        let notify = Arc::new(AeSpyNotifications::default());
+        let deps = ControllerDeps {
+            storage,
+            credentials: Arc::new(bmphone_platform::InMemoryCredentialStore::default()),
+            logs: Arc::new(AppLogBuffer::default()),
+            audio_hub: Arc::new(SingleFocusAudioHub::new()),
+            audio_runtime: None,
+            tray: Arc::new(bmphone_platform::NoopTrayBackend),
+            notifications: Arc::clone(&notify) as Arc<dyn NotificationBackend>,
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let mut ctrl = PhoneController::boot(deps).expect("boot");
+
+        let acc_id = AccountId::new("work").expect("acc");
+        let acc = AccountProfile::new(acc_id.clone(), "Work", "1001", "127.0.0.1", "127.0.0.1");
+        ctrl.handle_command(UiCommand::UpsertAccount {
+            profile: acc,
+            password: None,
+        })
+        .expect("upsert");
+
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::IncomingCall {
+                call_id: "c-ae".to_string(),
+                from: "sip:1003@127.0.0.1".to_string(),
+                to: "sip:1001@127.0.0.1".to_string(),
+            },
+        );
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::CallTerminated {
+                call_id: "c-ae".to_string(),
+                status_code: Some(487),
+                reason: "Request Terminated".to_string(),
+                answered_elsewhere: true,
+                black_box_json: String::new(),
+            },
+        );
+
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.unread_missed_calls, 0);
+        assert!(snap.last_call_outcome.is_none());
+        assert!(notify.missed_shown.lock().unwrap().is_empty());
+        assert_eq!(
+            *notify.incoming_dismissed.lock().unwrap(),
+            vec!["c-ae".to_string()]
+        );
+        assert_eq!(snap.recents.len(), 1);
+        assert_eq!(
+            snap.recents[0].outcome,
+            bmphone_storage::CallOutcomeRecord::AnsweredElsewhere
+        );
+        assert_eq!(
+            snap.recents[0].end_reason.as_deref(),
+            Some("Answered elsewhere")
+        );
 
         drop(ctrl);
         let _ = std::fs::remove_dir_all(&dir);

@@ -55,6 +55,9 @@ fn format_compact_outcome(entry: &CallHistoryEntry) -> String {
             format!("{dur} · {why}")
         }
         CallOutcomeRecord::Missed => custom_reason.unwrap_or("Missed").to_string(),
+        CallOutcomeRecord::AnsweredElsewhere => {
+            custom_reason.unwrap_or("Answered elsewhere").to_string()
+        }
         CallOutcomeRecord::Declined => custom_reason.unwrap_or("Declined").to_string(),
         CallOutcomeRecord::Failed {
             status_code,
@@ -257,6 +260,9 @@ impl BmphoneApp {
                                 }
                             }
                             CallOutcomeRecord::Missed => (ph::PHONE_INCOMING, pal.red_danger),
+                            CallOutcomeRecord::AnsweredElsewhere => {
+                                (ph::PHONE_INCOMING, pal.fg_muted)
+                            }
                             CallOutcomeRecord::Declined => (ph::PHONE_X, pal.red_danger),
                             CallOutcomeRecord::Failed {
                                 status_code,

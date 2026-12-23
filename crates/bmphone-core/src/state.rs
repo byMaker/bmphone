@@ -191,21 +191,23 @@ pub struct LastCallOutcome {
     pub ended_at_epoch_ms: u64,
 }
 
-/// High-level Busy Lamp Field (RFC 4235) presence status for a monitored directory contact.
+/// High-level Busy Lamp Field (RFC 4235 / RFC 3863 PIDF) status for a monitored directory contact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContactBlfStatus {
     Idle,
     Ringing,
     Busy,
     Offline,
+    Unavailable,
 }
 
-/// Snapshot of live RFC 4235 BLF dialog state for a contact with `blf_enabled == true`.
+/// Snapshot of live BLF dialog and companion PIDF presence state for a contact with `blf_enabled == true`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactBlfSummary {
     pub status: ContactBlfStatus,
     pub account_id: AccountId,
     pub remote_party: Option<String>,
+    pub note: Option<String>,
 }
 
 /// Complete immutable snapshot rendered by `bmphone-app`.

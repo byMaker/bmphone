@@ -682,6 +682,7 @@ pub enum CallDirectionRecord {
 pub enum CallOutcomeRecord {
     Answered,
     Missed,
+    AnsweredElsewhere,
     Declined,
     Failed {
         status_code: Option<u16>,
@@ -1186,5 +1187,13 @@ mod tests {
 
         acc.pickup_prefix = "** 1".to_string();
         assert!(acc.validate().is_err());
+
+        let ae_json = serde_json::to_string(&CallOutcomeRecord::AnsweredElsewhere)
+            .expect("serialize AnsweredElsewhere");
+        assert!(ae_json.contains("answered_elsewhere"));
+        let ae_roundtrip: CallOutcomeRecord =
+            serde_json::from_str(&ae_json).expect("deserialize AnsweredElsewhere");
+        assert_eq!(ae_roundtrip, CallOutcomeRecord::AnsweredElsewhere);
+        assert!(!ae_roundtrip.is_missed());
     }
 }

@@ -804,7 +804,7 @@ impl BmphoneApp {
         let pal = self.palette;
         let bullets = [
             "SIP Line — Pins the contact to a specific PBX account (hides Default Line).",
-            "Badges — Idle (green), Ringing (amber), Busy (red), Offline (gray).",
+            "Badges — Idle (green), Ringing (amber), Busy (red), Offline (gray), N/A (no hint or denied).",
             "Pickup — Shows a Pickup button while ringing (** prefix or SIP Replaces).",
         ];
         if help_popover(
@@ -1071,7 +1071,7 @@ fn render_contact_directory_row(
                         ContactBlfStatus::Idle => (
                             pal.green_online,
                             "Idle",
-                            "BLF: Idle (available)".to_string(),
+                            "BLF: Idle (registered & available)".to_string(),
                         ),
                         ContactBlfStatus::Ringing => {
                             let msg = match blf.remote_party.as_deref() {
@@ -1081,17 +1081,31 @@ fn render_contact_directory_row(
                             (pal.amber_warn, "Ringing", msg)
                         }
                         ContactBlfStatus::Busy => {
-                            let msg = match blf.remote_party.as_deref() {
-                                Some(rp) => format!("BLF: Busy — In call with {rp}"),
-                                None => "BLF: Busy (in call)".to_string(),
+                            let msg = if let Some(rp) = blf.remote_party.as_deref() {
+                                format!("BLF: Busy — In call with {rp}")
+                            } else if let Some(n) = blf.note.as_deref() {
+                                format!("BLF: Busy — {n}")
+                            } else {
+                                "BLF: Busy (in call)".to_string()
                             };
                             (pal.red_danger, "Busy", msg)
                         }
-                        ContactBlfStatus::Offline => (
-                            pal.fg_muted,
-                            "Offline",
-                            "BLF: Offline (waiting for SIP presence)".to_string(),
-                        ),
+                        ContactBlfStatus::Offline => {
+                            let msg = match blf.note.as_deref() {
+                                Some(n) => format!("BLF: Offline ({n})"),
+                                None => "BLF: Offline (waiting for PBX status)".to_string(),
+                            };
+                            (pal.fg_muted, "Offline", msg)
+                        }
+                        ContactBlfStatus::Unavailable => {
+                            let msg = match blf.note.as_deref() {
+                                Some(n) => {
+                                    format!("BLF: N/A — Not permitted or no hint on PBX ({n})")
+                                }
+                                None => "BLF: N/A — Not permitted or no hint on PBX".to_string(),
+                            };
+                            (pal.fg_muted, "N/A", msg)
+                        }
                     };
 
                     let line1_h = 20.0;
@@ -1135,19 +1149,20 @@ fn render_contact_directory_row(
                         Stroke::new(1.0_f32, border),
                         StrokeKind::Inside,
                     );
-                    let dot_r = if blf.status == ContactBlfStatus::Ringing {
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_millis(120));
-                        let t = ui.input(|i| i.time);
-                        2.8 + 0.7 * ((t * 6.0).sin() as f32 * 0.5 + 0.5)
+                    let dot_center = Pos2::new(badge_rect.left() + 8.0, badge_rect.center().y);
+                    if blf.status == ContactBlfStatus::Unavailable {
+                        painter.circle_stroke(dot_center, 2.6, Stroke::new(1.1_f32, dot_color));
                     } else {
-                        2.9
-                    };
-                    painter.circle_filled(
-                        Pos2::new(badge_rect.left() + 8.0, badge_rect.center().y),
-                        dot_r,
-                        dot_color,
-                    );
+                        let dot_r = if blf.status == ContactBlfStatus::Ringing {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(120));
+                            let t = ui.input(|i| i.time);
+                            2.8 + 0.7 * ((t * 6.0).sin() as f32 * 0.5 + 0.5)
+                        } else {
+                            2.9
+                        };
+                        painter.circle_filled(dot_center, dot_r, dot_color);
+                    }
                     painter.galley(
                         Pos2::new(
                             badge_rect.left() + 14.0,

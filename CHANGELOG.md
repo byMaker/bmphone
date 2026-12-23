@@ -5,6 +5,18 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-23
+
+### Added
+- **Hybrid BLF + PIDF Presence (`Event: dialog` + `Event: presence`) & PBX Subscription ACL (`bmsip v0.20.1`, `bmphone-core`, `bmphone-app`):**
+  - Upgraded `bmsip` (`bmsip-core`, `bmsip-media`, `bmsip-engine`) to `v0.20.1` (`20971ac`) for RFC 3863/4480 PIDF/RPID presence companionship, ACL-aware `BlfStatus::Unavailable` with RFC 6665 backoff/halt rules, silent `489` fallback to pure `Event: dialog`, and graceful Digest `401`/`407` de-REGISTER drain on account disable/shutdown.
+  - `bmphone-core`: added `ContactBlfStatus::Unavailable` and `note: Option<String>` on `ContactBlfSummary`, mapping unregistered peers (`<basic>closed</basic>`) to `Offline` and denied/missing-hint subscriptions (`403`/`404`/`rejected`/`noresource`) to `Unavailable` with PBX reason text.
+  - `bmphone-app`: rendered a muted hollow-ring `N/A` pill badge (`○ N/A`) distinct from filled-dot `Offline` (`● Offline`) without adding extra editor inputs, showing detailed PBX reason tooltips and updating the BLF help popover.
+- **RFC 3326 `AnsweredElsewhere` Call Outcome (`bmphone-storage`, `bmphone-core`, `bmphone-app`):**
+  - Added `CallOutcomeRecord::AnsweredElsewhere` (`is_missed() == false`) so unanswered inbound calls cancelled with `SIP;cause=200` or `Q.850;cause=26` (e.g., answered on another phone or picked up via BLF) suppress missed-call notifications, unread badge increments, and red missed modals, appearing neutrally as `"Answered elsewhere"` in call history.
+- **Expanded 3-PBX Live Verification (`bmphone-core`):**
+  - Extended `multi_account_integration.rs` to verify unregistered Asterisk hints (`1004` → `Offline`), missing hints (`9999` → `Unavailable`), instant `Offline` → `Idle` transitions on account disable/re-enable, Kamailio `489 Bad Event` fallback, FreeSWITCH `710` presence transitions, and `AnsweredElsewhere` across Asterisk and FreeSWITCH pickups.
+
 ## [0.10.0] - 2026-12-03
 
 ### Added

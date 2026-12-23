@@ -100,6 +100,7 @@ pub(crate) fn classify_terminal_call_state(
     was_connected: bool,
     direction: CallDirectionRecord,
     locally_declined: bool,
+    answered_elsewhere: bool,
     locally_cancelled: bool,
     status_code: Option<u16>,
     reason: &str,
@@ -108,7 +109,7 @@ pub(crate) fn classify_terminal_call_state(
         return Some(TerminalCallState::Ended);
     }
     if direction == CallDirectionRecord::Inbound {
-        return if locally_declined {
+        return if locally_declined || answered_elsewhere {
             None
         } else {
             Some(TerminalCallState::Missed)
@@ -132,6 +133,7 @@ pub(super) fn describe_call_end_reason(
     was_connected: bool,
     direction: CallDirectionRecord,
     locally_declined: bool,
+    answered_elsewhere: bool,
     locally_cancelled: bool,
     locally_hung_up: bool,
     status_code: Option<u16>,
@@ -154,6 +156,8 @@ pub(super) fn describe_call_end_reason(
     if direction == CallDirectionRecord::Inbound {
         return if locally_declined {
             "Declined".to_string()
+        } else if answered_elsewhere {
+            "Answered elsewhere".to_string()
         } else {
             "Missed".to_string()
         };
@@ -195,6 +199,7 @@ mod tests {
                 CallDirectionRecord::Outbound,
                 false,
                 false,
+                false,
                 true,
                 Some(200),
                 "BYE"
@@ -208,6 +213,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 Some(200),
                 "Remote BYE"
             ),
@@ -216,7 +222,21 @@ mod tests {
         assert_eq!(
             describe_call_end_reason(
                 false,
+                CallDirectionRecord::Inbound,
+                false,
+                true,
+                false,
+                false,
+                Some(487),
+                "Request Terminated"
+            ),
+            "Answered elsewhere"
+        );
+        assert_eq!(
+            describe_call_end_reason(
+                false,
                 CallDirectionRecord::Outbound,
+                false,
                 false,
                 false,
                 false,
@@ -229,6 +249,7 @@ mod tests {
             describe_call_end_reason(
                 false,
                 CallDirectionRecord::Outbound,
+                false,
                 false,
                 true,
                 false,
@@ -247,6 +268,7 @@ mod tests {
                 CallDirectionRecord::Outbound,
                 false,
                 false,
+                false,
                 Some(200),
                 "BYE"
             ),
@@ -256,6 +278,7 @@ mod tests {
             classify_terminal_call_state(
                 false,
                 CallDirectionRecord::Outbound,
+                false,
                 false,
                 true,
                 Some(487),
@@ -269,6 +292,7 @@ mod tests {
                 CallDirectionRecord::Inbound,
                 true,
                 false,
+                false,
                 Some(603),
                 "Decline"
             ),
@@ -278,6 +302,19 @@ mod tests {
             classify_terminal_call_state(
                 false,
                 CallDirectionRecord::Inbound,
+                false,
+                true,
+                false,
+                Some(487),
+                "Request Terminated"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_terminal_call_state(
+                false,
+                CallDirectionRecord::Inbound,
+                false,
                 false,
                 false,
                 Some(487),
@@ -291,6 +328,7 @@ mod tests {
                 CallDirectionRecord::Outbound,
                 false,
                 false,
+                false,
                 Some(486),
                 "Busy Here"
             ),
@@ -300,6 +338,7 @@ mod tests {
             classify_terminal_call_state(
                 false,
                 CallDirectionRecord::Outbound,
+                false,
                 false,
                 false,
                 Some(600),
@@ -313,6 +352,7 @@ mod tests {
                 CallDirectionRecord::Outbound,
                 false,
                 false,
+                false,
                 Some(408),
                 "Request Timeout"
             ),
@@ -322,6 +362,7 @@ mod tests {
             classify_terminal_call_state(
                 false,
                 CallDirectionRecord::Outbound,
+                false,
                 false,
                 false,
                 Some(603),
@@ -336,6 +377,7 @@ mod tests {
                     CallDirectionRecord::Outbound,
                     false,
                     false,
+                    false,
                     Some(code),
                     "Unavailable"
                 ),
@@ -348,6 +390,7 @@ mod tests {
                 CallDirectionRecord::Outbound,
                 false,
                 false,
+                false,
                 Some(500),
                 "Server Internal Error"
             ),
@@ -357,6 +400,7 @@ mod tests {
             classify_terminal_call_state(
                 false,
                 CallDirectionRecord::Outbound,
+                false,
                 false,
                 false,
                 None,

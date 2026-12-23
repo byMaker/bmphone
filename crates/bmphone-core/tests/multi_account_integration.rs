@@ -1379,8 +1379,10 @@ fn live_all_three_pbx_blf_dialog_presence_and_pickup() {
         SipTransportKind::Udp,
     );
 
+    let cid_ast_1004 = upsert_blf_contact(&mut watcher, "ast-1004", "Ast Unreg", "1004", &w_ast);
     let cid_ast_1002 = upsert_blf_contact(&mut watcher, "ast-1002", "Ast 1002", "1002", &w_ast);
     let cid_ast_610 = upsert_blf_contact(&mut watcher, "ast-610", "Ast BLF Sim", "610", &w_ast);
+    let cid_ast_9999 = upsert_blf_contact(&mut watcher, "ast-9999", "Ast Missing", "9999", &w_ast);
     let cid_fs_1002 = upsert_blf_contact(&mut watcher, "fs-1002", "FS 1002", "1002", &w_fs);
     let cid_fs_710 = upsert_blf_contact(&mut watcher, "fs-710", "FS BLF Sim", "710", &w_fs);
     let cid_kam_1002 = upsert_blf_contact(&mut watcher, "kam-1002", "Kam 1002", "1002", &w_kam);
@@ -1395,14 +1397,19 @@ fn live_all_three_pbx_blf_dialog_presence_and_pickup() {
                         && c.snapshot().accounts.iter().all(|a| {
                             matches!(a.status, AccountRegistrationStatus::Registered { .. })
                         })
-                }) && blf_status(ctrls[0], &cid_ast_1002) == Some(ContactBlfStatus::Idle)
+                }) && blf_status(ctrls[0], &cid_ast_1004) == Some(ContactBlfStatus::Offline)
+                    && blf_status(ctrls[0], &cid_ast_1002) == Some(ContactBlfStatus::Idle)
                     && blf_status(ctrls[0], &cid_ast_610) == Some(ContactBlfStatus::Idle)
+                    && blf_status(ctrls[0], &cid_ast_9999) == Some(ContactBlfStatus::Unavailable)
                     && blf_status(ctrls[0], &cid_fs_1002) == Some(ContactBlfStatus::Idle)
-                    && blf_status(ctrls[0], &cid_fs_710) == Some(ContactBlfStatus::Idle)
+                    && matches!(
+                        blf_status(ctrls[0], &cid_fs_710),
+                        Some(ContactBlfStatus::Offline | ContactBlfStatus::Idle)
+                    )
                     && blf_status(ctrls[0], &cid_kam_1002) == Some(ContactBlfStatus::Idle)
             }
         ),
-        "expected all 9 lab accounts registered and all 5 BLF targets Idle:\nwatch={:?}\nlogs:\n{}",
+        "expected all 9 lab accounts registered and initial BLF/PIDF states:\nwatch={:?}\nlogs:\n{}",
         watcher.snapshot().contact_blf,
         watcher.log_buffer().export_text(LogLevel::Info)
     );
@@ -1488,6 +1495,16 @@ fn live_all_three_pbx_blf_dialog_presence_and_pickup() {
         caller.snapshot().active_calls,
         watcher.snapshot().contact_blf.get(&cid_ast_1002)
     );
+    assert_eq!(
+        callee.snapshot().unread_missed_calls,
+        0,
+        "Asterisk pickup CANCEL (RFC 3326) must not mark callee as Missed"
+    );
+    assert_eq!(
+        callee.snapshot().recents.first().map(|r| &r.outcome),
+        Some(&CallOutcomeRecord::AnsweredElsewhere),
+        "expected Asterisk pickup CANCEL to record AnsweredElsewhere on callee"
+    );
 
     // Asterisk Busy check (`1003` -> `1002`, `1002` answers).
     caller
@@ -1545,6 +1562,38 @@ fn live_all_three_pbx_blf_dialog_presence_and_pickup() {
                 && blf_status(ctrls[0], &cid_ast_1002) == Some(ContactBlfStatus::Idle)
         }
     ));
+
+    // Verify graceful Digest de-REGISTER on account disable immediately transitions peer BLF to Offline.
+    callee
+        .handle_command(UiCommand::SetAccountEnabled {
+            account_id: e_ast.clone(),
+            enabled: false,
+        })
+        .expect("disable ast callee");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(6),
+            |ctrls| blf_status(ctrls[0], &cid_ast_1002) == Some(ContactBlfStatus::Offline)
+        ),
+        "expected disabling Asterisk 1002 to immediately transition BLF to Offline, got {:?}",
+        watcher.snapshot().contact_blf.get(&cid_ast_1002)
+    );
+    callee
+        .handle_command(UiCommand::SetAccountEnabled {
+            account_id: e_ast.clone(),
+            enabled: true,
+        })
+        .expect("re-enable ast callee");
+    assert!(
+        wait_until_all(
+            &mut [&mut watcher, &mut callee, &mut caller],
+            Duration::from_secs(8),
+            |ctrls| blf_status(ctrls[0], &cid_ast_1002) == Some(ContactBlfStatus::Idle)
+        ),
+        "expected re-enabling Asterisk 1002 to return BLF to Idle, got {:?}",
+        watcher.snapshot().contact_blf.get(&cid_ast_1002)
+    );
 
     // -------------------------------------------------------------------------
     // 2. Asterisk Solo BLF Simulator (*610 -> 610 Ringing -> Pickup **610 -> Busy -> Hangup -> Idle).
@@ -1661,6 +1710,14 @@ fn live_all_three_pbx_blf_dialog_presence_and_pickup() {
         caller.snapshot().active_calls
     );
     let fs_pick_call = watcher.snapshot().active_calls[0].call_id.clone();
+    // Allow SIP ACK / bridge state on FreeSWITCH to settle cleanly before hanging up the picked-up leg.
+    let settle_until = Instant::now() + Duration::from_millis(120);
+    while Instant::now() < settle_until {
+        watcher.tick();
+        callee.tick();
+        caller.tick();
+        thread::sleep(Duration::from_millis(15));
+    }
     watcher
         .handle_command(UiCommand::Hangup {
             account_id: w_fs.clone(),
@@ -1684,6 +1741,16 @@ fn live_all_three_pbx_blf_dialog_presence_and_pickup() {
         caller.snapshot().active_calls,
         watcher.snapshot().contact_blf.get(&cid_fs_1002),
         watcher.log_buffer().export_text(LogLevel::Info)
+    );
+    assert_eq!(
+        callee.snapshot().unread_missed_calls,
+        0,
+        "FreeSWITCH pickup CANCEL (RFC 3326) must not mark callee as Missed"
+    );
+    assert_eq!(
+        callee.snapshot().recents.first().map(|r| &r.outcome),
+        Some(&CallOutcomeRecord::AnsweredElsewhere),
+        "expected FreeSWITCH pickup CANCEL to record AnsweredElsewhere on callee"
     );
 
     // FreeSWITCH Busy check (`1003` -> `1002`, `1002` answers).
@@ -1801,7 +1868,7 @@ fn live_all_three_pbx_blf_dialog_presence_and_pickup() {
                     && blf_status(ctrls[0], &cid_fs_710) == Some(ContactBlfStatus::Idle)
             }
         ),
-        "expected FreeSWITCH BLF 710 to return to Idle, got {:?}",
+        "expected FreeSWITCH BLF 710 to return to Idle (mod_sofia Available), got {:?}",
         watcher.snapshot().contact_blf.get(&cid_fs_710)
     );
 
@@ -1911,9 +1978,12 @@ fn live_freeswitch_udp_ip_blf_710() {
     assert!(
         wait_until(&mut ctrl, Duration::from_secs(10), |c| {
             c.snapshot().online_account_count == 1
-                && blf_status(c, &cid_710) == Some(ContactBlfStatus::Idle)
+                && matches!(
+                    blf_status(c, &cid_710),
+                    Some(ContactBlfStatus::Offline | ContactBlfStatus::Idle)
+                )
         }),
-        "expected FreeSWITCH IP+UDP BLF 710 to become Idle; blf={:?}\nlogs:\n{}",
+        "expected FreeSWITCH IP+UDP BLF 710 initial status; blf={:?}\nlogs:\n{}",
         ctrl.snapshot().contact_blf.get(&cid_710),
         ctrl.log_buffer().export_text(LogLevel::Info)
     );
@@ -1961,7 +2031,7 @@ fn live_freeswitch_udp_ip_blf_710() {
             c.snapshot().active_calls.is_empty()
                 && blf_status(c, &cid_710) == Some(ContactBlfStatus::Idle)
         }),
-        "expected FreeSWITCH IP+UDP BLF 710 back to Idle; blf={:?}",
+        "expected FreeSWITCH IP+UDP BLF 710 back to Idle (mod_sofia Available); blf={:?}",
         ctrl.snapshot().contact_blf.get(&cid_710)
     );
 

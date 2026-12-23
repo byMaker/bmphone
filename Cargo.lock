@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-app"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bmphone-core",
  "eframe",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-audio"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "aec3",
  "bmsip-engine",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bmphone-audio",
  "bmphone-platform",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-platform"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ab_glyph",
  "ctrlc",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "bmphone-storage"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -453,13 +453,13 @@ dependencies = [
 
 [[package]]
 name = "bmsip-core"
-version = "0.18.0"
-source = "git+https://github.com/byMaker/bmsip.git?rev=749fe69ce5eb156aa28078bef15543e618180da8#749fe69ce5eb156aa28078bef15543e618180da8"
+version = "0.20.1"
+source = "git+https://github.com/byMaker/bmsip.git?rev=20971ac5e988299d60b13d263a07c4fa9b93cf28#20971ac5e988299d60b13d263a07c4fa9b93cf28"
 
 [[package]]
 name = "bmsip-engine"
-version = "0.18.0"
-source = "git+https://github.com/byMaker/bmsip.git?rev=749fe69ce5eb156aa28078bef15543e618180da8#749fe69ce5eb156aa28078bef15543e618180da8"
+version = "0.20.1"
+source = "git+https://github.com/byMaker/bmsip.git?rev=20971ac5e988299d60b13d263a07c4fa9b93cf28#20971ac5e988299d60b13d263a07c4fa9b93cf28"
 dependencies = [
  "bmsip-core",
  "bmsip-media",
@@ -471,8 +471,8 @@ dependencies = [
 
 [[package]]
 name = "bmsip-media"
-version = "0.18.0"
-source = "git+https://github.com/byMaker/bmsip.git?rev=749fe69ce5eb156aa28078bef15543e618180da8#749fe69ce5eb156aa28078bef15543e618180da8"
+version = "0.20.1"
+source = "git+https://github.com/byMaker/bmsip.git?rev=20971ac5e988299d60b13d263a07c4fa9b93cf28#20971ac5e988299d60b13d263a07c4fa9b93cf28"
 dependencies = [
  "bmsip-core",
 ]
