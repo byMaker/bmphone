@@ -564,13 +564,21 @@ fn multi_pbx_freeswitch_and_kamailio_proxy_routing_and_srtp_if_lab_available() {
     }
 
     assert!(
+        wait_until(&mut controller, Duration::from_secs(6), |c| {
+            c.snapshot()
+                .recents
+                .iter()
+                .filter(|r| r.outcome == CallOutcomeRecord::Answered)
+                .count()
+                >= 6
+        }),
+        "expected all 6 answered calls to flush into recents after background BYE completion; got {}",
         controller
             .snapshot()
             .recents
             .iter()
             .filter(|r| r.outcome == CallOutcomeRecord::Answered)
             .count()
-            >= 6
     );
 
     controller.handle_command(UiCommand::Shutdown).unwrap();

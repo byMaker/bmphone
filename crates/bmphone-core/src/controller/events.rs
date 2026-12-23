@@ -144,6 +144,7 @@ impl PhoneController {
                     remote_hold: false,
                     started_at_epoch_ms: now_epoch_ms(),
                     connected_at_epoch_ms: None,
+                    hangup_at_epoch_ms: None,
                     negotiated_codec: None,
                     srtp_active: srtp_configured,
                     locally_declined: false,
@@ -249,6 +250,7 @@ impl PhoneController {
                     remote_hold: false,
                     started_at_epoch_ms: now_ms,
                     connected_at_epoch_ms: None,
+                    hangup_at_epoch_ms: None,
                     negotiated_codec: None,
                     srtp_active: srtp_configured,
                     locally_declined: false,
@@ -370,59 +372,103 @@ impl PhoneController {
                     self.focused_call = None;
                 }
 
-                if !black_box_json.is_empty() {
-                    self.cache_black_box(account_id.clone(), call_id.clone(), black_box_json);
-                }
-
-                if let Some(pos) = self
+                let (finished_opt, was_closing_locally) = if let Some(pos) = self
                     .calls
                     .iter()
                     .position(|c| &c.account_id == account_id && c.call_id == call_id)
                 {
-                    let finished = self.calls.remove(pos);
+                    (Some(self.calls.remove(pos)), false)
+                } else if let Some(pos) = self
+                    .closing_calls
+                    .iter()
+                    .position(|c| &c.account_id == account_id && c.call_id == call_id)
+                {
+                    (Some(self.closing_calls.remove(pos)), true)
+                } else {
+                    (None, false)
+                };
+
+                let now_ms = now_epoch_ms();
+                if !black_box_json.is_empty() {
+                    let lower_reason = reason.to_ascii_lowercase();
+                    let is_abnormal_teardown = if let Some(ref fin) = finished_opt {
+                        let local_or_connected = fin.locally_cancelled
+                            || fin.locally_hung_up
+                            || fin.connected_at_epoch_ms.is_some();
+                        (status_code == Some(408) && local_or_connected)
+                            || (lower_reason.contains("timeout")
+                                && (local_or_connected
+                                    || lower_reason.contains("cancel")
+                                    || lower_reason.contains("bye")
+                                    || lower_reason.contains("ack")))
+                    } else {
+                        false
+                    };
+                    if is_abnormal_teardown {
+                        if let Ok(saved) =
+                            self.storage
+                                .save_black_box_trace(&call_id, now_ms, &black_box_json)
+                        {
+                            self.logs.push(
+                                LogLevel::Warn,
+                                "DIAG",
+                                format!(
+                                    "Auto-saved Black-Box JSON for abnormal call teardown ({reason}) to {}",
+                                    saved.display()
+                                ),
+                            );
+                        }
+                    }
+                    self.cache_black_box(account_id.clone(), call_id.clone(), black_box_json);
+                }
+
+                if let Some(finished) = finished_opt {
                     if self.calls.is_empty() {
                         self.audio_hub.set_muted(false);
                     }
-                    let now_ms = now_epoch_ms();
                     let was_connected = finished.connected_at_epoch_ms.is_some();
-                    if self.preferences.audio.end_tone_enabled
+                    if !was_closing_locally
+                        && self.preferences.audio.end_tone_enabled
                         && (was_connected || finished.direction == CallDirectionRecord::Outbound)
                     {
                         if let Some(rt) = &self.audio_runtime {
                             rt.play_call_end_tone();
                         }
                     }
+                    let effective_end_ms = finished.hangup_at_epoch_ms.unwrap_or(now_ms);
                     let duration_secs = finished
                         .connected_at_epoch_ms
-                        .map(|conn| (now_ms.saturating_sub(conn) / 1_000) as u32)
+                        .map(|conn| (effective_end_ms.saturating_sub(conn) / 1_000) as u32)
                         .unwrap_or(0);
 
-                    if let Some(term_state) = classify_terminal_call_state(
-                        was_connected,
-                        finished.direction,
-                        finished.locally_declined,
-                        answered_elsewhere,
-                        finished.locally_cancelled,
-                        status_code,
-                        &reason,
-                    ) {
-                        if self.calls.is_empty()
-                            || (!was_connected && term_state != TerminalCallState::Cancelled)
-                        {
-                            self.outcome_seq = self.outcome_seq.saturating_add(1);
-                            self.last_call_outcome = Some(LastCallOutcome {
-                                seq: self.outcome_seq,
-                                account_id: finished.account_id.clone(),
-                                account_label: finished.account_label.clone(),
-                                peer_display: finished.peer_display.clone(),
-                                peer_target: finished.peer_target.clone(),
-                                direction: finished.direction,
-                                state: term_state,
-                                status_code,
-                                reason: reason.clone(),
-                                duration_secs,
-                                ended_at_epoch_ms: now_ms,
-                            });
+                    if !was_closing_locally {
+                        if let Some(term_state) = classify_terminal_call_state(
+                            was_connected,
+                            finished.direction,
+                            finished.locally_declined,
+                            answered_elsewhere,
+                            finished.locally_cancelled,
+                            status_code,
+                            &reason,
+                        ) {
+                            if self.calls.is_empty()
+                                || (!was_connected && term_state != TerminalCallState::Cancelled)
+                            {
+                                self.outcome_seq = self.outcome_seq.saturating_add(1);
+                                self.last_call_outcome = Some(LastCallOutcome {
+                                    seq: self.outcome_seq,
+                                    account_id: finished.account_id.clone(),
+                                    account_label: finished.account_label.clone(),
+                                    peer_display: finished.peer_display.clone(),
+                                    peer_target: finished.peer_target.clone(),
+                                    direction: finished.direction,
+                                    state: term_state,
+                                    status_code,
+                                    reason: reason.clone(),
+                                    duration_secs,
+                                    ended_at_epoch_ms: effective_end_ms,
+                                });
+                            }
                         }
                     }
 
@@ -485,6 +531,20 @@ impl PhoneController {
                                 .notify_missed_call(&caller, &finished.account_label);
                             self.unread_missed_calls = self.unread_missed_calls.saturating_add(1);
                             CallOutcomeRecord::Missed
+                        }
+                    } else if finished.locally_cancelled {
+                        let norm_code = match status_code {
+                            Some(408) | None => Some(487),
+                            other => other,
+                        };
+                        let norm_reason = if status_code == Some(408) || status_code.is_none() {
+                            "Request Terminated".to_string()
+                        } else {
+                            reason.clone()
+                        };
+                        CallOutcomeRecord::Failed {
+                            status_code: norm_code,
+                            reason: norm_reason,
                         }
                     } else {
                         CallOutcomeRecord::Failed {
@@ -565,10 +625,8 @@ impl PhoneController {
                     if let Ok((target_uri, canonical)) =
                         resolve_dial_target_uri(&refer_to, &profile)
                     {
+                        let _ = self.initiate_local_hangup(account_id, &call_id);
                         if let Some(running) = self.engines.get_mut(account_id) {
-                            let _ = running
-                                .engine
-                                .send_command(EngineCommand::Hangup { call_id });
                             let _ = running
                                 .engine
                                 .send_command(EngineCommand::Dial { target_uri });
@@ -609,11 +667,7 @@ impl PhoneController {
                     format!("Transfer status for {call_id}: {status_code} {reason}"),
                 );
                 if terminated && (200..300).contains(&status_code) {
-                    if let Some(running) = self.engines.get(account_id) {
-                        let _ = running
-                            .engine
-                            .send_command(EngineCommand::Hangup { call_id });
-                    }
+                    let _ = self.initiate_local_hangup(account_id, &call_id);
                 }
             }
             EngineEvent::DtmfReceived { call_id, digit } => {

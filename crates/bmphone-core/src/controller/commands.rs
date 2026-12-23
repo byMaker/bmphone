@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use bmphone_platform::LogLevel;
 use bmphone_storage::{
-    AccountProfile, CallDirectionRecord, ContactId, DtmfMode, VoicemailMwiPolicy, MAX_SIP_ACCOUNTS,
+    AccountId, AccountProfile, CallDirectionRecord, ContactId, DtmfMode, VoicemailMwiPolicy,
+    MAX_SIP_ACCOUNTS,
 };
 use bmsip_engine::EngineCommand;
 use bmsip_media::DtmfDigit;
@@ -21,6 +22,74 @@ use super::events::{append_dtmf_char, now_epoch_ms};
 use super::{PendingOutboundMeta, PhoneController};
 
 impl PhoneController {
+    pub(super) fn initiate_local_hangup(
+        &mut self,
+        account_id: &AccountId,
+        call_id: &str,
+    ) -> Result<(), CoreError> {
+        let now_ms = now_epoch_ms();
+        let mut play_end_tone = false;
+
+        if let Some(pos) = self
+            .calls
+            .iter()
+            .position(|c| &c.account_id == account_id && c.call_id == call_id)
+        {
+            let mut call = self.calls.remove(pos);
+            call.hangup_at_epoch_ms = Some(now_ms);
+            let was_connected = call.connected_at_epoch_ms.is_some();
+            if was_connected {
+                call.locally_hung_up = true;
+            } else {
+                match call.direction {
+                    CallDirectionRecord::Inbound => {
+                        call.locally_declined = true;
+                    }
+                    CallDirectionRecord::Outbound => {
+                        call.locally_cancelled = true;
+                    }
+                }
+            }
+            play_end_tone = self.preferences.audio.end_tone_enabled
+                && (was_connected || call.direction == CallDirectionRecord::Outbound);
+            if self.closing_calls.len() >= super::MAX_CLOSING_CALLS {
+                self.closing_calls.remove(0);
+            }
+            self.closing_calls.push(call);
+        }
+
+        self.notifications
+            .dismiss_incoming_call(account_id.as_str(), call_id);
+        self.audio_hub
+            .release_focus_if_matches(account_id.as_str(), call_id);
+        if self
+            .focused_call
+            .as_ref()
+            .is_some_and(|(a, c)| a == account_id && c == call_id)
+        {
+            self.focused_call = None;
+        }
+        if self.calls.is_empty() {
+            self.audio_hub.set_muted(false);
+        } else if self.calls.len() == 1 && self.focused_call.is_none() {
+            let rem_acc = self.calls[0].account_id.clone();
+            let rem_cid = self.calls[0].call_id.clone();
+            self.grant_audio_focus(&rem_acc, &rem_cid);
+        }
+        if play_end_tone {
+            if let Some(rt) = &self.audio_runtime {
+                rt.play_call_end_tone();
+            }
+        }
+
+        if let Some(running) = self.engines.get(account_id) {
+            running.engine.send_command(EngineCommand::Hangup {
+                call_id: call_id.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn handle_command(&mut self, command: UiCommand) -> Result<Option<PathBuf>, CoreError> {
         let res = self.dispatch_command(command);
         self.sync_audio_call_state();
@@ -512,31 +581,7 @@ impl PhoneController {
                 account_id,
                 call_id,
             } => {
-                if let Some(call) = self
-                    .calls
-                    .iter_mut()
-                    .find(|c| c.account_id == account_id && c.call_id == call_id)
-                {
-                    if call.connected_at_epoch_ms.is_some() {
-                        call.locally_hung_up = true;
-                    } else {
-                        match call.direction {
-                            CallDirectionRecord::Inbound => {
-                                call.locally_declined = true;
-                            }
-                            CallDirectionRecord::Outbound => {
-                                call.locally_cancelled = true;
-                            }
-                        }
-                    }
-                }
-                self.notifications
-                    .dismiss_incoming_call(account_id.as_str(), &call_id);
-                if let Some(running) = self.engines.get(&account_id) {
-                    running.engine.send_command(EngineCommand::Hangup {
-                        call_id: call_id.clone(),
-                    })?;
-                }
+                self.initiate_local_hangup(&account_id, &call_id)?;
                 Ok(None)
             }
             UiCommand::FocusCall {

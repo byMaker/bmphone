@@ -5,6 +5,15 @@ All notable changes to `bmphone` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] - 2026-12-23
+
+### Fixed
+- **Instant Local Hangup, Resilient `CANCEL`/`BYE` Teardown & Auto Black-Box Traces (`bmsip v0.20.2`, `bmphone-core`):**
+  - Upgraded `bmsip` (`bmsip-core`, `bmsip-media`, `bmsip-engine`) to `v0.20.2` (`f5fd03e`) for `CANCEL` final-response handling (`481`/`408` and `2xx`-without-`487` early-dialog `BYE` escalation), immediate RTP/RTCP teardown on `EngineCommand::Hangup` with preserved Black-Box RTP counters, and `35 s` draining of previous ephemeral UDP sockets on `NetworkChanged`.
+  - Decoupled local call hangup (`initiate_local_hangup`, `closing_calls`, `hangup_at_epoch_ms`) so `End Call` closes the active call card, releases audio focus, plays the end tone, and restores any held line immediately (`0 ms`) while `CANCEL`/`BYE` finishes asynchronously; normalized locally cancelled outbound calls ending in `408` timeout to clean `487 / "Cancelled"` in call history.
+  - Moved `last_route_ip` tracking onto each `RunningAccount` inside `probe_outbound_route_change`, rebinding only the specific account whose outbound route IP changed instead of cross-rebinding unrelated VPN, LAN, or Docker accounts.
+  - Automatically persists Flight Recorder Black-Box JSON snapshots to `diagnostics/` when a call terminates via abnormal signaling timeout (`CANCEL`/`BYE`/`ACK` timeout or `408` on locally ended/connected calls).
+
 ## [0.11.0] - 2026-12-23
 
 ### Added

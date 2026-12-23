@@ -192,6 +192,8 @@ impl PhoneController {
                         status: initial_status,
                         local_sip_addr: local_addr,
                         registrar_addr,
+                        last_route_ip: (!local_addr.ip().is_unspecified())
+                            .then_some(local_addr.ip()),
                         pending_outbound: VecDeque::new(),
                         subscribed_blf_targets: Vec::new(),
                     },
@@ -246,6 +248,7 @@ impl PhoneController {
                 .release_focus_if_matches(account_id.as_str(), cid);
         }
         self.calls.retain(|c| &c.account_id != account_id);
+        self.closing_calls.retain(|c| &c.account_id != account_id);
         if self.calls.is_empty() {
             self.audio_hub.set_muted(false);
         }
@@ -267,31 +270,65 @@ impl PhoneController {
             return;
         }
         self.last_route_probe_at = now;
-        let Some(reg_addr) = self.engines.values().next().map(|r| r.registrar_addr) else {
-            return;
-        };
-        let detected_ip = UdpSocket::bind((self.bind_ip, 0))
-            .and_then(|sock| {
-                sock.connect(reg_addr)?;
-                sock.local_addr().map(|a| a.ip())
-            })
-            .ok();
-        if let Some(new_ip) = detected_ip {
-            if let Some(old_ip) = self.last_route_ip {
-                if old_ip != new_ip {
-                    self.logs.push(
-                        LogLevel::Info,
-                        "NET",
-                        format!("Local route IP changed ({old_ip} -> {new_ip})"),
-                    );
-                    self.last_route_ip = Some(new_ip);
-                    self.reconnect_all_networks();
-                    self.sync_tray_state();
-                    return;
+
+        let targets: Vec<(AccountId, SocketAddr, Option<IpAddr>)> = self
+            .engines
+            .iter()
+            .map(|(id, r)| (id.clone(), r.registrar_addr, r.last_route_ip))
+            .collect();
+
+        let mut changed_accounts: Vec<(AccountId, IpAddr, IpAddr)> = Vec::new();
+        for (acc_id, reg_addr, prev_ip) in targets {
+            let detected_ip = UdpSocket::bind((self.bind_ip, 0))
+                .and_then(|sock| {
+                    sock.connect(reg_addr)?;
+                    sock.local_addr().map(|a| a.ip())
+                })
+                .ok();
+            if let Some(new_ip) = detected_ip {
+                if let Some(running) = self.engines.get_mut(&acc_id) {
+                    running.last_route_ip = Some(new_ip);
+                }
+                if let Some(old_ip) = prev_ip {
+                    if old_ip != new_ip {
+                        changed_accounts.push((acc_id, old_ip, new_ip));
+                    }
                 }
             }
-            self.last_route_ip = Some(new_ip);
         }
+
+        if changed_accounts.is_empty() {
+            return;
+        }
+
+        for (acc_id, old_ip, new_ip) in changed_accounts {
+            let label = self
+                .accounts
+                .iter()
+                .find(|a| a.id == acc_id)
+                .map(|a| a.label.clone())
+                .unwrap_or_else(|| acc_id.0.clone());
+            let expires_secs = self
+                .accounts
+                .iter()
+                .find(|a| a.id == acc_id)
+                .map_or(0, |a| a.expires_secs);
+            self.logs.push(
+                LogLevel::Info,
+                "NET",
+                format!("Local route IP changed for '{label}' ({old_ip} -> {new_ip})"),
+            );
+            if let Some(running) = self.engines.get(&acc_id) {
+                let _ = running.engine.send_command(EngineCommand::NetworkChanged {
+                    new_bind_ip: self.bind_ip,
+                    new_sip_port: 0,
+                });
+                if expires_secs > 0 {
+                    let _ = running.engine.send_command(EngineCommand::Register);
+                }
+            }
+        }
+        self.sync_tray_state();
     }
 
     pub(super) fn reconnect_single_account(

@@ -41,6 +41,7 @@ use crate::uri_util::{canonical_blf_key, resolve_dial_target_uri};
 use events::{format_dtmf_history, now_epoch_ms};
 
 pub(super) const MAX_CACHED_BLACK_BOXES: usize = 32;
+pub(super) const MAX_CLOSING_CALLS: usize = 16;
 const PREFERENCES_FLUSH_DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// Result emitted by [`spawn_custom_ringtone_picker_and_decode`] off the GUI thread.
@@ -145,6 +146,7 @@ pub(super) struct RunningAccount {
     pub(super) status: AccountRegistrationStatus,
     pub(super) local_sip_addr: SocketAddr,
     pub(super) registrar_addr: SocketAddr,
+    pub(super) last_route_ip: Option<IpAddr>,
     pub(super) pending_outbound: VecDeque<PendingOutboundMeta>,
     pub(super) subscribed_blf_targets: Vec<SipUri>,
 }
@@ -162,6 +164,7 @@ pub(super) struct TrackedCall {
     pub(super) remote_hold: bool,
     pub(super) started_at_epoch_ms: u64,
     pub(super) connected_at_epoch_ms: Option<u64>,
+    pub(super) hangup_at_epoch_ms: Option<u64>,
     pub(super) negotiated_codec: Option<String>,
     pub(super) srtp_active: bool,
     pub(super) locally_declined: bool,
@@ -206,6 +209,7 @@ pub struct PhoneController {
     pub(super) voicemail_states: HashMap<AccountId, AccountMwiState>,
     pub(super) blf_states: HashMap<(AccountId, String), StoredBlfState>,
     pub(super) calls: Vec<TrackedCall>,
+    pub(super) closing_calls: Vec<TrackedCall>,
     pub(super) focused_call: Option<(AccountId, String)>,
     pub(super) last_call_outcome: Option<LastCallOutcome>,
     pub(super) outcome_seq: u64,
@@ -214,7 +218,6 @@ pub struct PhoneController {
     pub(super) next_id_seq: u64,
     pub(super) last_audio_call_state: AudioCallState,
     pub(super) last_route_probe_at: Instant,
-    pub(super) last_route_ip: Option<IpAddr>,
     pub(super) unread_missed_calls: u32,
     pub(super) open_missed_history_requested: bool,
     pub(super) window_raise_requested: bool,
@@ -297,6 +300,7 @@ impl PhoneController {
             voicemail_states: HashMap::new(),
             blf_states: HashMap::new(),
             calls: Vec::new(),
+            closing_calls: Vec::new(),
             focused_call: None,
             last_call_outcome: None,
             outcome_seq: 0,
@@ -305,7 +309,6 @@ impl PhoneController {
             next_id_seq: 1,
             last_audio_call_state: AudioCallState::default(),
             last_route_probe_at: Instant::now(),
-            last_route_ip: None,
             unread_missed_calls: 0,
             open_missed_history_requested: false,
             window_raise_requested: false,
@@ -2081,6 +2084,196 @@ mod tests {
         assert_eq!(
             snap.recents[0].end_reason.as_deref(),
             Some("Answered elsewhere")
+        );
+
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_teardown_test_controller(tag: &str) -> (PhoneController, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "bmphone-{tag}-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let storage = StorageManager::new(dir.join("cfg"), dir.join("data"));
+        let deps = ControllerDeps {
+            storage,
+            credentials: Arc::new(bmphone_platform::InMemoryCredentialStore::default()),
+            logs: Arc::new(AppLogBuffer::default()),
+            audio_hub: Arc::new(SingleFocusAudioHub::new()),
+            audio_runtime: None,
+            tray: Arc::new(bmphone_platform::NoopTrayBackend),
+            notifications: Arc::new(bmphone_platform::NoopNotificationBackend),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        (PhoneController::boot(deps).expect("boot"), dir)
+    }
+
+    #[test]
+    fn local_hangup_immediately_removes_active_call_releases_focus_and_records_single_history_entry(
+    ) {
+        let (mut ctrl, dir) = make_teardown_test_controller("instant-hangup");
+        let acc_id = AccountId::new("work").expect("acc");
+        let acc = AccountProfile::new(acc_id.clone(), "Work", "1001", "127.0.0.1", "127.0.0.1");
+        ctrl.handle_command(UiCommand::UpsertAccount {
+            profile: acc,
+            password: None,
+        })
+        .expect("upsert");
+
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::OutboundCallStarted {
+                call_id: "c-fast".to_string(),
+            },
+        );
+        let connected_at = now_epoch_ms().saturating_sub(15_000);
+        ctrl.calls[0].connected_at_epoch_ms = Some(connected_at);
+        ctrl.calls[0].phase = CallLinePhase::Active;
+
+        ctrl.handle_command(UiCommand::Hangup {
+            account_id: acc_id.clone(),
+            call_id: "c-fast".to_string(),
+        })
+        .expect("hangup");
+
+        // Call disappears from active UI and focus is released at 0 ms.
+        assert!(ctrl.snapshot().active_calls.is_empty());
+        assert!(ctrl.focused_call.is_none());
+        assert_eq!(ctrl.closing_calls.len(), 1);
+        let frozen_hangup = ctrl.closing_calls[0].hangup_at_epoch_ms.expect("hangup ts");
+        // Simulate a 32 s network delay before CallTerminated arrives.
+        ctrl.closing_calls[0].hangup_at_epoch_ms = Some(frozen_hangup);
+        ctrl.closing_calls[0].connected_at_epoch_ms = Some(frozen_hangup.saturating_sub(15_000));
+
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::CallTerminated {
+                call_id: "c-fast".to_string(),
+                status_code: Some(200),
+                reason: "BYE".to_string(),
+                answered_elsewhere: false,
+                black_box_json: String::new(),
+            },
+        );
+        // Duplicate termination must not create a second history record.
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::CallTerminated {
+                call_id: "c-fast".to_string(),
+                status_code: Some(200),
+                reason: "BYE".to_string(),
+                answered_elsewhere: false,
+                black_box_json: String::new(),
+            },
+        );
+
+        let snap = ctrl.snapshot();
+        assert!(ctrl.closing_calls.is_empty());
+        assert!(snap.last_call_outcome.is_none());
+        assert_eq!(snap.recents.len(), 1);
+        assert_eq!(snap.recents[0].duration_secs, 15);
+        assert_eq!(snap.recents[0].end_reason.as_deref(), Some("Ended by you"));
+
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_cancel_ending_in_408_timeout_records_clean_cancelled_history_and_autosaves_black_box()
+    {
+        let (mut ctrl, dir) = make_teardown_test_controller("cancel-408");
+        let acc_id = AccountId::new("nova").expect("acc");
+        let acc = AccountProfile::new(acc_id.clone(), "Nova PBX", "36", "127.0.0.1", "127.0.0.1");
+        ctrl.handle_command(UiCommand::UpsertAccount {
+            profile: acc,
+            password: None,
+        })
+        .expect("upsert");
+
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::OutboundCallStarted {
+                call_id: "c-early".to_string(),
+            },
+        );
+        ctrl.calls[0].phase = CallLinePhase::EarlyMedia;
+
+        ctrl.handle_command(UiCommand::Hangup {
+            account_id: acc_id.clone(),
+            call_id: "c-early".to_string(),
+        })
+        .expect("hangup");
+        assert!(ctrl.snapshot().active_calls.is_empty());
+
+        ctrl.process_engine_event(
+            &acc_id,
+            EngineEvent::CallTerminated {
+                call_id: "c-early".to_string(),
+                status_code: Some(408),
+                reason: "CANCEL final response timeout".to_string(),
+                answered_elsewhere: false,
+                black_box_json: r#"{"call_id":"c-early","events":[]}"#.to_string(),
+            },
+        );
+
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.recents.len(), 1);
+        assert_eq!(
+            snap.recents[0].outcome,
+            bmphone_storage::CallOutcomeRecord::Failed {
+                status_code: Some(487),
+                reason: "Request Terminated".to_string(),
+            }
+        );
+        assert_eq!(snap.recents[0].end_reason.as_deref(), Some("Cancelled"));
+
+        let diag_dir = ctrl.storage.diagnostics_dir();
+        let saved_json_count = std::fs::read_dir(&diag_dir)
+            .expect("diagnostics dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+            .count();
+        assert_eq!(saved_json_count, 1);
+
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_account_route_probe_tracks_ip_per_account_without_cross_rebind() {
+        let (mut ctrl, dir) = make_teardown_test_controller("route-probe");
+        let acc_a = AccountId::new("acc-a").expect("acc-a");
+        let acc_b = AccountId::new("acc-b").expect("acc-b");
+        let prof_a = AccountProfile::new(acc_a.clone(), "A", "1001", "127.0.0.1", "127.0.0.1");
+        let prof_b = AccountProfile::new(acc_b.clone(), "B", "1002", "127.0.0.1", "127.0.0.1");
+        ctrl.handle_command(UiCommand::UpsertAccount {
+            profile: prof_a,
+            password: None,
+        })
+        .expect("upsert a");
+        ctrl.handle_command(UiCommand::UpsertAccount {
+            profile: prof_b,
+            password: None,
+        })
+        .expect("upsert b");
+
+        let ip_a = IpAddr::V4(Ipv4Addr::new(10, 99, 99, 34));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(172, 21, 0, 1));
+        ctrl.engines.get_mut(&acc_a).unwrap().last_route_ip = Some(ip_a);
+        ctrl.engines.get_mut(&acc_b).unwrap().last_route_ip = Some(ip_b);
+
+        // Simulate switching bind_ip to unspecified to test per-account probe isolation.
+        ctrl.bind_ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        ctrl.last_route_probe_at = Instant::now() - Duration::from_secs(10);
+        ctrl.probe_outbound_route_change();
+
+        // Removing Account B must never overwrite Account A's tracked route IP.
+        ctrl.stop_account_engine(&acc_b);
+        assert_eq!(
+            ctrl.engines.get(&acc_a).unwrap().last_route_ip,
+            Some(Ipv4Addr::LOCALHOST.into())
         );
 
         drop(ctrl);
